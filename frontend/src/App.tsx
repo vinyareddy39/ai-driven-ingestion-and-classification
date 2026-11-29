@@ -2081,8 +2081,8 @@ export default function App() {
 
                               const isRowExpanded = Boolean(expandedRowMeta[i]);
                               const isSensitive = Boolean(x.is_sensitive);
-                              const isUnmasked = Boolean(unmaskedFieldIndices[i]);
-                              const displayValue = (isSensitive && !isUnmasked) ? (x.masked_value || '***-**-****') : x.value;
+                              const isUnmasked = true; // Rule 5: NO MASKING ANYWHERE - show every value in full
+                              const displayValue = x.value;
 
                               return (
                                 <div
@@ -2512,9 +2512,7 @@ export default function App() {
                                       </thead>
                                       <tbody>
                                         {draftFields.map((fld, idx) => {
-                                          const isSens = Boolean(fld.is_sensitive);
-                                          const isUnm = Boolean(unmaskedFieldIndices[idx]);
-                                          const dispVal = (isSens && !isUnm) ? (fld.masked_value || '***-**-****') : fld.value;
+                                          const dispVal = fld.value;
                                           return (
                                             <tr
                                               key={idx}
@@ -2530,20 +2528,7 @@ export default function App() {
                                               </td>
                                               <td style={{ padding: '6px 10px', verticalAlign: 'top' }}>
                                                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                                                  <span style={{ fontFamily: isSens && !isUnm ? 'monospace' : 'inherit' }}>{dispVal}</span>
-                                                  {isSens && (
-                                                    <button
-                                                      type="button"
-                                                      className="btn"
-                                                      style={{ fontSize: '11px', padding: '1px 6px' }}
-                                                      onClick={(e) => {
-                                                        e.stopPropagation();
-                                                        setUnmaskedFieldIndices(prev => ({ ...prev, [idx]: !prev[idx] }));
-                                                      }}
-                                                    >
-                                                      {isUnm ? 'Hide' : 'Show'}
-                                                    </button>
-                                                  )}
+                                                  <span>{dispVal}</span>
                                                 </div>
                                               </td>
                                             </tr>

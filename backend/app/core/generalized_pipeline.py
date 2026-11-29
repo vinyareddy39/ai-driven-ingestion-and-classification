@@ -284,6 +284,7 @@ class GeneralizedDocumentPipeline:
                     masked_val = s.get("masked_value")
                     break
 
+            # Rule 5: NO MASKING ANYWHERE - show every value in full
             clean_fields.append({
                 "label": f["label"],
                 "original_label": f.get("original_label", f["label"]),
@@ -301,7 +302,7 @@ class GeneralizedDocumentPipeline:
                 "bbox": f.get("bbox"),
                 "is_sensitive": is_sens,
                 "detector_tag": sens_tag,
-                "masked_value": masked_val,
+                "masked_value": f["value"],
                 "needs_review": f.get("needs_review", False),
                 "reason": f.get("reason", ""),
                 "suggested_label": f.get("suggested_label", ""),

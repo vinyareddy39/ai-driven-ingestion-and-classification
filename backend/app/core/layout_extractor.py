@@ -1235,12 +1235,26 @@ class LayoutAwareExtractor:
                 if line_clean in extracted_groundings:
                     continue
 
+                # Noise filter: drop lines with almost no letters or digits, or pure punctuation/symbols
+                alnum_count = sum(1 for c in line_clean if c.isalnum())
+                if alnum_count < 2 or (len(line_clean) > 3 and alnum_count / len(line_clean) < 0.25):
+                    continue
+
+                # Drop very low confidence OCR noise fragments
+                if getattr(line, "confidence", 1.0) < 0.35 and alnum_count < 4:
+                    continue
+
                 pair = self._extract_same_line_pair(line, pw, ph)
                 if pair:
                     fields.extend(self._process_candidate_pair(pair, line.page, "document", extracted_groundings, pw, ph))
                 else:
                     bbox = self._normalize_bbox(line.bbox, pw, ph)
                     is_head = (line.font_size >= 13.0 or b.style == "bold" or b.block_role == "headline")
+                    
+                    # Rule 3: Do not create rows called "needs label" from noise or unlabelled fragments unless meaningful heading
+                    if not is_head and alnum_count < 4:
+                        continue
+
                     fields.append(self._create_detail_dict(
                         label="",
                         value=line_clean,
@@ -1253,7 +1267,7 @@ class LayoutAwareExtractor:
                         suggested_label="",
                         alternatives=[],
                         grounding_text=line_clean,
-                        hint="" if is_head else "needs label",
+                        hint="" if is_head else "",
                         structure_type="heading" if is_head else "form_row",
                         structure_group="fields",
                         structure_confidence=0.95,

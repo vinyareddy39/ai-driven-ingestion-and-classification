@@ -254,6 +254,34 @@ def assess_page_quality(img_bgr: np.ndarray) -> Dict[str, Any]:
     }
 
 
+def remove_background_texture(img_bgr: np.ndarray) -> np.ndarray:
+    """Remove background texture, grain, noise, paper watermark, and shadows adaptively.
+    
+    Generates an optimized cleaned version by:
+    1. Estimating background illumination via morphological closing with a large kernel.
+    2. Normalizing foreground text against non-uniform lighting and shadows.
+    3. Applying selective bilateral filtering to remove speckle noise while preserving text edges.
+    """
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if len(img_bgr.shape) == 3 else img_bgr
+
+    # Morphological background illumination estimation (radius ~25)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
+    background = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, kernel)
+
+    # Divide foreground by background to cancel out gradient shadows and textures
+    normalized = cv2.divide(gray, background, scale=255)
+
+    # Enhance contrast with CLAHE
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    enhanced = clahe.apply(normalized)
+
+    # Bilateral smoothing to remove high-frequency paper grain without blurring character strokes
+    denoised = cv2.bilateralFilter(enhanced, d=5, sigmaColor=30, sigmaSpace=30)
+
+    # Return as BGR
+    return cv2.cvtColor(denoised, cv2.COLOR_GRAY2BGR)
+
+
 def preprocess_image(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Complete pre-processing pipeline: auto-orient, deskew, denoise, normalize, and rescale."""
     quality = assess_page_quality(img_bgr)
@@ -267,10 +295,11 @@ def preprocess_image(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
     deskewed = deskew_and_rescale(oriented, skew_angle)
 
     result = deskewed
-    was_denoised = False
-    was_normalized = False
 
-    # 3. Small image / text height scaling (ensure text is at least ~30px tall)
+    # 3. Background texture and shadow cancellation
+    result = remove_background_texture(result)
+
+    # 4. Small image / text height scaling (ensure text is at least ~30px tall)
     try:
         gray_tmp = cv2.cvtColor(result, cv2.COLOR_BGR2GRAY) if len(result.shape) == 3 else result
         _, thresh_tmp = cv2.threshold(gray_tmp, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
