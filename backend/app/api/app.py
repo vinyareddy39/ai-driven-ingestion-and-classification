@@ -59,10 +59,14 @@ def create_app() -> FastAPI:
             if orig_clean and orig_clean not in origins:
                 origins.append(orig_clean)
 
+    regex_pattern = r"^https?://(localhost|127\.0\.0\.1|.*\.vercel\.app|.*\.trycloudflare\.com|.*\.pages\.dev|.*\.onrender\.com)(:\d+)?$"
+    if cors_origins_raw == "*":
+        regex_pattern = r"^https?://.*$"
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=origins,
-        allow_origin_regex=r"^https://.*\.vercel\.app$",
+        allow_origins=origins if cors_origins_raw != "*" else [],
+        allow_origin_regex=regex_pattern,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
