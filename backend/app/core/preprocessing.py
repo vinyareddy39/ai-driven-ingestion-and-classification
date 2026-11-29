@@ -211,9 +211,15 @@ def assess_page_quality(img_bgr: np.ndarray) -> Dict[str, Any]:
     mid_noise = int(sum(hist[1:5]))
     is_noisy = mid_noise > 22000
 
-    # 4. Contrast check
+    # 4. Contrast check: measure dynamic range between background and dark text on actual image
+    p95 = float(np.percentile(gray, 95))
+    p5 = float(np.percentile(gray, 5))
+    dynamic_range = p95 - p5
+    michelson = (p95 - p5) / max(1.0, (p95 + p5))
     contrast_std = float(np.std(gray))
-    is_low_contrast = contrast_std < 40.0
+    # A readable document with dark text on white/light paper has dynamic_range > 100.
+    # Genuinely low contrast means faded gray ink on gray background (dynamic_range < 45 and michelson < 0.22).
+    is_low_contrast = (dynamic_range < 45.0 and michelson < 0.22) or (contrast_std < 12.0)
 
     # 5. Skew detection on the upright page
     skew = detect_skew_angle(upright)

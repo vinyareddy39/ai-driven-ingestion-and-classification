@@ -29,6 +29,9 @@ export interface FieldItem {
   structure_group?: string;
   structure_confidence?: number;
   region_id?: string;
+  section?: string;
+  reading_order?: number;
+  order?: number;
   reason?: string;
   suggested_label?: string;
   alternatives?: string[];

@@ -419,12 +419,12 @@ def init_db(db_url: str = None):
         connect_args = {"check_same_thread": False, "timeout": 30.0}
         _engine = create_engine(db_url, connect_args=connect_args)
     else:
-        # PostgreSQL on Render: enable pre-ping to handle idle dropouts and connection limits
+        # PostgreSQL on Render / Neon: enable pre-ping and larger pool for concurrent worker threads
         _engine = create_engine(
             db_url,
-            pool_size=5,
-            max_overflow=5,
-            pool_recycle=1800,
+            pool_size=20,
+            max_overflow=20,
+            pool_recycle=300,
             pool_pre_ping=True,
             connect_args={"connect_timeout": 30}
         )

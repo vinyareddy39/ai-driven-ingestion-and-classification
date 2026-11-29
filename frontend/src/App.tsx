@@ -1938,8 +1938,8 @@ export default function App() {
                               style={{
                                 top: `${highlightedBbox[0] / 10}%`,
                                 left: `${highlightedBbox[1] / 10}%`,
-                                height: `${Math.max(2, (highlightedBbox[2] - highlightedBbox[0]) / 10)}%`,
-                                width: `${Math.max(3, (highlightedBbox[3] - highlightedBbox[1]) / 10)}%`,
+                                height: `${Math.max(0.6, (highlightedBbox[2] - highlightedBbox[0]) / 10)}%`,
+                                width: `${Math.max(1.0, (highlightedBbox[3] - highlightedBbox[1]) / 10)}%`,
                               }}
                               title="Detail location on page"
                             />
@@ -2005,11 +2005,15 @@ export default function App() {
                             style={{ padding: '3px 8px', fontSize: '12px' }}
                             onClick={() => {
                               const jsonOutput = {
-                                document_kind: f.type || 'Unknown',
-                                type: f.type || 'Unknown',
-                                fields: draftFields.map((d) => ({
+                                document_kind: f.type || 'General document',
+                                type: f.type || 'General document',
+                                type_explanation: (f as any).type_explanation || '',
+                                fields: draftFields.map((d, dIdx) => ({
+                                  section: d.section || 'Overview',
                                   label: d.label,
                                   value: d.value,
+                                  structure_type: d.structure_type || 'label_value_pair',
+                                  order: d.reading_order || d.order || (dIdx + 1),
                                   confidence: d.conf ?? 1.0,
                                   page: d.page ?? 1,
                                 })),
@@ -2063,14 +2067,18 @@ export default function App() {
                             const renderFieldRow = (x: FieldItem, i: number, isMore: boolean = false) => {
                               const confPct = Math.round((x.conf ?? 1.0) * 100);
                               const isNotFound = !x.value || !x.value.trim();
-                              const isUnsure = (x.conf ?? 1.0) < 0.85 || (x.val_conf ?? 1.0) < 0.85 || !x.label || (x.lbl_conf ?? 1.0) < 0.85 || x.hint === 'needs label';
+                              const isHead = x.structure_type === 'section_heading' || x.structure_type === 'heading';
+                              const isListItem = x.structure_type === 'list_item';
+                              const isPara = x.structure_type === 'paragraph';
+                              const isUnsure = !isHead && !isListItem && !isPara && ((x.conf ?? 1.0) < 0.85 || (x.val_conf ?? 1.0) < 0.85 || !x.label || (x.lbl_conf ?? 1.0) < 0.85 || x.hint === 'needs label');
                               const isRowEdited = Boolean(
                                 x.is_edited ||
                                 x.src === 'edited' ||
                                 (x.orig !== undefined && x.value !== x.orig) ||
                                 (x.orig_label !== undefined && x.label !== x.orig_label)
                               );
-                              const needsLabel = !x.label && (x.hint === 'needs label' || (x.lbl_conf ?? 1.0) < 0.85);
+                              // Rule D: Never "needs label" for a heading, list item, or paragraph
+                              const needsLabel = !isHead && !isListItem && !isPara && !x.label && (x.hint === 'needs label' || (x.lbl_conf ?? 1.0) < 0.85);
 
                               let valueBorderStyle: React.CSSProperties = {};
                               if (isNotFound) {
@@ -2084,6 +2092,147 @@ export default function App() {
                               const isUnmasked = true; // Rule 5: NO MASKING ANYWHERE - show every value in full
                               const displayValue = x.value;
 
+                              // Structure B1: Section Heading
+                              if (isHead) {
+                                return (
+                                  <div
+                                    className={`fr-row fr-heading-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
+                                    key={i}
+                                    onClick={() => handleDetailClick(i, x.bbox)}
+                                    style={{
+                                      marginTop: i > 0 ? '18px' : '4px',
+                                      marginBottom: '8px',
+                                      borderLeft: '4px solid #0d9488',
+                                      background: 'rgba(13, 148, 136, 0.06)',
+                                      padding: '8px 12px',
+                                      borderRadius: '4px',
+                                    }}
+                                  >
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '8px' }}>
+                                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1 }}>
+                                        <span style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700, color: '#0d9488', background: 'rgba(13, 148, 136, 0.15)', padding: '2px 6px', borderRadius: '3px' }}>
+                                          Section
+                                        </span>
+                                        <input
+                                          type="text"
+                                          className="fr-value-area"
+                                          style={{ fontWeight: 700, fontSize: '15px', color: 'var(--fg)', background: 'transparent', border: 'none', flex: 1, padding: '2px 4px' }}
+                                          value={displayValue}
+                                          onChange={(e) => updateDraft(i, 'value', e.target.value)}
+                                          placeholder="Section Heading"
+                                          aria-label={`Section Heading ${i + 1}`}
+                                        />
+                                      </div>
+                                      <div className="fr-col-actions">
+                                        <button
+                                          type="button"
+                                          className="btn-not-field"
+                                          onClick={(e) => { e.stopPropagation(); removeDraftRow(i); }}
+                                          title="Remove heading"
+                                        >
+                                          ✕
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <div className="fr-meta-under" style={{ marginTop: '3px' }}>
+                                      <span>Page {x.page || 1}</span>
+                                      {x.section && <span>• Section: {x.section}</span>}
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              // Structure B2: List Item (Numbered or Bulleted)
+                              if (isListItem) {
+                                return (
+                                  <div
+                                    className={`fr-row fr-list-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
+                                    key={i}
+                                    onClick={() => handleDetailClick(i, x.bbox)}
+                                    style={{ paddingLeft: '10px', marginBottom: '4px' }}
+                                  >
+                                    <div className="fr-row-main" style={{ display: 'flex', alignItems: 'flex-start', width: '100%' }}>
+                                      <textarea
+                                        className="fr-value-area"
+                                        rows={Math.max(1, Math.ceil((displayValue || '').length / 65))}
+                                        value={displayValue}
+                                        onChange={(e) => updateDraft(i, 'value', e.target.value)}
+                                        placeholder="List item text"
+                                        aria-label={`List item ${i + 1}`}
+                                        style={{
+                                          ...valueBorderStyle,
+                                          width: '100%',
+                                          fontSize: '13px',
+                                          lineHeight: '1.45',
+                                        }}
+                                      />
+                                      <div className="fr-col-actions" style={{ marginLeft: '8px' }}>
+                                        <button
+                                          type="button"
+                                          className="btn-not-field"
+                                          onClick={(e) => { e.stopPropagation(); removeDraftRow(i); }}
+                                          title="Remove item"
+                                        >
+                                          ✕
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <div className="fr-meta-under">
+                                      <span>Page {x.page || 1}</span>
+                                      <span>•</span>
+                                      <span>List Item</span>
+                                      {x.section && <span>• {x.section}</span>}
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              // Structure B3: Paragraph text
+                              if (isPara) {
+                                return (
+                                  <div
+                                    className={`fr-row fr-para-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
+                                    key={i}
+                                    onClick={() => handleDetailClick(i, x.bbox)}
+                                    style={{ marginBottom: '6px' }}
+                                  >
+                                    <div className="fr-row-main" style={{ width: '100%' }}>
+                                      <textarea
+                                        className="fr-value-area"
+                                        rows={Math.max(1, Math.ceil((displayValue || '').length / 65))}
+                                        value={displayValue}
+                                        onChange={(e) => updateDraft(i, 'value', e.target.value)}
+                                        placeholder="Paragraph text"
+                                        aria-label={`Paragraph text ${i + 1}`}
+                                        style={{
+                                          ...valueBorderStyle,
+                                          width: '100%',
+                                          fontSize: '13px',
+                                          lineHeight: '1.5',
+                                        }}
+                                      />
+                                      <div className="fr-col-actions" style={{ marginLeft: '8px' }}>
+                                        <button
+                                          type="button"
+                                          className="btn-not-field"
+                                          onClick={(e) => { e.stopPropagation(); removeDraftRow(i); }}
+                                          title="Remove paragraph"
+                                        >
+                                          ✕
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <div className="fr-meta-under">
+                                      <span>Page {x.page || 1}</span>
+                                      <span>•</span>
+                                      <span>Text</span>
+                                      {x.section && <span>• {x.section}</span>}
+                                    </div>
+                                  </div>
+                                );
+                              }
+
+                              // Structure B4: Label-Value Pair & List Pair (Same line, two aligned columns)
                               return (
                                 <div
                                   className={`fr-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
@@ -2172,6 +2321,7 @@ export default function App() {
                                     <span>Page {x.page || 1}</span>
                                     <span>•</span>
                                     <span>Conf {confPct}%</span>
+                                    {x.section && <span>• {x.section}</span>}
                                     {isUnsure && !isNotFound && (
                                       <span className="pill warn" style={{ fontSize: '10px', padding: '1px 5px' }}>unsure</span>
                                     )}
@@ -2390,6 +2540,13 @@ export default function App() {
                                               </div>
                                             )}
 
+                                            {/* If cell filling failed, show notice with words found instead of an empty grid */}
+                                            {(tbl as any).filling_status === 'failed' && (
+                                              <div style={{ padding: '10px 14px', background: 'rgba(239, 68, 68, 0.08)', border: '1px solid #fca5a5', color: '#b91c1c', borderRadius: '6px', marginBottom: '10px', fontSize: '13px' }}>
+                                                ⚠️ {(tbl as any).message || 'Table could not be filled from detected regions.'}
+                                              </div>
+                                            )}
+
                                             {/* Part 2: Wide tables scroll sideways inside their own box with the first column kept in view. Long tables scroll inside box with header kept in view. All rows shown. */}
                                             <div className="table-grid-wrapper">
                                               <table className="table-grid">
@@ -2399,27 +2556,21 @@ export default function App() {
                                                     {tbl.headers.map((h, hIdx) => {
                                                       const isNumericHeader = /amount|total|price|qty|quantity|rate|balance|due|subtotal|tax|vat/i.test(h);
                                                       return (
-                                                        <th key={hIdx} style={{ textAlign: isNumericHeader ? 'right' : 'left' }}>
-                                                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: isNumericHeader ? 'flex-end' : 'flex-start', gap: '4px' }}>
-                                                            <input
-                                                              type="text"
+                                                        <th key={hIdx} style={{ textAlign: isNumericHeader ? 'right' : 'left', verticalAlign: 'top', minWidth: '70px' }}>
+                                                          <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: isNumericHeader ? 'flex-end' : 'flex-start', gap: '4px' }}>
+                                                            <textarea
+                                                              className="table-header-textarea"
+                                                              rows={Math.max(1, Math.ceil(h.length / 14))}
                                                               value={h}
                                                               onChange={(e) => updateTableHeader(tIdx, hIdx, e.target.value)}
-                                                              style={{
-                                                                fontWeight: 600,
-                                                                padding: '2px 4px',
-                                                                fontSize: '12px',
-                                                                textAlign: isNumericHeader ? 'right' : 'left',
-                                                                background: 'transparent',
-                                                                border: 'none',
-                                                                color: 'var(--fg)',
-                                                              }}
+                                                              style={{ textAlign: isNumericHeader ? 'right' : 'left' }}
+                                                              aria-label={`Header for column ${hIdx + 1}`}
                                                             />
                                                             <button
                                                               type="button"
                                                               onClick={() => removeTableColumn(tIdx, hIdx)}
                                                               title="Delete column"
-                                                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--muted)', fontSize: '11px' }}
+                                                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--muted)', fontSize: '11px', marginTop: '2px' }}
                                                             >
                                                               ✕
                                                             </button>
@@ -2433,15 +2584,15 @@ export default function App() {
                                                 <tbody>
                                                   {lineItems.map((row, rIdx) => (
                                                     <tr key={rIdx}>
-                                                      <td style={{ textAlign: 'center', color: 'var(--muted)', fontSize: '11px', fontWeight: 500 }}>{rIdx + 1}</td>
+                                                      <td style={{ textAlign: 'center', color: 'var(--muted)', fontSize: '11px', fontWeight: 500, verticalAlign: 'top', paddingTop: '8px' }}>{rIdx + 1}</td>
                                                       {tbl.headers.map((h, hIdx) => {
                                                         const cellVal = row[h] || '';
                                                         const isCellUnsure = cellVal === '?' || cellVal === '[unclear]';
                                                         const isNumericCol = /amount|total|price|qty|quantity|rate|balance|due|subtotal|tax|vat/i.test(h) || /^[\$€£]?\s*-?\d+([,\.]\d+)?%?$/.test(cellVal.trim());
                                                         return (
-                                                          <td key={hIdx}>
-                                                            <input
-                                                              type="text"
+                                                          <td key={hIdx} style={{ verticalAlign: 'top', minWidth: '60px' }}>
+                                                            <textarea
+                                                              rows={Math.max(1, Math.ceil((cellVal || '').length / 20))}
                                                               className={`table-cell-input ${isNumericCol ? 'table-cell-number' : ''}`}
                                                               value={cellVal}
                                                               onChange={(e) => updateTableCell(tIdx, rIdx, h, e.target.value)}
@@ -2450,11 +2601,12 @@ export default function App() {
                                                                 border: isCellUnsure ? '1px solid #f59e0b' : undefined,
                                                                 background: isCellUnsure ? 'rgba(245, 158, 11, 0.08)' : undefined,
                                                               }}
+                                                              aria-label={`Row ${rIdx + 1} ${h}`}
                                                             />
                                                           </td>
                                                         );
                                                       })}
-                                                      <td style={{ textAlign: 'center' }}>
+                                                      <td style={{ textAlign: 'center', verticalAlign: 'top', paddingTop: '6px' }}>
                                                         <button
                                                           type="button"
                                                           onClick={() => removeTableRow(tIdx, rIdx)}

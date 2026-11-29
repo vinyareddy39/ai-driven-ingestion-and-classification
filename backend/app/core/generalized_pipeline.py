@@ -215,23 +215,26 @@ class GeneralizedDocumentPipeline:
                     f"Sensitive finding ({s.get('type')}) in field '{s.get('location', {}).get('label')}' flagged for review."
                 )
 
+        type_explanation = classification.get("type_explanation") or classification.get("reason") or "General document."
+        if doc_type == "unknown":
+            doc_type = "General document"
+
         needs_review = bool(
             classification.get("needs_review", False) or
             has_low_conf_field or
             has_unlabelled_field or
             has_sensitive_review or
-            len(sanity_reasons) > 0 or
-            doc_type == "unknown"
+            len(sanity_reasons) > 0
         )
 
         # 8. Document Summary, Tags, Quality, and Language
         title_txt = extraction.title_block.get("text") if extraction.title_block else ""
         date_txt = extraction.dates[0]["date"] if extraction.dates else ""
         summary_parts = []
-        if doc_type != "unknown":
+        if doc_type != "unknown" and doc_type != "General document":
             summary_parts.append(f"{doc_type.replace('_', ' ').title()} document")
         else:
-            summary_parts.append("Business document")
+            summary_parts.append(f"{type_explanation}")
 
         # Never leak identifiers in summary
         if title_txt and len(title_txt.split()) <= 5:
@@ -328,14 +331,17 @@ class GeneralizedDocumentPipeline:
         key_details = [f for f in clean_fields if not f.get("in_more_details", False)]
         more_details = [f for f in clean_fields if f.get("in_more_details", False)]
 
+        final_doc_name = doc_type.replace("_", " ").title() if doc_type not in ["unknown", "General document"] else "General Document"
         return {
             "document_kind": {
-                "name": doc_type.replace("_", " ").title() if doc_type != "unknown" else "Unknown",
+                "name": final_doc_name,
                 "confidence": type_conf,
                 "top_3_candidates": top_candidates,
+                "explanation": type_explanation,
             },
-            "type": doc_type,
+            "type": final_doc_name,
             "type_confidence": type_conf,
+            "type_explanation": type_explanation,
             "top_candidates": top_candidates,
             "summary": summary,
             "tags": tags[:5],

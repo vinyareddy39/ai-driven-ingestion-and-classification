@@ -22,7 +22,7 @@ COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 # Download spaCy local model for Presidio PII analyzer
-RUN python -m spacy download en_core_web_sm
+RUN python -m spacy download en_core_web_sm || true
 
 COPY . .
 

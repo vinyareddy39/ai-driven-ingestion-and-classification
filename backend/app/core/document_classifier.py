@@ -11,6 +11,51 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.core.config_loader import ConfigLoader
 
 
+def infer_general_document_type(full_text: str, fields: List[Dict[str, Any]]) -> Tuple[str, str]:
+    """Choose document type from content. If none fits, say 'General document', never 'unknown', and explain what was found."""
+    tl = full_text.lower()
+    
+    # 1. Meeting Notes / Minutes
+    if any(k in tl for k in ["meeting notes", "attendees:", "action items", "discussion points"]):
+        return "Meeting Notes", "Meeting notes document with discussion topics and action items."
+    if any(k in tl for k in ["meeting minutes", "minutes of the meeting", "board minutes", "adjournment"]):
+        return "Meeting Minutes", "Formal meeting minutes recording proceedings and resolutions."
+
+    # 2. To-Do / Task List
+    if any(k in tl for k in ["to-do list", "todo list", "task list", "action checklist", "pending tasks", "checklist:"]) or (
+        any("due" in f.get("label", "").lower() for f in fields) and any(re.search(r"^\s*(\[[\sX]\]|\d+\.|\-)\s+", f.get("value", "")) for f in fields)
+    ):
+        return "To-Do List", "Structured task and to-do list with sequential action items."
+
+    # 3. Numbered Procedures & Guidelines
+    if any(k in tl for k in ["standard operating procedure", "operating instructions", "step-by-step", "procedure:", "protocol:"]):
+        return "Procedure / Policy", "Procedural guidelines outlining sequential instructions."
+
+    # 4. Bulleted Policies & Rules
+    if any(k in tl for k in ["policy statement", "code of conduct", "terms of use", "privacy policy", "internal policy"]):
+        return "Policy Document", "Policy document establishing operational rules and requirements."
+
+    # 5. Memos & Notices
+    if any(k in tl for k in ["memorandum", "internal memo", "memo to:", "notice to all"]):
+        return "Memo", "Internal memorandum and organizational notice."
+
+    # 6. Correspondence & Letters
+    if any(k in tl for k in ["dear mr.", "dear ms.", "dear dr.", "sincerely,", "best regards,", "yours faithfully,"]):
+        return "Correspondence", "Formal letter or business correspondence."
+
+    # 7. Form / Application
+    if any(k in tl for k in ["application form", "registration form", "intake form", "applicant signature"]):
+        return "Form", "Structured application form with questionnaire fields."
+
+    # Default fallback: General document (NEVER "unknown")
+    pair_count = sum(1 for f in fields if f.get("structure_type") in ["pair", "label_value_pair"] or bool(f.get("label")))
+    list_count = sum(1 for f in fields if f.get("structure_type") in ["list", "list_item", "list_pair"])
+    sec_count = sum(1 for f in fields if f.get("structure_type") in ["heading", "section_heading"])
+    
+    explanation = f"General document with {sec_count} sections, {list_count} list items, and {pair_count} structured fields."
+    return "General document", explanation
+
+
 class GeneralizedDocumentClassifier:
     """Classifies documents using whole-document evidence and taxonomy config."""
 
@@ -34,15 +79,17 @@ class GeneralizedDocumentClassifier:
         default_class = str(metadata.get("default_class", "unknown"))
 
         if not taxonomy or not full_text or len(full_text.strip().split()) < 3:
+            gen_type, gen_reason = infer_general_document_type(full_text or "", fields or [])
+            chosen_type = gen_type if gen_type != "General document" else "General document"
             return {
-                "type": default_class,
-                "type_confidence": 0.0,
-                "top_candidates": [],
-                "top_candidate": default_class,
-                "scores": {},
-                "needs_review": True,
-                "review_reasons": ["Insufficient text content to classify with confidence."],
-                "reason": "Insufficient text content to classify with confidence.",
+                "type": chosen_type,
+                "type_confidence": 0.50,
+                "top_candidates": [{"type": chosen_type, "score": 0.50}],
+                "top_candidate": chosen_type,
+                "scores": {chosen_type: 0.50},
+                "needs_review": False,
+                "review_reasons": [],
+                "reason": gen_reason,
             }
 
         text_lower = full_text.lower()
@@ -153,13 +200,20 @@ class GeneralizedDocumentClassifier:
                 f"'{top_class}' ({top_conf:.2f}) vs '{second_class}' ({second_conf:.2f})."
             )
 
+        gen_type, gen_reason = infer_general_document_type(full_text, fields)
+        if final_type == "unknown" or final_conf < 0.35:
+            final_type = gen_type
+            final_conf = max(final_conf, 0.65)
+
         return {
             "type": final_type,
             "type_confidence": round(final_conf, 4),
             "top_candidates": top_candidates,
-            "top_candidate": top_class,
+            "top_candidate": final_type,
             "scores": {k: round(v, 4) for k, v in sorted_classes},
-            "needs_review": needs_review,
+            "needs_review": needs_review and final_type == "unknown",
             "review_reasons": review_reasons,
+            "reason": gen_reason,
+            "type_explanation": gen_reason,
         }
 

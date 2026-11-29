@@ -626,7 +626,7 @@ class LayoutAwareExtractor:
             curr_group = [sorted_spans[0]]
             for s in sorted_spans[1:]:
                 prev_x1 = max(sp.bbox[2] for sp in curr_group)
-                if s.bbox[0] - prev_x1 >= 10.0:
+                if s.bbox[0] - prev_x1 >= 8.0:
                     grouped.append(curr_group)
                     curr_group = [s]
                 else:
@@ -637,7 +637,7 @@ class LayoutAwareExtractor:
             if len(grouped) >= 2:
                 cells = []
                 for grp in grouped:
-                    txt = "".join(sp.text for sp in grp).strip()
+                    txt = " ".join(sp.text for sp in grp).strip()
                     if txt:
                         cells.append({
                             "text": txt,
@@ -674,8 +674,70 @@ class LayoutAwareExtractor:
 
         return []
 
-    def _verify_table_arithmetic(self, headers: List[str], rows: List[Dict[str, Any]], all_text: str) -> Tuple[List[Dict[str, Any]], float]:
-        """Check arithmetic: quantity * price = amount, and column sum = total."""
+    def _split_line_into_horizontal_blocks(self, line: LayoutLine, min_gap: float = 35.0) -> List[LayoutLine]:
+        """Split a line into separate horizontal blocks wherever there is a large horizontal gap.
+        
+        For example:
+        - Left block: Company name, Title, or Address
+        - Right block: Invoice #, Date, Due Date, or Reference
+        Gap: >= 35.0 pt.
+        Returns the left block, then the right block, as separate LayoutLine pieces.
+        """
+        if len(line.spans) < 2:
+            return [line]
+
+        sorted_spans = sorted(line.spans, key=lambda s: s.bbox[0])
+        groups: List[List[LayoutSpan]] = []
+        curr_group = [sorted_spans[0]]
+
+        for sp in sorted_spans[1:]:
+            prev_x1 = max(s.bbox[2] for s in curr_group)
+            gap = sp.bbox[0] - prev_x1
+            if gap >= min_gap:
+                groups.append(curr_group)
+                curr_group = [sp]
+            else:
+                curr_group.append(sp)
+        if curr_group:
+            groups.append(curr_group)
+
+        if len(groups) <= 1:
+            return [line]
+
+        result_lines: List[LayoutLine] = []
+        for grp in groups:
+            parts = []
+            for s_idx, sp in enumerate(grp):
+                if s_idx > 0 and sp.bbox[0] - grp[s_idx - 1].bbox[2] >= 3.0:
+                    parts.append(" ")
+                parts.append(sp.text)
+            txt = "".join(parts).strip()
+            if not txt:
+                continue
+            gx0 = min(s.bbox[0] for s in grp)
+            gy0 = min(s.bbox[1] for s in grp)
+            gx1 = max(s.bbox[2] for s in grp)
+            gy1 = max(s.bbox[3] for s in grp)
+            result_lines.append(LayoutLine(
+                spans=grp,
+                text=txt,
+                bbox=(gx0, gy0, gx1, gy1),
+                font_size=max(s.font_size for s in grp),
+                confidence=min(s.confidence for s in grp),
+                page=line.page,
+                y_center=(gy0 + gy1) / 2.0,
+            ))
+
+        return result_lines or [line]
+
+    def _verify_table_arithmetic(
+        self,
+        headers: List[str],
+        rows: List[Dict[str, Any]],
+        all_text: str,
+        attached_totals: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[List[Dict[str, Any]], float]:
+        """Check arithmetic: quantity * price = amount, and column sum = total with plain notes if differing."""
         arithmetic_checks = []
         confidence_boost = 0.0
 
@@ -721,35 +783,86 @@ class LayoutAwareExtractor:
                 if matched_product:
                     break
 
-        col_sums = {}
-        for h in headers:
+        # Check numeric column sums and compare with stated totals
+        for col_name in headers:
             vals = []
             for r in rows:
-                clean_v = re.sub(r"[^\d.-]", "", str(r.get("cells", {}).get(h, "")))
+                clean_v = re.sub(r"[^\d.-]", "", str(r.get("cells", {}).get(col_name, "")))
                 try:
                     if clean_v and clean_v not in ["-", "."]:
                         vals.append(float(clean_v))
                 except ValueError:
                     pass
-            if len(vals) == len(rows) and len(vals) >= 2:
-                col_sums[h] = round(sum(vals), 2)
 
-        for col_name, total_sum in col_sums.items():
-            sum_str_2dec = f"{total_sum:.2f}"
-            sum_str_commas = f"{total_sum:,.2f}"
-            if sum_str_2dec in all_text or sum_str_commas in all_text:
-                formula_str = f"Sum({col_name}) = {sum_str_commas}"
-                arithmetic_checks.append({
-                    "type": "sum",
-                    "column": col_name,
-                    "sum": total_sum,
-                    "formula": formula_str,
-                    "message": formula_str,
-                    "status": "verified",
-                    "matches_total": True,
-                    "valid": True,
-                })
-                confidence_boost = max(confidence_boost, 0.05)
+            if vals and len(vals) >= 1:
+                calc_sum = round(sum(vals), 2)
+                declared_total: Optional[float] = None
+                matched_label: str = ""
+
+                # Look for matching declared total in attached_totals
+                if attached_totals:
+                    for tot in attached_totals:
+                        t_lbl = tot.get("label", "").lower()
+                        t_val_str = re.sub(r"[^\d.-]", "", str(tot.get("value", "")))
+                        try:
+                            if t_val_str and t_val_str not in ["-", "."]:
+                                t_val = float(t_val_str)
+                                is_matching_col = (
+                                    (col_name.lower() in t_lbl) or
+                                    (t_lbl in col_name.lower()) or
+                                    any(k in t_lbl for k in ["total", "subtotal", "sum", "balance", "amount"])
+                                )
+                                if is_matching_col:
+                                    declared_total = t_val
+                                    matched_label = tot.get("label", "Total")
+                                    break
+                        except ValueError:
+                            pass
+
+                if declared_total is not None:
+                    if abs(calc_sum - declared_total) <= 0.05:
+                        formula_str = f"Sum({col_name}) = {declared_total:,.2f}"
+                        arithmetic_checks.append({
+                            "type": "sum",
+                            "column": col_name,
+                            "calculated": calc_sum,
+                            "declared": declared_total,
+                            "formula": formula_str,
+                            "message": f"Sum of {col_name} ({calc_sum:,.2f}) matches total ({declared_total:,.2f})",
+                            "status": "verified",
+                            "matches_total": True,
+                            "valid": True,
+                        })
+                        confidence_boost = max(confidence_boost, 0.05)
+                    else:
+                        formula_str = f"Sum({col_name}) != {declared_total:,.2f}"
+                        arithmetic_checks.append({
+                            "type": "sum",
+                            "column": col_name,
+                            "calculated": calc_sum,
+                            "declared": declared_total,
+                            "formula": formula_str,
+                            "message": f"Note: Sum of {col_name} ({calc_sum:,.2f}) differs from stated total ({declared_total:,.2f})",
+                            "status": "mismatch",
+                            "matches_total": False,
+                            "valid": False,
+                        })
+                else:
+                    sum_str_2dec = f"{calc_sum:.2f}"
+                    sum_str_commas = f"{calc_sum:,.2f}"
+                    if sum_str_2dec in all_text or sum_str_commas in all_text:
+                        formula_str = f"Sum({col_name}) = {sum_str_commas}"
+                        arithmetic_checks.append({
+                            "type": "sum",
+                            "column": col_name,
+                            "calculated": calc_sum,
+                            "formula": formula_str,
+                            "message": formula_str,
+                            "status": "verified",
+                            "matches_total": True,
+                            "valid": True,
+                        })
+                        confidence_boost = max(confidence_boost, 0.05)
 
         return arithmetic_checks, confidence_boost
 
@@ -817,8 +930,8 @@ class LayoutAwareExtractor:
                         else:
                             break
 
-                    # Table logic only when at least three consecutive data rows with consistent column positions and a header row (>= 4 lines)
-                    if len(candidate_table_lines) >= 4:
+                    # Table logic: at least 2 data rows with consistent column positions and a header row (>= 3 lines)
+                    if len(candidate_table_lines) >= 3:
                         hdr_line, hdr_cells = candidate_table_lines[0]
                         data_lines = candidate_table_lines[1:]
 
@@ -827,35 +940,79 @@ class LayoutAwareExtractor:
                             clean_h = re.sub(r"[:\-=]+$", "", c["text"]).strip()
                             headers.append(clean_h or f"Column_{idx + 1}")
 
-                        rows = []
-                        for r_idx, (d_line, d_cells) in enumerate(data_lines):
-                            row_dict = {}
-                            assigned_headers = set()
-                            if len(d_cells) == len(headers):
-                                for h_idx, c in enumerate(d_cells):
-                                    row_dict[headers[h_idx]] = c["text"]
+                        num_cols = len(headers)
+
+                        # Derive spatial column boundaries from header cell positions
+                        col_bounds: List[Tuple[float, float]] = []
+                        for k in range(num_cols):
+                            c_curr = hdr_cells[k]
+                            if k == 0:
+                                left_b = 0.0
                             else:
-                                for c in d_cells:
-                                    best_h = None
-                                    min_dist = float("inf")
-                                    for h_idx, h_name in enumerate(headers):
-                                        if h_name not in assigned_headers:
-                                            dist = abs(c["x0"] - hdr_cells[h_idx]["x0"])
+                                c_prev = hdr_cells[k - 1]
+                                left_b = (c_prev["x1"] + c_curr["x0"]) / 2.0
+
+                            if k == num_cols - 1:
+                                right_b = pw
+                            else:
+                                c_next = hdr_cells[k + 1]
+                                right_b = (c_curr["x1"] + c_next["x0"]) / 2.0
+                            col_bounds.append((left_b, right_b))
+
+                        rows = []
+                        total_filled_cells = 0
+                        words_found_in_table = []
+
+                        for r_idx, (d_line, d_cells) in enumerate(data_lines):
+                            row_dict = {h: "" for h in headers}
+
+                            # Assign every word in data line to a column by its horizontal position (x)
+                            if d_line.spans:
+                                col_spans: Dict[int, List[LayoutSpan]] = {k: [] for k in range(num_cols)}
+                                for sp in d_line.spans:
+                                    words_found_in_table.append(sp.text)
+                                    sp_cx = (sp.bbox[0] + sp.bbox[2]) / 2.0
+
+                                    best_k = 0
+                                    for k, (lb, rb) in enumerate(col_bounds):
+                                        if lb <= sp_cx < rb:
+                                            best_k = k
+                                            break
+                                    else:
+                                        # Fallback to nearest column center
+                                        min_dist = float("inf")
+                                        for k, c in enumerate(hdr_cells):
+                                            c_cx = (c["x0"] + c["x1"]) / 2.0
+                                            dist = abs(sp_cx - c_cx)
                                             if dist < min_dist:
                                                 min_dist = dist
-                                                best_h = h_name
-                                    if best_h:
-                                        row_dict[best_h] = c["text"]
-                                        assigned_headers.add(best_h)
+                                                best_k = k
+                                    col_spans[best_k].append(sp)
 
-                            for h_name in headers:
-                                if h_name not in row_dict:
-                                    row_dict[h_name] = ""
+                                for k in range(num_cols):
+                                    if col_spans[k]:
+                                        col_spans[k].sort(key=lambda s: s.bbox[0])
+                                        cell_txt = " ".join(s.text for s in col_spans[k]).strip()
+                                        row_dict[headers[k]] = cell_txt
+                                        if cell_txt:
+                                            total_filled_cells += 1
+                            else:
+                                for c in d_cells:
+                                    words_found_in_table.append(c["text"])
+                                    c_cx = (c["x0"] + c["x1"]) / 2.0
+                                    best_k = 0
+                                    for k, (lb, rb) in enumerate(col_bounds):
+                                        if lb <= c_cx < rb:
+                                            best_k = k
+                                            break
+                                    row_dict[headers[best_k]] = c["text"]
+                                    if c["text"]:
+                                        total_filled_cells += 1
 
-                            rx0 = min(c["x0"] for c in d_cells)
-                            ry0 = min(c["y0"] for c in d_cells)
-                            rx1 = max(c["x1"] for c in d_cells)
-                            ry1 = max(c["y1"] for c in d_cells)
+                            rx0 = d_line.bbox[0]
+                            ry0 = d_line.bbox[1]
+                            rx1 = d_line.bbox[2]
+                            ry1 = d_line.bbox[3]
                             r_bbox = self._normalize_bbox((rx0, ry0, rx1, ry1), pw, ph)
 
                             row_obj = {
@@ -879,17 +1036,15 @@ class LayoutAwareExtractor:
                         ty1 = max(c[0].bbox[3] for c in candidate_table_lines)
                         t_bbox = self._normalize_bbox((tx0, ty0, tx1, ty1), pw, ph)
 
-                        arithmetic_checks, _ = self._verify_table_arithmetic(headers, rows, all_text)
-
                         # Detect totals that sit under or beside the table
                         attached_totals = []
                         k = j
                         while k < len(line_cells):
                             l_tot, cells_tot = line_cells[k]
-                            if (l_tot.y_center - ty1) > 70.0:
+                            if (l_tot.y_center - ty1) > 90.0:
                                 break
                             tot_t = l_tot.text.strip()
-                            if any(tot_t.lower().startswith(p) for p in ["subtotal", "tax", "total", "balance due", "amount due", "amount paid", "discount"]):
+                            if any(tot_t.lower().startswith(p) for p in ["subtotal", "tax", "total", "balance due", "amount due", "amount paid", "discount", "grand total", "net total", "sum:"]):
                                 p_parts = [p.strip() for p in re.split(r":|\s{2,}|\t", tot_t) if p.strip()]
                                 t_lbl = p_parts[0] if len(p_parts) >= 2 else "Total"
                                 t_val = p_parts[-1] if len(p_parts) >= 2 else tot_t
@@ -906,14 +1061,23 @@ class LayoutAwareExtractor:
                             else:
                                 break
 
+                        arithmetic_checks, _ = self._verify_table_arithmetic(headers, rows, all_text, attached_totals)
+
+                        # If cell filling fails completely while words were present, do not return empty grid
+                        filling_failed = (total_filled_cells == 0 and len(words_found_in_table) > 0)
+                        filling_status = "failed" if filling_failed else "success"
+                        fail_msg = f"Table could not be filled. Words found: {', '.join(words_found_in_table[:25])}" if filling_failed else ""
+
                         tables.append({
                             "id": f"tbl_{p}_{t_counter}",
                             "page": p,
                             "headers": headers,
-                            "rows": rows,
+                            "rows": [] if filling_failed else rows,
                             "bbox": t_bbox,
                             "arithmetic_checks": arithmetic_checks,
                             "totals": attached_totals,
+                            "filling_status": filling_status,
+                            "message": fail_msg,
                         })
 
                         for tl, _ in candidate_table_lines:
@@ -928,54 +1092,30 @@ class LayoutAwareExtractor:
         return tables, table_lines_text, compat_table_rows
 
     def _extract_same_line_pair(self, line: LayoutLine, pw: float, ph: float) -> Optional[Tuple[str, str, float, List[float], str]]:
-        """Pair a line that has a label on the left and a value on the right as ONE field."""
+        """Pair a line only when it genuinely has a label and value: a colon or two aligned columns."""
         text = line.text.strip()
         if not text:
             return None
 
-        # 1. Standard punctuation separators: ":", "=", "-", em-dash, en-dash, tab, dot leader
-        match = None
-        for pattern in [r":\s*", r"\s+=\s*", r"\s+-\s+", r"\s+[—–]\s+", r"\s*\.{2,}\s*", r"\t+"]:
-            m = re.search(pattern, text)
-            if m:
-                if ":" in m.group(0):
-                    before = text[:m.start()]
-                    after = text[m.end():]
-                    if re.search(r"\b\d{1,2}$", before) and re.search(r"^\d{2}\b", after):
-                        continue
-                    if before.lower().endswith(("http", "https")):
-                        continue
-                match = m
-                break
-
         lowest_conf = min(s.confidence for s in line.spans) if line.spans else getattr(line, 'confidence', 0.95)
 
-        if match:
-            lbl = text[:match.start()].strip().rstrip(":")
-            val = text[match.end():].strip()
-            if lbl and val and len(lbl.split()) <= 10:
-                bbox = self._normalize_bbox(line.bbox, pw, ph)
-                return (lbl, val, lowest_conf, bbox, text)
+        # 1. Colon separator: "Label: Value"
+        # Never split on plain spaces, dashes, or list numbers!
+        colon_match = re.search(r":\s+", text)
+        if colon_match:
+            before = text[:colon_match.start()].strip()
+            after = text[colon_match.end():].strip()
+            # Ignore if before looks like URL or time (e.g. 10:30)
+            is_url = before.lower().endswith(("http", "https"))
+            is_time = bool(re.search(r"\b\d{1,2}$", before) and re.search(r"^\d{2}\b", after))
+            if not is_url and not is_time and before and after:
+                lbl_words = before.split()
+                # A label is 1 to 8 words
+                if 1 <= len(lbl_words) <= 8:
+                    bbox = self._normalize_bbox(line.bbox, pw, ph)
+                    return (before, after, lowest_conf, bbox, text)
 
-        # 2. Line ending with a figure after a gap: label is description before it, value is figure
-        fig_gap_match = re.match(r"^(.*?)\s{2,}([$€£¥₹]?\s*-?\d[\d,.]*\s*[$€£¥₹%]?)$", text)
-        if fig_gap_match:
-            lbl = fig_gap_match.group(1).strip().rstrip(":")
-            val = fig_gap_match.group(2).strip()
-            if lbl and val:
-                bbox = self._normalize_bbox(line.bbox, pw, ph)
-                return (lbl, val, lowest_conf, bbox, text)
-
-        # 3. Aligned gap or multi-space separation: Description on left, value on right
-        gap_match = re.match(r"^([A-Za-z0-9#&()./'-]+(?:\s+[A-Za-z0-9#&()./'-]+){0,8})\s{2,}(.+)$", text)
-        if gap_match:
-            lbl = gap_match.group(1).strip().rstrip(":")
-            val = gap_match.group(2).strip()
-            if lbl and val:
-                bbox = self._normalize_bbox(line.bbox, pw, ph)
-                return (lbl, val, lowest_conf, bbox, text)
-
-        # 4. Spans separated by horizontal gap >= 15 pt (preserve entire right side value)
+        # 2. Spans separated by genuine wide horizontal column gap (>= 35.0 pt)
         if len(line.spans) >= 2:
             max_gap = 0.0
             split_idx = -1
@@ -984,10 +1124,11 @@ class LayoutAwareExtractor:
                 if gap > max_gap:
                     max_gap = gap
                     split_idx = sp_i
-            if max_gap >= 15.0 and split_idx >= 0:
+            # Wide tabular gap >= 35.0 pt and left side is 1-5 words
+            if max_gap >= 35.0 and split_idx >= 0:
                 left_txt = " ".join(s.text for s in line.spans[:split_idx + 1]).strip().rstrip(":")
                 right_txt = " ".join(s.text for s in line.spans[split_idx + 1:]).strip()
-                if left_txt and right_txt and len(left_txt.split()) <= 10:
+                if left_txt and right_txt and 1 <= len(left_txt.split()) <= 5:
                     bbox = self._normalize_bbox(line.bbox, pw, ph)
                     return (left_txt, right_txt, lowest_conf, bbox, text)
 
@@ -1048,231 +1189,321 @@ class LayoutAwareExtractor:
                         "bbox": self._normalize_bbox(b.bbox, pw, ph),
                     })
 
-        # 4. Candidate Details Extraction & Grounding Mask
+        # 4. Candidate Details Extraction in Strict Top-to-Bottom Page Reading Order
         extracted_groundings: Set[str] = set()
         extracted_groundings.update(table_lines_text)
 
-        # 4.0 Mask suppressible regions (headers, footers, watermarks, footnotes) from loose fields
+        # Suppress headers, footers, watermarks from body fields
         for r in page_regions:
             if r.structure_type in ["header_footer", "watermark", "footnote"]:
                 extracted_groundings.add(r.text.strip())
                 for line in r.text.splitlines():
                     extracted_groundings.add(line.strip())
 
-        # 4.1 Process Structured Regions into cohesive details
-        # A. Table attached totals: keep attached to table AND make available as individual fields
-        for tbl in tables:
-            for tot in tbl.get("totals", []):
-                fields.append(self._create_detail_dict(
-                    label=tot["label"],
-                    value=tot["value"],
-                    value_confidence=tot.get("confidence", 0.98),
-                    label_confidence=0.98,
-                    page=tbl["page"],
-                    bbox=tot["bbox"],
-                    source="document",
-                    reason="Attached total beneath table grid",
-                    structure_type="table",
-                    structure_group="tables",
-                    structure_confidence=0.98,
-                    region_id=tbl["id"],
-                    grounding_text=tot.get("raw_text", tot["value"]),
-                ))
-                extracted_groundings.add(tot.get("raw_text", tot["value"]).strip())
+        order_counter = 1
+        current_section = "Overview"
 
-        # B. List regions: keep a list as ONE field with items in order (not 1 field per bullet)
-        for r in page_regions:
-            if r.structure_type == "list":
-                # Find preceding heading for label if available
-                prec_heading = None
-                for b in reversed(blocks):
-                    if b.page == r.page and b.bbox[3] <= r.raw_bbox[1] and b.block_role in ["headline", "heading"]:
-                        if 1 <= len(b.text.split()) <= 6:
-                            prec_heading = b.text.strip()
-                            break
-                list_lbl = prec_heading or "List of Items"
-                items_val = "\n".join(r.metadata.get("items", [r.text]))
-                fields.append(self._create_detail_dict(
-                    label=list_lbl,
-                    value=items_val,
-                    value_confidence=r.confidence,
-                    label_confidence=0.96,
-                    page=r.page,
-                    bbox=r.bbox,
-                    source="document",
-                    reason="Structured ordered or bulleted list",
-                    suggested_label=list_lbl,
-                    structure_type="list",
-                    structure_group="lists",
-                    structure_confidence=0.97,
-                    region_id=r.id,
-                    grounding_text=r.text,
-                ))
-                extracted_groundings.add(r.text.strip())
-                for line in r.text.splitlines():
-                    extracted_groundings.add(line.strip())
+        # Regex patterns for lists
+        NUMBERED_ITEM_RE = re.compile(r"^(\(?\d+[\.\)]|\(?[a-zA-Z][\.\)]|\(?[ivxIVX]+[\.\)])\s+")
+        BULLET_ITEM_RE = re.compile(r"^([•\-\*–—▪►\+]|--)\s+")
+        NUMBERED_HEADING_RE = re.compile(r"^\d+(\.\d+)*\s+[A-Za-z][A-Za-z0-9\s/&'-]{1,45}$")
+        INTERNAL_PAIR_RE = re.compile(r"^(([•\-\*–—▪►\+]|--|\(?\d+[\.\)]|\(?[a-zA-Z][\.\)]|\(?[ivxIVX]+[\.\)])\s+[^:\n]{1,35}):\s+(.+)$")
 
-        # C. Checkboxes / Radio groups: extract as label plus state (selected, empty, unclear)
-        for r in page_regions:
-            if r.structure_type == "checkbox_group":
-                for opt in r.metadata.get("options", []):
-                    opt_lbl = opt.get("label", "Option")
-                    opt_state = opt.get("state", "empty")
-                    mark_char = "X" if opt_state == "selected" else ("?" if opt_state == "unclear" else " ")
-                    state_str = f"[{mark_char}] {opt_state.title()}"
-                    fields.append(self._create_detail_dict(
-                        label=opt_lbl,
-                        value=state_str,
-                        value_confidence=opt.get("confidence", 0.98),
-                        label_confidence=0.98,
-                        page=r.page,
-                        bbox=r.bbox,
-                        source="document",
-                        reason=f"Form option marked {opt_state}",
-                        structure_type="checkbox_group",
-                        structure_group="checkboxes",
-                        structure_confidence=0.98,
-                        region_id=r.id,
-                        grounding_text=f"[{mark_char}] {opt_lbl}",
-                    ))
-                    extracted_groundings.add(opt_lbl)
-                extracted_groundings.add(r.text.strip())
+        for p_num in range(1, page_count + 1):
+            pw, ph = page_dims.get(p_num, (595.0, 842.0))
+            
+            # 1. Collect all non-table, non-suppressed lines for this page
+            p_lines: List[LayoutLine] = []
+            for b in blocks:
+                if b.page != p_num or b.block_role in ["decoration", "footer"]:
+                    continue
+                for line in b.lines:
+                    t_cl = line.text.strip()
+                    if not t_cl or t_cl in table_lines_text or any(t_cl in t_txt for t_txt in table_lines_text):
+                        continue
+                    if t_cl in extracted_groundings:
+                        continue
+                    # Requirement A: Split a line into separate blocks wherever there is a large horizontal gap (>= 35.0 pt).
+                    # Read the left block, then the right block, as separate pieces!
+                    split_blocks = self._split_line_into_horizontal_blocks(line, min_gap=35.0)
+                    for blk_line in split_blocks:
+                        p_lines.append(blk_line)
 
-        # D. Signatures, stamps, seals, initials: report presence and nearby signer/date
-        for r in page_regions:
-            if r.structure_type == "signature_stamp":
-                sig_kind = r.metadata.get("kind", "signature").title()
-                signer = r.metadata.get("printed_signer")
-                s_date = r.metadata.get("signature_date")
-                if signer and s_date:
-                    sig_val = f"{sig_kind} present (Signed by: {signer}, Date: {s_date})"
-                elif signer:
-                    sig_val = f"{sig_kind} present (Signed by: {signer})"
-                elif s_date:
-                    sig_val = f"{sig_kind} present (Date: {s_date})"
-                else:
-                    sig_val = f"{sig_kind} present"
+            # Sort lines strictly top-to-bottom, then left-to-right (left block then right block)
+            p_lines.sort(key=lambda l: (round(l.bbox[1] / 6.0) * 6.0, l.bbox[0]))
 
-                fields.append(self._create_detail_dict(
-                    label=sig_kind,
-                    value=sig_val,
-                    value_confidence=r.confidence,
-                    label_confidence=0.95,
-                    page=r.page,
-                    bbox=r.bbox,
-                    source="document",
-                    reason=f"{sig_kind} presence verified on document",
-                    structure_type="signature_stamp",
-                    structure_group="signatures_and_stamps",
-                    structure_confidence=0.95,
-                    region_id=r.id,
-                    grounding_text=r.text,
-                ))
-                extracted_groundings.add(r.text.strip())
+            # Compute median font size for page
+            font_sizes = [l.font_size for l in p_lines if l.font_size > 0]
+            med_fs = float(np.median(font_sizes)) if font_sizes else 10.0
 
-        # E. Barcodes and QR codes: decode value and code type
-        for r in page_regions:
-            if r.structure_type == "barcode_qr":
-                c_type = r.metadata.get("code_type", "BARCODE")
-                c_val = r.metadata.get("decoded_value", r.text)
-                c_lbl = "QR Code" if "QR" in c_type else f"Barcode ({c_type})"
-                fields.append(self._create_detail_dict(
-                    label=c_lbl,
-                    value=c_val,
-                    value_confidence=r.confidence,
-                    label_confidence=0.99,
-                    page=r.page,
-                    bbox=r.bbox,
-                    source="document",
-                    reason=f"Decoded {c_lbl} visual content",
-                    structure_type="barcode_qr",
-                    structure_group="codes",
-                    structure_confidence=0.99,
-                    region_id=r.id,
-                    grounding_text=c_val,
-                ))
-                extracted_groundings.add(c_val)
+            # 2. Collect non-text regions for this page (checkboxes, signatures, barcodes, table totals)
+            p_extras: List[Dict[str, Any]] = []
 
-        # F. Logos, photos, charts, diagrams: listed strictly in regions/images_and_charts, NEVER create text fields
-        # (Rule 2 & 3: Do not create placeholder fields for images or charts)
+            # Table attached totals
+            for tbl in tables:
+                if tbl.get("page") == p_num:
+                    for tot in tbl.get("totals", []):
+                        p_extras.append({
+                            "type": "table_total",
+                            "y": tot.get("bbox", [0, 0, 0, 0])[0],
+                            "data": tot,
+                            "table_id": tbl.get("id"),
+                        })
 
-        # G. Document Title from primary heading on Page 1
-        for r in page_regions:
-            if r.structure_type == "heading" and r.metadata.get("is_document_title"):
-                fields.append(self._create_detail_dict(
-                    label="",
-                    value=r.text.strip(),
-                    value_confidence=r.confidence,
-                    label_confidence=0.98,
-                    page=r.page,
-                    bbox=r.bbox,
-                    source="document",
-                    reason="Primary document title heading",
-                    structure_type="heading",
-                    structure_group="fields",
-                    structure_confidence=0.98,
-                    region_id=r.id,
-                    grounding_text=r.text.strip(),
-                ))
-                extracted_groundings.add(r.text.strip())
-                break
+            # Checkboxes, signatures, barcodes
+            for r in page_regions:
+                if r.page == p_num and r.structure_type in ["checkbox_group", "signature_stamp", "barcode_qr"]:
+                    p_extras.append({
+                        "type": r.structure_type,
+                        "y": r.bbox[0] if r.bbox else 0,
+                        "region": r,
+                    })
 
-        # 4. Extract every printed line: 1:1 line to field extraction
-        # Printed lines with separators become label: value pairs (using raw printed label).
-        # Printed lines without separators (headings/statements) become fields with label="".
-        # Total printed lines outside tables equal extracted fields. Never invent labels.
-        for b in blocks:
-            if b.block_role in ["decoration", "footer"]:
-                continue
-            pw, ph = page_dims.get(b.page, (595.0, 842.0))
-
-            for line in b.lines:
+            # 3. Process lines and extras in vertical order
+            for line in p_lines:
                 line_clean = line.text.strip()
                 if not line_clean:
                     continue
-                if line_clean in table_lines_text or any(line_clean in t_txt for t_txt in table_lines_text):
-                    continue
-                if line_clean in extracted_groundings:
-                    continue
 
-                # Noise filter: drop lines with almost no letters or digits, or pure punctuation/symbols
                 alnum_count = sum(1 for c in line_clean if c.isalnum())
                 if alnum_count < 2 or (len(line_clean) > 3 and alnum_count / len(line_clean) < 0.25):
                     continue
-
-                # Drop very low confidence OCR noise fragments
                 if getattr(line, "confidence", 1.0) < 0.35 and alnum_count < 4:
                     continue
 
+                bbox = self._normalize_bbox(line.bbox, pw, ph)
+
+                # Check A: Section Heading / Title / Entity Name
+                is_bold = any(getattr(s, "is_bold", False) for s in line.spans) if line.spans else False
+                is_company = any(kw in line_clean.lower() for kw in ["inc", "ltd", "corp", "llc", "gmbh", "company", "associates", "group", "solutions", "services", "hospital", "clinic", "university", "department"])
+                is_head = (
+                    (line.font_size >= 12.5 or line.font_size > (med_fs * 1.15)) or
+                    is_bold or
+                    bool(NUMBERED_HEADING_RE.match(line_clean)) or
+                    (1 <= len(line_clean.split()) <= 6 and line_clean.isupper() and alnum_count >= 3) or
+                    (line.bbox[1] < 180 and is_company and len(line_clean.split()) <= 6)
+                )
+
+                if is_head and not NUMBERED_ITEM_RE.match(line_clean) and not BULLET_ITEM_RE.match(line_clean) and ":" not in line_clean:
+                    current_section = line_clean.rstrip(":")
+                    plain_lbl = "Company Name" if is_company else ("Title" if line.bbox[1] < 180 else "Heading")
+                    fields.append(self._create_detail_dict(
+                        label=plain_lbl,
+                        value=line_clean,
+                        value_confidence=line.confidence,
+                        label_confidence=0.98,
+                        page=line.page,
+                        bbox=bbox,
+                        source="document",
+                        reason="Section heading or title",
+                        structure_type="section_heading",
+                        structure_group="fields",
+                        structure_confidence=0.98,
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=line_clean,
+                    ))
+                    extracted_groundings.add(line_clean)
+                    order_counter += 1
+                    continue
+
+                # Check B: List Item (Numbered or Bulleted)
+                is_numbered = bool(NUMBERED_ITEM_RE.match(line_clean))
+                is_bullet = bool(BULLET_ITEM_RE.match(line_clean))
+
+                if is_numbered or is_bullet:
+                    # Check internal name: text pair inside bullet
+                    int_pair = INTERNAL_PAIR_RE.match(line_clean)
+                    if int_pair:
+                        p_lbl = int_pair.group(1).strip()
+                        p_val = int_pair.group(3).strip()
+                        fields.append(self._create_detail_dict(
+                            label=p_lbl,
+                            value=p_val,
+                            value_confidence=line.confidence,
+                            label_confidence=0.98,
+                            page=line.page,
+                            bbox=bbox,
+                            source="document",
+                            reason="List item with internal label-value pair",
+                            structure_type="list_pair",
+                            structure_group="lists",
+                            structure_confidence=0.98,
+                            section=current_section,
+                            reading_order=order_counter,
+                            hint="",
+                            grounding_text=line_clean,
+                        ))
+                    else:
+                        fields.append(self._create_detail_dict(
+                            label="",
+                            value=line_clean,
+                            value_confidence=line.confidence,
+                            label_confidence=0.98,
+                            page=line.page,
+                            bbox=bbox,
+                            source="document",
+                            reason="Structured list item",
+                            structure_type="list_item",
+                            structure_group="lists",
+                            structure_confidence=0.98,
+                            section=current_section,
+                            reading_order=order_counter,
+                            hint="",
+                            grounding_text=line_clean,
+                        ))
+                    extracted_groundings.add(line_clean)
+                    order_counter += 1
+                    continue
+
+                # Check C: Genuine Label-Value Pair (Colon or Aligned Table Columns)
                 pair = self._extract_same_line_pair(line, pw, ph)
                 if pair:
-                    fields.extend(self._process_candidate_pair(pair, line.page, "document", extracted_groundings, pw, ph))
-                else:
-                    bbox = self._normalize_bbox(line.bbox, pw, ph)
-                    is_head = (line.font_size >= 13.0 or b.style == "bold" or b.block_role == "headline")
-                    
-                    # Rule 3: Do not create rows called "needs label" from noise or unlabelled fragments unless meaningful heading
-                    if not is_head and alnum_count < 4:
-                        continue
+                    p_lbl, p_val, p_conf, p_bbox, p_grounding = pair
+                    fields.append(self._create_detail_dict(
+                        label=p_lbl,
+                        value=p_val,
+                        value_confidence=p_conf,
+                        label_confidence=0.98,
+                        page=line.page,
+                        bbox=p_bbox,
+                        source="document",
+                        reason="Label and value pair on same line",
+                        structure_type="label_value_pair",
+                        structure_group="fields",
+                        structure_confidence=0.98,
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=p_grounding,
+                    ))
+                    extracted_groundings.add(line_clean)
+                    order_counter += 1
+                    continue
 
+                # Check D: Block with no label (Requirement B: shown with plain label such as "Title" or "Name", never "needs label")
+                is_short_block = len(line_clean.split()) <= 6
+                if is_short_block or is_company:
+                    plain_label = "Company Name" if is_company else ("Title" if line.bbox[1] < 180 else "Name")
+                    fields.append(self._create_detail_dict(
+                        label=plain_label,
+                        value=line_clean,
+                        value_confidence=line.confidence,
+                        label_confidence=0.95,
+                        page=line.page,
+                        bbox=bbox,
+                        source="document",
+                        reason="Unlabelled entity or title block",
+                        structure_type="label_value_pair",
+                        structure_group="fields",
+                        structure_confidence=0.95,
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=line_clean,
+                    ))
+                else:
                     fields.append(self._create_detail_dict(
                         label="",
                         value=line_clean,
                         value_confidence=line.confidence,
-                        label_confidence=None,
+                        label_confidence=0.95,
                         page=line.page,
                         bbox=bbox,
                         source="document",
-                        reason="",
-                        suggested_label="",
-                        alternatives=[],
-                        grounding_text=line_clean,
-                        hint="" if is_head else "",
-                        structure_type="heading" if is_head else "form_row",
+                        reason="Paragraph text",
+                        structure_type="paragraph",
                         structure_group="fields",
                         structure_confidence=0.95,
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=line_clean,
                     ))
-                    extracted_groundings.add(line_clean)
+                extracted_groundings.add(line_clean)
+                order_counter += 1
+
+            # Process any non-text extras for this page
+            for extra in p_extras:
+                ex_type = extra["type"]
+                if ex_type == "table_total":
+                    tot = extra["data"]
+                    fields.append(self._create_detail_dict(
+                        label=tot["label"],
+                        value=tot["value"],
+                        value_confidence=tot.get("confidence", 0.98),
+                        label_confidence=0.98,
+                        page=p_num,
+                        bbox=tot.get("bbox"),
+                        source="document",
+                        reason="Attached total beneath table grid",
+                        structure_type="label_value_pair",
+                        structure_group="tables",
+                        structure_confidence=0.98,
+                        region_id=extra.get("table_id"),
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=tot.get("raw_text", tot["value"]),
+                    ))
+                    order_counter += 1
+                elif ex_type == "checkbox_group":
+                    r = extra["region"]
+                    for opt in r.metadata.get("options", []):
+                        opt_lbl = opt.get("label", "Option")
+                        opt_state = opt.get("state", "empty")
+                        mark_char = "X" if opt_state == "selected" else ("?" if opt_state == "unclear" else " ")
+                        state_str = f"[{mark_char}] {opt_state.title()}"
+                        fields.append(self._create_detail_dict(
+                            label=opt_lbl,
+                            value=state_str,
+                            value_confidence=opt.get("confidence", 0.98),
+                            label_confidence=0.98,
+                            page=p_num,
+                            bbox=r.bbox,
+                            source="document",
+                            reason=f"Form option marked {opt_state}",
+                            structure_type="checkbox_group",
+                            structure_group="checkboxes",
+                            structure_confidence=0.98,
+                            region_id=r.id,
+                            section=current_section,
+                            reading_order=order_counter,
+                            hint="",
+                            grounding_text=f"[{mark_char}] {opt_lbl}",
+                        ))
+                        order_counter += 1
+                elif ex_type == "signature_stamp":
+                    r = extra["region"]
+                    sig_kind = r.metadata.get("kind", "signature").title()
+                    signer = r.metadata.get("printed_signer")
+                    s_date = r.metadata.get("signature_date")
+                    if signer and s_date:
+                        sig_val = f"{sig_kind} present (Signed by: {signer}, Date: {s_date})"
+                    elif signer:
+                        sig_val = f"{sig_kind} present (Signed by: {signer})"
+                    else:
+                        sig_val = f"{sig_kind} present"
+                    fields.append(self._create_detail_dict(
+                        label=sig_kind,
+                        value=sig_val,
+                        value_confidence=r.confidence,
+                        label_confidence=0.95,
+                        page=p_num,
+                        bbox=r.bbox,
+                        source="document",
+                        reason=f"{sig_kind} verified on document",
+                        structure_type="signature_stamp",
+                        structure_group="signatures_and_stamps",
+                        structure_confidence=0.95,
+                        region_id=r.id,
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=r.text,
+                    ))
+                    order_counter += 1
 
         # 5. Filter out placeholders and fields where label is identical to value
         clean_fields = []
@@ -1410,7 +1641,7 @@ class LayoutAwareExtractor:
             source=source,
             grounding_text=grounding,
             suggested_label=lbl if source == "generated" else "",
-            hint="" if lbl else "needs label",
+            hint="",
         )]
 
     def _create_detail_dict(
@@ -1431,16 +1662,26 @@ class LayoutAwareExtractor:
         structure_group: str = "fields",
         structure_confidence: float = 0.95,
         region_id: Optional[str] = None,
+        section: str = "",
+        reading_order: int = 0,
     ) -> Dict[str, Any]:
         has_label = bool(label and label.strip())
         v_conf = round(float(value_confidence), 4)
 
         if not has_label:
-            l_conf = None
-            overall_conf = round(v_conf * 0.85, 4)
-            needs_rev = True
-            if not hint:
-                hint = "suggested" if suggested_label else "needs label"
+            # Requirement B: A block with no label becomes a heading or a name, and it is shown with a plain label such as "Title" or "Name", never "needs label".
+            if structure_type in ["section_heading", "heading", "list_item", "paragraph"]:
+                l_conf = None
+                overall_conf = v_conf
+                hint = ""
+                needs_rev = v_conf < self.review_threshold
+            else:
+                label = "Company Name" if any(kw in value.lower() for kw in ["inc", "ltd", "corp", "llc", "gmbh", "company"]) else "Name"
+                has_label = True
+                l_conf = 0.95
+                overall_conf = v_conf
+                hint = ""
+                needs_rev = False
         else:
             l_conf = round(float(label_confidence), 4) if label_confidence is not None else (0.98 if source == "document" else 0.88)
             overall_conf = round(math.sqrt(v_conf * l_conf), 4)
@@ -1458,6 +1699,8 @@ class LayoutAwareExtractor:
             "structure_type": structure_type,
             "structure_group": structure_group,
             "region_id": region_id,
+            "section": section,
+            "reading_order": reading_order,
             "source": source,
             "page": page,
             "bbox": bbox,

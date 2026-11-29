@@ -121,6 +121,9 @@ class FieldPayload(BaseModel):
     structure_group: Optional[str] = "fields"
     structure_confidence: Optional[float] = 1.0
     region_id: Optional[str] = None
+    section: Optional[str] = "Overview"
+    reading_order: Optional[int] = 1
+    order: Optional[int] = 1
     reason: Optional[str] = ""
     suggested_label: Optional[str] = ""
     hint: Optional[str] = ""
@@ -304,27 +307,35 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
             logger.info(f"File {f.original_name} failed reading: {clean_reason}")
             return
 
+        def _clean_pg_text(val: Any) -> Any:
+            if isinstance(val, str):
+                return val.replace("\x00", "")
+            elif isinstance(val, dict):
+                return {k: _clean_pg_text(v) for k, v in val.items()}
+            elif isinstance(val, list):
+                return [_clean_pg_text(x) for x in val]
+            return val
+
         f.page_count = len(pipe_res.get("page_conditions", [1])) or 1
-        f.doc_type = pipe_res.get("type", "Document")
-        f.page_condition = pipe_res.get("page_quality", "clean")
-        f.document_summary = pipe_res.get("summary")
-        f.tags = json.dumps(pipe_res.get("tags", []))
-        f.raw_text_by_page = json.dumps(pipe_res.get("raw_text_by_page", {}))
-        f.tables_data = json.dumps(pipe_res.get("tables", []))
-        f.regions_data = json.dumps(pipe_res.get("regions", []))
+        f.doc_type = _clean_pg_text(pipe_res.get("type", "Document"))
+        f.page_condition = _clean_pg_text(pipe_res.get("page_quality", "clean"))
+        f.document_summary = _clean_pg_text(pipe_res.get("summary"))
+        f.tags = json.dumps(_clean_pg_text(pipe_res.get("tags", [])))
+        f.raw_text_by_page = json.dumps(_clean_pg_text(pipe_res.get("raw_text_by_page", {})))
+        f.tables_data = json.dumps(_clean_pg_text(pipe_res.get("tables", [])))
+        f.regions_data = json.dumps(_clean_pg_text(pipe_res.get("regions", [])))
         f.pipeline_version = pipe_res.get("pipeline_version", "2.3.0")
         f.registry_version = pipe_res.get("registry_version", "2.3.0")
 
         extracted_fields = pipe_res.get("fields", [])
 
-        # Sort fields: labelled rows first, unlabelled rows below them
-        sorted_details = sorted(
-            extracted_fields,
-            key=lambda d: (1 if not (d.get("label") and d.get("label").strip()) else 0, d.get("page", 1))
-        )
+        # Sort fields: keep top-to-bottom reading order intact
+        sorted_details = extracted_fields
 
         new_fields = []
         for pos, d in enumerate(sorted_details):
+            clean_lbl = _clean_pg_text(d.get("label", ""))
+            clean_val = _clean_pg_text(d.get("value", ""))
             meta_dict = {
                 "value_confidence": d.get("value_confidence", d.get("confidence", 1.0)),
                 "label_confidence": d.get("label_confidence"),
@@ -332,22 +343,24 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 "structure_group": d.get("structure_group", "fields"),
                 "structure_confidence": d.get("structure_confidence", 1.0),
                 "region_id": d.get("region_id"),
-                "reason": d.get("reason", ""),
-                "suggested_label": d.get("suggested_label", ""),
-                "alternatives": d.get("alternatives", []),
-                "hint": d.get("hint", ""),
-                "grounding_span": d.get("grounding_span"),
+                "section": _clean_pg_text(d.get("section", "Overview")),
+                "reading_order": d.get("reading_order", pos + 1),
+                "reason": _clean_pg_text(d.get("reason", "")),
+                "suggested_label": _clean_pg_text(d.get("suggested_label", "")),
+                "alternatives": _clean_pg_text(d.get("alternatives", [])),
+                "hint": _clean_pg_text(d.get("hint", "")),
+                "grounding_span": _clean_pg_text(d.get("grounding_span")),
                 "split_suggestion": d.get("split_suggestion"),
                 "in_more_details": d.get("in_more_details", False),
                 "is_promoted": d.get("is_promoted", True),
-                "masked_value": d.get("masked_value"),
+                "masked_value": _clean_pg_text(d.get("masked_value")),
             }
             new_fields.append(FieldModel(
                 file_id=f.id,
-                label=d.get("label", ""),
-                original_label=d.get("original_label", d.get("label", "")),
-                value=d.get("value", ""),
-                original_value=d.get("original_value", d.get("value", "")),
+                label=clean_lbl,
+                original_label=_clean_pg_text(d.get("original_label", clean_lbl)),
+                value=clean_val,
+                original_value=_clean_pg_text(d.get("original_value", clean_val)),
                 confidence=float(d.get("confidence", 1.0)),
                 source=d.get("source", "document"),
                 position=pos,
@@ -355,7 +368,7 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 bbox=json.dumps(d.get("bbox")) if d.get("bbox") else None,
                 is_sensitive=bool(d.get("is_sensitive", False)),
                 detector_tag=d.get("detector_tag"),
-                meta_info=json.dumps(meta_dict),
+                meta_info=json.dumps(_clean_pg_text(meta_dict)),
             ))
 
         final_status = "Done, check" if pipe_res.get("needs_review") else "Done"
@@ -796,6 +809,8 @@ def get_batch(
                 "structure_group": meta.get("structure_group", "fields"),
                 "structure_confidence": meta.get("structure_confidence", 1.0),
                 "region_id": meta.get("region_id"),
+                "section": meta.get("section", "Overview"),
+                "reading_order": meta.get("reading_order", fld.position + 1),
                 "src": fld.source,
                 "page": fld.page or 1,
                 "bbox": json.loads(fld.bbox) if fld.bbox else None,
@@ -954,6 +969,16 @@ def get_batch(
         "summary": batch_summary,
         "files": files_data,
     }
+
+
+@router.get("/batches/{batch_id}/files")
+def get_batch_files_list(
+    batch_id: str,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    batch_data = get_batch(batch_id, user, db)
+    return batch_data["files"]
 
 
 @router.get("/files/{file_id}")
@@ -1203,11 +1228,8 @@ def update_file_fields(
     # Delete old fields
     db.query(FieldModel).filter(FieldModel.file_id == f.id).delete()
 
-    # Part 3: Sort fields so rows with no label sort below labelled rows
-    sorted_items = sorted(
-        payload.fields,
-        key=lambda x: (1 if not x.label.strip() else 0, x.page or 1)
-    )
+    # Preserve document's own sequential reading order
+    sorted_items = list(payload.fields)
 
     has_low_conf = False
     has_unlabelled = False
@@ -1218,11 +1240,15 @@ def update_file_fields(
         orig_val = (item.orig if item.orig is not None else val).strip()
         src = item.src or "read"
         conf = item.conf if item.conf is not None else 1.0
+        stype = getattr(item, "structure_type", "label_value_pair") or "label_value_pair"
+        sec = getattr(item, "section", None) or "Overview"
+        order_val = getattr(item, "reading_order", None) or getattr(item, "order", None) or (pos + 1)
 
         if not lbl and not val:
             continue
 
-        if not lbl and val:
+        # Only standalone pairs without labels are unlabelled
+        if not lbl and val and stype in ["label_value_pair", "pair"]:
             has_unlabelled = True
 
         # Detect edit: either label or value changed, or was marked edited
@@ -1238,10 +1264,12 @@ def update_file_fields(
         meta_dict = {
             "value_confidence": item.val_conf if item.val_conf is not None else conf,
             "label_confidence": item.lbl_conf,
-            "structure_type": getattr(item, "structure_type", "label_value_pair") or "label_value_pair",
+            "structure_type": stype,
             "structure_group": getattr(item, "structure_group", "fields") or "fields",
             "structure_confidence": getattr(item, "structure_confidence", 1.0) or 1.0,
             "region_id": getattr(item, "region_id", None),
+            "section": sec,
+            "reading_order": order_val,
             "reason": getattr(item, "reason", "") or "",
             "suggested_label": getattr(item, "suggested_label", "") or "",
             "hint": getattr(item, "hint", "") or "",
@@ -1775,9 +1803,34 @@ def download_batch_zip(
         zf.writestr("index.csv", csv_bytes)
         zf.writestr("results.csv", csv_bytes)
 
-        # 3. Build results.xlsx (one sheet per document type)
+        # 2b. Build structured_details.csv (section, label, value, order per Requirement E)
+        struct_csv_buf = io.StringIO()
+        struct_csv_writer = csv.writer(struct_csv_buf, quoting=csv.QUOTE_MINIMAL)
+        struct_csv_writer.writerow(["File", "Page", "Section", "Label", "Value", "Type", "Order"])
+
+        # 3. Build results.xlsx (one sheet per document type + Structured Details sheet)
         wb = openpyxl.Workbook()
         wb.remove(wb.active)  # Remove default initial sheet
+
+        ws_struct = wb.create_sheet(title="Structured Details")
+        ws_struct.append(["File", "Page", "Section", "Label", "Value", "Type", "Order"])
+
+        for f in batch.files:
+            for fld in f.fields:
+                meta = {}
+                if getattr(fld, "meta_info", None):
+                    try:
+                        meta = json.loads(fld.meta_info)
+                    except Exception:
+                        meta = {}
+                sec = meta.get("section", "Overview")
+                stype = meta.get("structure_type", "label_value_pair")
+                order = meta.get("reading_order", fld.position + 1)
+                row_item = [f.original_name, fld.page or 1, sec, fld.label, fld.value, stype, order]
+                struct_csv_writer.writerow(row_item)
+                ws_struct.append(row_item)
+
+        zf.writestr("structured_details.csv", struct_csv_buf.getvalue().encode("utf-8-sig"))
 
         # Group files by doc_type
         groups: Dict[str, List[FileModel]] = {}

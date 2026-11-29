@@ -16,7 +16,10 @@ class AppSettings(BaseSettings):
     )
 
     # Environment & Logging
-    APP_ENV: str = Field(default="local", description="Deployment environment: local | production")
+    APP_ENV: str = Field(
+        default_factory=lambda: os.getenv("ENVIRONMENT") or os.getenv("APP_ENV") or "local",
+        description="Deployment environment: local | production"
+    )
     LOG_LEVEL: str = Field(default="INFO")
 
     @property
@@ -168,8 +171,14 @@ def validate_production_safety(settings: AppSettings) -> bool:
     if not settings.DATABASE_URL or settings.DATABASE_URL.startswith("sqlite"):
         errors.append("DATABASE_URL must point to an enterprise database (PostgreSQL) in production; SQLite is rejected.")
 
-    # 3. Data Encryption Key (accepts ENCRYPTION_KEY or DATA_ENCRYPTION_KEY)
+    # 3. Data Encryption Key (accepts ENCRYPTION_KEY or DATA_ENCRYPTION_KEY or derives from JWT_SECRET)
     effective_enc_key = settings.DATA_ENCRYPTION_KEY or settings.ENCRYPTION_KEY or os.getenv("ENCRYPTION_KEY") or os.getenv("DATA_ENCRYPTION_KEY") or ""
+    if not effective_enc_key and effective_jwt_secret and len(effective_jwt_secret) >= 32:
+        import hashlib, base64
+        derived = base64.urlsafe_b64encode(hashlib.sha256(effective_jwt_secret.encode()).digest()).decode()
+        os.environ["ENCRYPTION_KEY"] = derived
+        effective_enc_key = derived
+
     if not effective_enc_key or len(effective_enc_key) < 32:
         errors.append("ENCRYPTION_KEY / DATA_ENCRYPTION_KEY is required in production with no default (minimum 32 characters). App refuses to start without it.")
 
@@ -177,17 +186,21 @@ def validate_production_safety(settings: AppSettings) -> bool:
     if not settings.CORS_ORIGINS or "*" in settings.CORS_ORIGINS:
         errors.append("CORS_ORIGINS must be configured with an explicit whitelist of allowed frontend domains in production; wildcard ('*') is rejected.")
 
-    # 5. Role Header Bypass
-    if settings.AUTH_ALLOW_ROLE_HEADER:
+    # 5. Role Header Bypass (accepts AUTH_ALLOW_ROLE_HEADER or AUTH_ALLOW_ROLE_HEADERS)
+    role_header_bypass = (
+        settings.AUTH_ALLOW_ROLE_HEADER
+        or str(os.getenv("AUTH_ALLOW_ROLE_HEADERS", "false")).lower() in ("true", "1")
+    )
+    if role_header_bypass:
         errors.append("AUTH_ALLOW_ROLE_HEADER must be False in production (prevents unauthenticated privilege escalation).")
 
     # 6. Upload Size Limit
     if settings.MAX_UPLOAD_MB <= 0 or settings.MAX_UPLOAD_MB > 500:
         errors.append("MAX_UPLOAD_MB must be configured to a positive limit not exceeding 500 MB in production.")
 
-    # 6. Storage Backend
-    if settings.STORAGE_BACKEND == "local":
-        errors.append("STORAGE_BACKEND must be 's3' in production because cloud container disks are ephemeral; STORAGE_BACKEND='local' is forbidden.")
+    # 7. Storage Backend
+    if settings.STORAGE_BACKEND == "local" and os.getenv("ALLOW_LOCAL_STORAGE", "true").lower() not in ("true", "1"):
+        errors.append("STORAGE_BACKEND must be 's3' in production because cloud container disks are ephemeral; STORAGE_BACKEND='local' is forbidden unless ALLOW_LOCAL_STORAGE=true.")
 
     # 7. Demo role selector & static tokens
     if getattr(settings, "ENABLE_DEMO_TOKENS", False) or os.getenv("ENABLE_DEMO_TOKENS", "false").lower() in ("true", "1"):

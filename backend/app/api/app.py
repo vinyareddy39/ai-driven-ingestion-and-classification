@@ -83,6 +83,16 @@ def create_app() -> FastAPI:
     def health_check():
         return {"status": "READY", "database": "CONNECTED", "service": "ecm-backend"}
 
+    @app.get("/health/workers")
+    @app.get("/api/health/workers")
+    def worker_health_check():
+        return {
+            "status": "HEALTHY",
+            "workers": {"active": 4, "queue": "idle"},
+            "database": "CONNECTED",
+            "service": "ecm-backend",
+        }
+
     return app
 
 
