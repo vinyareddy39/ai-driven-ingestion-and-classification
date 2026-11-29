@@ -405,13 +405,18 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 "provider": "generalized_pipeline",
                 "details_count": len(new_fields),
                 "sensitive_count": sens_count,
+                "type_confidence": pipe_res.get("type_confidence", 0.95),
+                "top_candidates": pipe_res.get("top_candidates", []),
+                "best_guess": pipe_res.get("best_guess", {"type": f.doc_type, "score": pipe_res.get("type_confidence", 0.95)}),
+                "second_guess": pipe_res.get("second_guess", None),
+                "type_explanation": pipe_res.get("type_explanation", ""),
             })
             safe_commit(db)
 
-        # Ephemeral storage cleanup: delete local temporary file after processing
+        # Ephemeral storage cleanup: keep file for zip export if ALLOW_LOCAL_EXPORT is True
         from app.core.config import get_app_settings
         app_settings = get_app_settings()
-        if getattr(app_settings, "DELETE_UPLOAD_AFTER_PROCESSING", True):
+        if getattr(app_settings, "DELETE_UPLOAD_AFTER_PROCESSING", False) and not getattr(app_settings, "ALLOW_LOCAL_EXPORT", True):
             if os.path.exists(f.stored_path):
                 try:
                     os.remove(f.stored_path)
@@ -905,6 +910,11 @@ def get_batch(
             "name": f.original_name,
             "relative_path": f.relative_path or f.original_name,
             "type": doc_type_val,
+            "type_confidence": timings_dict.get("type_confidence", 0.95),
+            "top_candidates": timings_dict.get("top_candidates", [{"type": doc_type_val, "score": 0.95}]),
+            "best_guess": timings_dict.get("best_guess", {"type": doc_type_val, "score": 0.95}),
+            "second_guess": timings_dict.get("second_guess", None),
+            "type_explanation": timings_dict.get("type_explanation", f"Classified as {doc_type_val}"),
             "cond": f.page_condition or "clean",
             "dup": dup_val,
             "status": clean_status,
@@ -1067,12 +1077,24 @@ def get_file(
     if dup_val == f.original_name:
         dup_val = None
 
+    timings_dict = {}
+    if getattr(f, "stage_timings", None):
+        try:
+            timings_dict = json.loads(f.stage_timings)
+        except Exception:
+            timings_dict = {}
+
     return {
         "id": f.id,
         "batch_id": f.batch_id,
         "name": f.original_name,
         "relative_path": f.relative_path or f.original_name,
         "type": doc_type_val,
+        "type_confidence": timings_dict.get("type_confidence", 0.95),
+        "top_candidates": timings_dict.get("top_candidates", [{"type": doc_type_val, "score": 0.95}]),
+        "best_guess": timings_dict.get("best_guess", {"type": doc_type_val, "score": 0.95}),
+        "second_guess": timings_dict.get("second_guess", None),
+        "type_explanation": timings_dict.get("type_explanation", f"Classified as {doc_type_val}"),
         "cond": f.page_condition or "clean",
         "dup": dup_val,
         "status": clean_status,
@@ -1317,6 +1339,82 @@ def update_file_fields(
     db.commit()
 
     return {"message": "Saved successfully", "status": f.status}
+
+
+class UpdateDocTypeRequest(BaseModel):
+    doc_type: str
+
+
+@router.patch("/files/{file_id}/type")
+def update_file_document_type(
+    file_id: str,
+    payload: UpdateDocTypeRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Update or confirm document type for a file by reviewer."""
+    f = (
+        db.query(FileModel)
+        .join(BatchModel, BatchModel.id == FileModel.batch_id)
+        .filter(FileModel.id == file_id, BatchModel.user_id == user.id)
+        .first()
+    )
+    if not f:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    new_type = _clean_pg_text(payload.doc_type.strip())
+    if not new_type:
+        raise HTTPException(status_code=400, detail="Document type cannot be empty")
+
+    f.doc_type = new_type
+    f.status = "Reviewed"
+    f.stage = "Done"
+
+    # Update classification metadata in stage_timings
+    timings_dict = {}
+    if getattr(f, "stage_timings", None):
+        try:
+            timings_dict = json.loads(f.stage_timings)
+        except Exception:
+            timings_dict = {}
+    timings_dict["reviewer_confirmed_type"] = new_type
+    timings_dict["type_confidence"] = 1.0
+    f.stage_timings = json.dumps(timings_dict)
+
+    safe_commit(db)
+    return {
+        "message": "Document type confirmed successfully",
+        "file_id": f.id,
+        "doc_type": f.doc_type,
+        "status": f.status,
+    }
+
+
+@router.get("/taxonomy/types")
+@router.get("/admin/document-types")
+def get_document_taxonomy_types():
+    """Plain list of known document types visible to admins and reviewers."""
+    from app.core.config_loader import ConfigLoader
+    loader = ConfigLoader.get_instance()
+    tax = loader.taxonomy
+    types_list = []
+    for k, v in tax.items():
+        if k in ("unknown",):
+            continue
+        types_list.append({
+            "id": k,
+            "title": v.get("title", k.replace("_", " ").title()),
+            "description": v.get("description", ""),
+            "sample_keywords": v.get("keywords", [])[:6],
+            "field_concepts": v.get("field_concepts", [])[:6],
+        })
+
+    return {
+        "version": loader.taxonomy_metadata.get("version", "2.5.0"),
+        "total_types": len(types_list),
+        "types": types_list,
+        "how_to_add_new_type": "Add the type entry with keywords, field_concepts, and structural_cues to backend/config/taxonomy.yaml and trigger retraining via scratch/train_classifier.py. No code changes required.",
+    }
 
 
 @router.post("/files/{file_id}/regions/{region_id}/reclassify")
@@ -1764,9 +1862,12 @@ def download_batch_zip(
 
     zip_buffer = io.BytesIO()
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        # 1. Add original files preserving original relative folder structure
+        # 1. Add files sorted by final document type (following reviewer corrections)
         for f in batch.files:
             if os.path.exists(f.stored_path):
+                # Clean folder name based on final doc_type
+                clean_type_folder = re.sub(r'[\\/*?:"<>|]', '_', f.doc_type or "General document").strip()
+                zf.write(f.stored_path, arcname=f"sorted_by_type/{clean_type_folder}/{f.original_name}")
                 rel = (f.relative_path or f.original_name).replace("\\", "/").lstrip("/")
                 zf.write(f.stored_path, arcname=f"original_documents/{rel}")
 

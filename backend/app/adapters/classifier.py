@@ -12,13 +12,17 @@ ALL_CLASSES = [
     "invoice",
     "receipt",
     "contract",
-    "kyc_form",
+    "letter",
+    "meeting_notes",
+    "memo",
+    "form",
+    "id_document",
     "bank_statement",
+    "report",
+    "resume",
     "medical_report",
     "purchase_order",
-    "letter",
-    "claim_form",
-    "unknown",
+    "general_document",
 ]
 
 
@@ -29,7 +33,7 @@ class SklearnDocumentClassifier(Classifier):
         self,
         model_path: Optional[str] = None,
         model_name: str = "tfidf_logistic_regression",
-        model_version: str = "v1.0.0",
+        model_version: str = "v2.5.0",
     ):
         self.model_name = model_name
         self.model_version = model_version
@@ -71,22 +75,32 @@ class SklearnDocumentClassifier(Classifier):
         text_lower = text.lower()
         scores = {c: 0.05 for c in ALL_CLASSES}
 
-        if "invoice" in text_lower or "total amount" in text_lower or "due date" in text_lower:
+        if any(w in text_lower for w in ["invoice", "total amount", "due date", "bill to", "subtotal"]):
             scores["invoice"] += 0.85
-        if "agreement" in text_lower or "parties" in text_lower or "hereby agree" in text_lower or "contract" in text_lower:
+        if any(w in text_lower for w in ["receipt", "total paid", "payment received", "cash", "merchant", "pos terminal"]):
+            scores["receipt"] += 0.88
+        if any(w in text_lower for w in ["agreement", "parties", "hereby agree", "contract", "confidentiality"]):
             scores["contract"] += 0.85
-        if "kyc" in text_lower or "customer identification" in text_lower or "passport" in text_lower or "nationality" in text_lower:
-            scores["kyc_form"] += 0.88
-        if "bank statement" in text_lower or "account number" in text_lower or "opening balance" in text_lower or "closing balance" in text_lower:
-            scores["bank_statement"] += 0.88
-        if "medical report" in text_lower or "patient id" in text_lower or "diagnosis" in text_lower or "physician" in text_lower:
-            scores["medical_report"] += 0.88
-        if "purchase order" in text_lower or "po number" in text_lower or "vendor" in text_lower:
-            scores["purchase_order"] += 0.85
-        if "dear" in text_lower or "sincerely" in text_lower or "subject:" in text_lower or "to whom it may concern" in text_lower:
+        if any(w in text_lower for w in ["dear", "sincerely", "regards", "yours faithfully", "best regards"]):
             scores["letter"] += 0.80
-        if "insurance claim" in text_lower or "claimant" in text_lower or "incident date" in text_lower or "claim amount" in text_lower:
-            scores["claim_form"] += 0.88
+        if any(w in text_lower for w in ["meeting notes", "meeting minutes", "attendees", "action items", "agenda"]):
+            scores["meeting_notes"] += 0.90
+        if any(w in text_lower for w in ["memorandum", "memo to:", "memo from:", "internal memo", "interoffice memo"]):
+            scores["memo"] += 0.90
+        if any(w in text_lower for w in ["application form", "registration form", "intake form", "applicant signature"]):
+            scores["form"] += 0.85
+        if any(w in text_lower for w in ["passport", "identity card", "national id", "driver license", "driving license", "date of birth"]):
+            scores["id_document"] += 0.92
+        if any(w in text_lower for w in ["bank statement", "account number", "opening balance", "closing balance", "ledger balance"]):
+            scores["bank_statement"] += 0.88
+        if any(w in text_lower for w in ["report", "executive summary", "quarterly report", "audit report", "findings and recommendations"]):
+            scores["report"] += 0.85
+        if any(w in text_lower for w in ["resume", "curriculum vitae", "work experience", "education", "technical skills"]):
+            scores["resume"] += 0.92
+        if any(w in text_lower for w in ["medical report", "patient id", "diagnosis", "physician", "prescription", "vital signs"]):
+            scores["medical_report"] += 0.88
+        if any(w in text_lower for w in ["purchase order", "po number", "vendor", "requisition", "ship to"]):
+            scores["purchase_order"] += 0.85
 
         # Normalize to probability distribution
         total = sum(scores.values())
@@ -94,11 +108,10 @@ class SklearnDocumentClassifier(Classifier):
         best_class = max(probs, key=probs.get)
         best_conf = probs[best_class]
 
-        # If top confidence is low or text is too short/generic, classify as unknown
-        if best_conf < 0.45 or len(text.strip().split()) < 5:
-            best_class = "unknown"
-            probs["unknown"] = 0.90
-            best_conf = 0.90
+        # Never return unknown - fallback to general_document if no specific class matches
+        if best_conf < 0.25 or len(text.strip().split()) < 4:
+            best_class = "general_document"
+            best_conf = max(best_conf, 0.40)
 
         return ClassificationResult(
             predicted_class=best_class,
@@ -116,25 +129,13 @@ class SklearnDocumentClassifier(Classifier):
         if self.pipeline is None:
             return self._heuristic_predict(text)
 
-        cleaned_text = [text if text.strip() else "unknown document text"]
+        cleaned_text = [text if text.strip() else "general document overview text"]
         classes = list(self.pipeline.classes_)
-        clf = getattr(self.pipeline, "named_steps", {}).get("clf", None)
 
-        if clf is not None and hasattr(clf, "decision_function"):
-            try:
-                feat_transformer = self.pipeline.named_steps["features"]
-                feat = feat_transformer.transform(cleaned_text)
-                logits = clf.decision_function(feat)[0]
-
-                # Calibrate temperature (T=0.38) to overcome multi-class softmax dilution on short clean documents
-                T = 0.38
-                scaled_logits = (logits - np.max(logits)) / T
-                exp_scaled = np.exp(scaled_logits)
-                probas = exp_scaled / np.sum(exp_scaled)
-            except Exception:
-                probas = self.pipeline.predict_proba(cleaned_text)[0]
-        else:
+        try:
             probas = self.pipeline.predict_proba(cleaned_text)[0]
+        except Exception:
+            return self._heuristic_predict(text)
 
         prob_dict = {str(c): float(p) for c, p in zip(classes, probas)}
         # Ensure all standard classes exist in dict
@@ -145,10 +146,10 @@ class SklearnDocumentClassifier(Classifier):
         best_class = max(prob_dict, key=prob_dict.get)
         confidence = float(prob_dict[best_class])
 
-        # If highest confidence is below uncertainty threshold, escalate to unknown
-        if confidence < 0.40:
-            best_class = "unknown"
-            confidence = float(prob_dict.get("unknown", confidence))
+        # If highest confidence is very weak or flat across all classes, use general_document
+        if confidence < 0.20:
+            best_class = "general_document"
+            confidence = max(confidence, 0.35)
 
         return ClassificationResult(
             predicted_class=best_class,
@@ -174,23 +175,35 @@ _classifier_singleton: Optional[Classifier] = None
 
 
 def get_classifier(model_version: Optional[str] = None) -> Classifier:
-    """Factory returning configured or versioned classifier."""
+    """Factory returning configured or versioned classifier, guaranteed to search all valid locations."""
     global _classifier_singleton
     settings = get_app_settings()
     model_dir = Path(settings.MODEL_ARTIFACTS_DIR)
 
+    search_dirs = [
+        model_dir,
+        Path(__file__).resolve().parent.parent.parent / "data" / "models",
+        Path(__file__).resolve().parent.parent.parent / "tests-data" / "models",
+        Path.cwd() / "data" / "models",
+        Path.cwd() / "backend" / "data" / "models",
+        Path.cwd() / "tests-data" / "models",
+        Path.cwd() / "backend" / "tests-data" / "models",
+    ]
+
+    target_files = []
     if model_version:
-        target_path = model_dir / f"classifier_{model_version}.joblib"
-        if target_path.exists():
-            return SklearnDocumentClassifier(
-                model_path=str(target_path),
-                model_version=model_version,
-            )
+        target_files.append(f"classifier_{model_version}.joblib")
+    target_files.extend(["classifier_v2.joblib", "classifier_v1.joblib"])
+
+    for sdir in search_dirs:
+        for fname in target_files:
+            candidate = sdir / fname
+            if candidate.exists():
+                return SklearnDocumentClassifier(
+                    model_path=str(candidate),
+                    model_version=model_version or "v2.5.0",
+                )
 
     if _classifier_singleton is None:
-        default_model_path = model_dir / "classifier_v1.joblib"
-        if default_model_path.exists():
-            _classifier_singleton = SklearnDocumentClassifier(model_path=str(default_model_path))
-        else:
-            _classifier_singleton = SklearnDocumentClassifier()
+        _classifier_singleton = SklearnDocumentClassifier()
     return _classifier_singleton

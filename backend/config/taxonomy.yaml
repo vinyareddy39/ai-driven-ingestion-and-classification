@@ -2,10 +2,10 @@
 # Declarative, editable taxonomy for generalized document classification.
 # New document types can be added here without modifying application source code.
 
-version: "2.1.0"
-default_class: "unknown"
-ambiguity_margin: 0.15
-minimum_confidence: 0.50
+version: "2.5.0"
+default_class: "general_document"
+ambiguity_margin: 0.12
+minimum_confidence: 0.45
 
 taxonomy:
   invoice:
@@ -36,14 +36,9 @@ taxonomy:
       - "subtotal"
     negative_keywords:
       - "not an invoice"
-      - "not a tax invoice"
-      - "this is not an invoice"
       - "quotation"
-      - "quote"
       - "estimate"
       - "pro forma"
-      - "proforma"
-      - "not a bill"
     structural_cues:
       has_line_items: true
       has_totals_summary: true
@@ -63,6 +58,8 @@ taxonomy:
       - "store"
       - "change due"
       - "auth code"
+      - "total paid"
+      - "tax invoice / receipt"
     field_concepts:
       - "receipt_number"
       - "date"
@@ -72,8 +69,6 @@ taxonomy:
     negative_keywords:
       - "not a receipt"
       - "payment pending"
-      - "not proof of payment"
-      - "amount due"
     structural_cues:
       has_line_items: true
       has_totals_summary: true
@@ -104,14 +99,204 @@ taxonomy:
       - "governing_law"
       - "signatory"
     negative_keywords:
-      - "does not constitute a contract"
-      - "not an agreement"
       - "non-binding"
       - "draft only"
-      - "informal discussion"
     structural_cues:
       has_signature_block: true
       has_numbered_clauses: true
+
+  letter:
+    title: "Letter / Correspondence"
+    description: "Formal letter, memo, or correspondence between individuals or organizations."
+    keywords:
+      - "dear"
+      - "sincerely"
+      - "regards"
+      - "yours faithfully"
+      - "best regards"
+      - "to whom it may concern"
+      - "salutation"
+      - "enclosed please find"
+      - "formal notice"
+    field_concepts:
+      - "sender"
+      - "recipient"
+      - "date"
+      - "subject"
+    structural_cues:
+      has_salutation: true
+      has_signoff: true
+
+  meeting_notes:
+    title: "Meeting Notes / Minutes"
+    description: "Records of proceedings, discussions, attendees, and action items from a meeting."
+    keywords:
+      - "meeting notes"
+      - "meeting minutes"
+      - "attendees"
+      - "action items"
+      - "discussion points"
+      - "agenda"
+      - "minutes of the meeting"
+      - "adjournment"
+      - "next meeting"
+      - "key takeaways"
+    field_concepts:
+      - "meeting_title"
+      - "date"
+      - "attendees"
+      - "facilitator"
+      - "action_items"
+    structural_cues:
+      has_attendees_list: true
+      has_action_items: true
+
+  memo:
+    title: "Memorandum / Memo"
+    description: "Internal organizational communication or policy notice."
+    keywords:
+      - "memorandum"
+      - "memo to:"
+      - "memo from:"
+      - "internal memo"
+      - "interoffice memo"
+      - "notice to staff"
+      - "cc:"
+      - "date:"
+      - "re:"
+    field_concepts:
+      - "to"
+      - "from"
+      - "date"
+      - "subject"
+    structural_cues:
+      has_memo_header: true
+
+  form:
+    title: "Form / Application"
+    description: "Questionnaire, enrollment document, or application form."
+    keywords:
+      - "application form"
+      - "registration form"
+      - "intake form"
+      - "claim form"
+      - "applicant signature"
+      - "form number"
+      - "please print clearly"
+      - "check all that apply"
+      - "section 1:"
+      - "section 2:"
+    field_concepts:
+      - "applicant_name"
+      - "submission_date"
+      - "signature"
+      - "application_id"
+    structural_cues:
+      has_questionnaire_fields: true
+      has_signature_box: true
+
+  id_document:
+    title: "ID Document"
+    description: "Government-issued identity credential, passport, national ID, or driver's license."
+    keywords:
+      - "identity card"
+      - "national id"
+      - "passport"
+      - "driver license"
+      - "driving license"
+      - "date of birth"
+      - "dob"
+      - "identification number"
+      - "id number"
+      - "nationality"
+      - "place of birth"
+      - "expiry date"
+      - "sex"
+    field_concepts:
+      - "full_name"
+      - "id_number"
+      - "date_of_birth"
+      - "expiry_date"
+      - "nationality"
+    structural_cues:
+      has_personal_info_grid: true
+
+  bank_statement:
+    title: "Bank Statement"
+    description: "Official summary of account transactions and balances over a given period."
+    keywords:
+      - "bank statement"
+      - "account statement"
+      - "account number"
+      - "opening balance"
+      - "closing balance"
+      - "withdrawals"
+      - "deposits"
+      - "interest earned"
+      - "transaction date"
+      - "ledger balance"
+      - "available balance"
+      - "statement period"
+    field_concepts:
+      - "account_holder"
+      - "account_number"
+      - "statement_period"
+      - "opening_balance"
+      - "closing_balance"
+      - "bank_name"
+    structural_cues:
+      has_transaction_table: true
+      has_balance_summary: true
+
+  report:
+    title: "Report"
+    description: "Structured analytical, business, audit, quarterly, or technical report."
+    keywords:
+      - "report"
+      - "executive summary"
+      - "quarterly report"
+      - "annual report"
+      - "audit report"
+      - "findings and recommendations"
+      - "table of contents"
+      - "overview"
+      - "analysis"
+      - "conclusion"
+      - "prepared by"
+    field_concepts:
+      - "report_title"
+      - "author"
+      - "date"
+      - "period"
+    structural_cues:
+      has_sections: true
+      has_summary: true
+
+  resume:
+    title: "Resume / CV"
+    description: "Curriculum vitae summarizing professional experience, education, and skills."
+    keywords:
+      - "resume"
+      - "curriculum vitae"
+      - "work experience"
+      - "education"
+      - "skills"
+      - "employment history"
+      - "professional summary"
+      - "certifications"
+      - "bachelor"
+      - "master"
+      - "projects"
+      - "contact information"
+    field_concepts:
+      - "candidate_name"
+      - "email"
+      - "phone"
+      - "experience"
+      - "education"
+    structural_cues:
+      has_chronology: true
+      has_skill_list: true
 
   medical_report:
     title: "Medical Report"
@@ -145,61 +330,9 @@ taxonomy:
       has_clinical_sections: true
       has_provider_header: true
 
-  bank_statement:
-    title: "Bank Statement"
-    description: "Official summary of financial transactions occurring over a given period on a bank account."
-    keywords:
-      - "statement"
-      - "account statement"
-      - "account number"
-      - "opening balance"
-      - "closing balance"
-      - "withdrawals"
-      - "deposits"
-      - "interest earned"
-      - "transaction date"
-      - "ledger balance"
-      - "available balance"
-    field_concepts:
-      - "account_holder"
-      - "account_number"
-      - "statement_period"
-      - "opening_balance"
-      - "closing_balance"
-      - "bank_name"
-    structural_cues:
-      has_transaction_table: true
-      has_balance_summary: true
-
-  kyc_form:
-    title: "KYC / Identification Form"
-    description: "Know Your Customer verification document or identity declaration."
-    keywords:
-      - "kyc"
-      - "identification"
-      - "identity verification"
-      - "national id"
-      - "passport number"
-      - "date of birth"
-      - "nationality"
-      - "residential address"
-      - "proof of identity"
-      - "full legal name"
-      - "declaration"
-    field_concepts:
-      - "full_name"
-      - "id_number"
-      - "id_type"
-      - "date_of_birth"
-      - "nationality"
-      - "address"
-    structural_cues:
-      has_personal_info_grid: true
-      has_declaration: true
-
   purchase_order:
     title: "Purchase Order"
-    description: "Commercial document issued by a buyer committing to pay the seller for specific products."
+    description: "Commercial document issued by a buyer committing to purchase goods or services."
     keywords:
       - "purchase order"
       - "po number"
@@ -210,6 +343,7 @@ taxonomy:
       - "buyer"
       - "approved by"
       - "delivery terms"
+      - "purchase requisition"
     field_concepts:
       - "po_number"
       - "order_date"
@@ -220,47 +354,17 @@ taxonomy:
       has_line_items: true
       has_shipping_details: true
 
-  letter:
-    title: "Letter / Correspondence"
-    description: "Formal letter, memo, or correspondence between individuals or organizations."
+  general_document:
+    title: "General document"
+    description: "Standard document containing text, sections, or lists that does not conform to a specialized business taxonomy."
     keywords:
-      - "dear"
-      - "sincerely"
-      - "regards"
-      - "memorandum"
-      - "to:"
-      - "from:"
-      - "subject:"
-      - "date:"
-      - "attention:"
+      - "document"
+      - "information"
+      - "overview"
+      - "notes"
+      - "general"
     field_concepts:
-      - "sender"
-      - "recipient"
+      - "title"
       - "date"
-      - "subject"
     structural_cues:
-      has_salutation: true
-      has_signoff: true
-
-  claim_form:
-    title: "Claim Form"
-    description: "Insurance or compensation claim submission."
-    keywords:
-      - "claim form"
-      - "claim number"
-      - "claimant"
-      - "policy number"
-      - "incident date"
-      - "loss description"
-      - "claimed amount"
-      - "coverage"
-    field_concepts:
-      - "claim_number"
-      - "policy_number"
-      - "claimant_name"
-      - "incident_date"
-      - "claim_amount"
-    structural_cues:
-      has_incident_details: true
-      has_claimant_signature: true
-
+      has_sections: true

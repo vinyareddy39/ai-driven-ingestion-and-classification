@@ -423,6 +423,25 @@ export const api = {
     return await res.json();
   },
 
+  async updateFileType(fileId: string, docType: string): Promise<any> {
+    const res = await fetch(`${API_BASE}/files/${fileId}/type`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        ...getAuthHeader(),
+      },
+      body: JSON.stringify({ doc_type: docType }),
+    });
+    if (!res.ok) throw new Error('Failed to update document type');
+    return await res.json();
+  },
+
+  async getTaxonomyTypes(): Promise<any> {
+    const res = await fetch(`${API_BASE}/taxonomy/types`);
+    if (!res.ok) throw new Error('Failed to fetch taxonomy types');
+    return await res.json();
+  },
+
   async exportAccountData(): Promise<Blob> {
     const res = await fetch(`${API_BASE}/account/export`, {
       headers: getAuthHeader(),

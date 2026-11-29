@@ -851,6 +851,24 @@ export default function App() {
     setSavedToast('');
   };
 
+  const handleUpdateDocType = async (fileId: string, newType: string) => {
+    try {
+      await api.updateFileType(fileId, newType);
+      if (batch) {
+        setBatch({
+          ...batch,
+          files: batch.files.map((file) =>
+            file.id === fileId ? { ...file, type: newType, status: 'Reviewed' } : file
+          ),
+        });
+      }
+      setSavedToast('Document type updated');
+      setTimeout(() => setSavedToast(''), 3000);
+    } catch (err: any) {
+      console.error('Failed to update document type:', err);
+    }
+  };
+
   const addTableColumn = (tableIdx: number) => {
     const colName = prompt('Enter new column name:');
     if (!colName || !colName.trim()) return;
@@ -1847,12 +1865,68 @@ export default function App() {
                   </div>
 
                   <h1 style={{ overflowWrap: 'anywhere' }}>{f.name}</h1>
-                  <p className="sub">
-                    Type found: {f.type}
-                    {f.dup && f.dup !== f.name
-                      ? `. Same content as ${f.dup}, read again.`
-                      : ''}
-                  </p>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', margin: '6px 0 16px 0' }}>
+                    <div style={{ fontSize: '14px', color: 'var(--text-sub)' }}>
+                      <strong>Document Type:</strong>
+                    </div>
+                    <select
+                      value={f.type || 'General document'}
+                      onChange={(e) => handleUpdateDocType(f.id, e.target.value)}
+                      style={{
+                        padding: '4px 10px',
+                        borderRadius: '6px',
+                        border: '1px solid var(--border-color)',
+                        background: 'var(--card-bg)',
+                        color: 'var(--text-color)',
+                        fontWeight: 600,
+                        fontSize: '14px',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {[
+                        "Invoice",
+                        "Receipt",
+                        "Contract / Agreement",
+                        "Letter / Correspondence",
+                        "Meeting Notes",
+                        "Memo",
+                        "Form",
+                        "ID Document",
+                        "Bank Statement",
+                        "Report",
+                        "Resume / CV",
+                        "Medical Report",
+                        "Purchase Order",
+                        "General document"
+                      ].map((t) => (
+                        <option key={t} value={t}>{t}</option>
+                      ))}
+                    </select>
+
+                    {((f as any).type_confidence != null || (f as any).best_guess?.score != null) && (
+                      <span className="badge" style={{ fontSize: '12px', background: 'var(--badge-bg, rgba(59,130,246,0.1))', color: 'var(--badge-color, #2563eb)', padding: '2px 8px', borderRadius: '4px' }}>
+                        {Math.round(((f as any).type_confidence || (f as any).best_guess?.score || 0.95) * 100)}% match
+                      </span>
+                    )}
+
+                    {((f as any).second_guess?.type || (f as any).top_candidates?.[1]?.type) && (
+                      <span style={{ fontSize: '13px', color: 'var(--text-sub)' }}>
+                        (2nd guess: {(f as any).second_guess?.type || (f as any).top_candidates?.[1]?.type} {Math.round(((f as any).second_guess?.score || (f as any).top_candidates?.[1]?.score || 0) * 100)}%)
+                      </span>
+                    )}
+
+                    {f.status === 'Done, check' && (
+                      <span style={{ fontSize: '12px', color: 'var(--warn-fg)', background: 'var(--warn-bg)', padding: '2px 8px', borderRadius: '4px' }}>
+                        Review Needed
+                      </span>
+                    )}
+
+                    {f.dup && f.dup !== f.name && (
+                      <span style={{ fontSize: '13px', color: 'var(--text-sub)' }}>
+                        Same content as {f.dup}, read again.
+                      </span>
+                    )}
+                  </div>
 
                   {f.error && f.error.includes('password') && (
                     <div className="card" style={{ marginBottom: '16px', background: 'var(--warn-bg)', borderColor: 'var(--warn-fg)' }}>

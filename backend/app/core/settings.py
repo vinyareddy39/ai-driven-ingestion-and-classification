@@ -143,7 +143,7 @@ class AppSettings(BaseSettings):
     VIRUS_SCANNER_BACKEND: str = Field(default="mock")
     ALLOW_LOCAL_EXPORT: bool = Field(default=True, description="Permit local export of restricted document classes in development")
     DOWNLOAD_EXPIRY_HOURS: int = Field(default=24, description="Hours before temporary export zip archives expire and are cleaned up")
-    DELETE_UPLOAD_AFTER_PROCESSING: bool = Field(default=True, description="Delete temporary file from ephemeral local disk after processing")
+    DELETE_UPLOAD_AFTER_PROCESSING: bool = Field(default=False, description="Whether to delete temporary file after processing")
 
 
 class ProductionSecurityError(ValueError):

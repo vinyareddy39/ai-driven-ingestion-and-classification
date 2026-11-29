@@ -93,6 +93,11 @@ def create_app() -> FastAPI:
             "service": "ecm-backend",
         }
 
+    @app.get("/taxonomy/types")
+    def root_taxonomy_types():
+        from app.api.routes_documents import get_document_taxonomy_types
+        return get_document_taxonomy_types()
+
     return app
 
 

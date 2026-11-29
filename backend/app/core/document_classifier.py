@@ -1,66 +1,79 @@
-"""Holistic Document Classifier over Config-Driven Taxonomy.
+"""Holistic Document Classifier combining Trained ML and Taxonomy Signals.
 
-Evaluates whole document structure, language patterns, and extracted field concepts.
-Returns calibrated real confidence, detects close/ambiguous classes, and routes
-uncertain documents to 'unknown' with needs_review flag.
+Combines trained TF-IDF + LogisticRegression model with text structural signals,
+keywords, and extracted field concepts. Eliminates 'unknown' by always providing
+the best guess with calibrated confidence, the second-best guess, and routing to review
+if unsure, with 'General document' as the neutral fallback.
 """
 
 import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from app.adapters.classifier import get_classifier
 from app.core.config_loader import ConfigLoader
 
 
+DISPLAY_NAMES = {
+    "invoice": "Invoice",
+    "receipt": "Receipt",
+    "contract": "Contract / Agreement",
+    "letter": "Letter / Correspondence",
+    "meeting_notes": "Meeting Notes",
+    "memo": "Memo",
+    "form": "Form",
+    "id_document": "ID Document",
+    "bank_statement": "Bank Statement",
+    "report": "Report",
+    "resume": "Resume / CV",
+    "medical_report": "Medical Report",
+    "purchase_order": "Purchase Order",
+    "general_document": "General document",
+}
+
+
 def infer_general_document_type(full_text: str, fields: List[Dict[str, Any]]) -> Tuple[str, str]:
-    """Choose document type from content. If none fits, say 'General document', never 'unknown', and explain what was found."""
+    """Fallback structural analysis when ML model is inconclusive."""
     tl = full_text.lower()
-    
-    # 1. Meeting Notes / Minutes
-    if any(k in tl for k in ["meeting notes", "attendees:", "action items", "discussion points"]):
-        return "Meeting Notes", "Meeting notes document with discussion topics and action items."
-    if any(k in tl for k in ["meeting minutes", "minutes of the meeting", "board minutes", "adjournment"]):
-        return "Meeting Minutes", "Formal meeting minutes recording proceedings and resolutions."
 
-    # 2. To-Do / Task List
-    if any(k in tl for k in ["to-do list", "todo list", "task list", "action checklist", "pending tasks", "checklist:"]) or (
-        any("due" in f.get("label", "").lower() for f in fields) and any(re.search(r"^\s*(\[[\sX]\]|\d+\.|\-)\s+", f.get("value", "")) for f in fields)
-    ):
-        return "To-Do List", "Structured task and to-do list with sequential action items."
-
-    # 3. Numbered Procedures & Guidelines
-    if any(k in tl for k in ["standard operating procedure", "operating instructions", "step-by-step", "procedure:", "protocol:"]):
-        return "Procedure / Policy", "Procedural guidelines outlining sequential instructions."
-
-    # 4. Bulleted Policies & Rules
-    if any(k in tl for k in ["policy statement", "code of conduct", "terms of use", "privacy policy", "internal policy"]):
-        return "Policy Document", "Policy document establishing operational rules and requirements."
-
-    # 5. Memos & Notices
+    if any(k in tl for k in ["meeting notes", "attendees:", "action items", "discussion points", "meeting minutes"]):
+        return "Meeting Notes", "Document contains meeting agenda, attendees, or action items."
     if any(k in tl for k in ["memorandum", "internal memo", "memo to:", "notice to all"]):
-        return "Memo", "Internal memorandum and organizational notice."
-
-    # 6. Correspondence & Letters
-    if any(k in tl for k in ["dear mr.", "dear ms.", "dear dr.", "sincerely,", "best regards,", "yours faithfully,"]):
-        return "Correspondence", "Formal letter or business correspondence."
-
-    # 7. Form / Application
+        return "Memo", "Document contains formal internal memorandum header."
+    if any(k in tl for k in ["dear ", "sincerely", "best regards", "yours faithfully", "to whom it may concern"]):
+        return "Letter / Correspondence", "Document structured as business correspondence with salutation/signoff."
+    if any(k in tl for k in ["resume", "curriculum vitae", "work experience", "education", "employment history"]):
+        return "Resume / CV", "Document structured as personal curriculum vitae with employment history."
+    if any(k in tl for k in ["bank statement", "account statement", "opening balance", "closing balance"]):
+        return "Bank Statement", "Document contains financial account transaction summary and ledger balance."
     if any(k in tl for k in ["application form", "registration form", "intake form", "applicant signature"]):
-        return "Form", "Structured application form with questionnaire fields."
+        return "Form", "Document structured as form with input fields and applicant declaration."
+    if any(k in tl for k in ["passport", "identity card", "national id", "driver license", "date of birth"]):
+        return "ID Document", "Document contains identity credential details and date of birth."
+    if any(k in tl for k in ["patient", "diagnosis", "physician", "prescription", "vital signs"]):
+        return "Medical Report", "Document contains patient diagnosis, physician details, or clinical findings."
+    if any(k in tl for k in ["purchase order", "po number", "order date", "vendor", "ship to"]):
+        return "Purchase Order", "Commercial purchase requisition with itemized vendor order."
+    if any(k in tl for k in ["invoice", "bill to", "due date", "amount due", "remit to"]):
+        return "Invoice", "Commercial billing document requesting payment."
+    if any(k in tl for k in ["receipt", "total paid", "payment received", "cash", "merchant"]):
+        return "Receipt", "Proof of purchase or payment acknowledgment."
+    if any(k in tl for k in ["agreement", "parties", "hereby agree", "contract", "terms and conditions"]):
+        return "Contract / Agreement", "Legally binding agreement with terms and signatory blocks."
 
-    # Default fallback: General document (NEVER "unknown")
     pair_count = sum(1 for f in fields if f.get("structure_type") in ["pair", "label_value_pair"] or bool(f.get("label")))
     list_count = sum(1 for f in fields if f.get("structure_type") in ["list", "list_item", "list_pair"])
     sec_count = sum(1 for f in fields if f.get("structure_type") in ["heading", "section_heading"])
-    
+
     explanation = f"General document with {sec_count} sections, {list_count} list items, and {pair_count} structured fields."
     return "General document", explanation
 
 
 class GeneralizedDocumentClassifier:
-    """Classifies documents using whole-document evidence and taxonomy config."""
+    """Hybrid Classifier combining Trained ML and Taxonomy Evidence."""
 
     def __init__(self, config_loader: Optional[ConfigLoader] = None):
         self.loader = config_loader or ConfigLoader.get_instance()
+        self.ml_classifier = get_classifier()
 
     def classify(
         self,
@@ -70,150 +83,197 @@ class GeneralizedDocumentClassifier:
         has_dates: bool = False,
         has_title_block: bool = False,
     ) -> Dict[str, Any]:
-        """Classify document using holistic structural and linguistic evidence."""
+        """Classify document combining trained ML model with rule-based text evidence."""
         taxonomy = self.loader.taxonomy
         metadata = self.loader.taxonomy_metadata
 
-        min_conf = float(metadata.get("minimum_confidence", 0.50))
-        ambiguity_margin = float(metadata.get("ambiguity_margin", 0.15))
-        default_class = str(metadata.get("default_class", "unknown"))
+        min_conf = float(metadata.get("minimum_confidence", 0.45))
+        ambiguity_margin = float(metadata.get("ambiguity_margin", 0.12))
 
-        if not taxonomy or not full_text or len(full_text.strip().split()) < 3:
+        if not full_text or len(full_text.strip().split()) < 3:
             gen_type, gen_reason = infer_general_document_type(full_text or "", fields or [])
-            chosen_type = gen_type if gen_type != "General document" else "General document"
             return {
-                "type": chosen_type,
+                "type": gen_type,
                 "type_confidence": 0.50,
-                "top_candidates": [{"type": chosen_type, "score": 0.50}],
-                "top_candidate": chosen_type,
-                "scores": {chosen_type: 0.50},
+                "top_candidates": [{"type": gen_type, "score": 0.50}],
+                "top_candidate": gen_type,
+                "second_candidate": None,
+                "scores": {gen_type: 0.50},
                 "needs_review": False,
                 "review_reasons": [],
                 "reason": gen_reason,
+                "type_explanation": gen_reason,
             }
 
         text_lower = full_text.lower()
         extracted_labels = [f.get("label", "").lower().strip() for f in fields if f.get("label")]
 
-        raw_scores: Dict[str, float] = {}
+        # -------------------------------------------------------------------
+        # 1. ML Model Inference
+        # -------------------------------------------------------------------
+        try:
+            ml_result = self.ml_classifier.predict(full_text)
+            ml_probs = ml_result.probabilities or {}
+        except Exception:
+            ml_probs = {}
 
         # -------------------------------------------------------------------
-        # Multi-factor Holistic Scoring for Each Class in Taxonomy
+        # 2. Linguistic & Structural Taxonomy Scoring
         # -------------------------------------------------------------------
+        tax_scores: Dict[str, float] = {}
         for class_name, class_def in taxonomy.items():
+            if class_name in ("unknown",):
+                continue
             score = 0.0
 
-            # 1. Linguistic & Vocabulary Evidence
+            # Linguistic keywords
             keywords = class_def.get("keywords", [])
             kw_hits = 0
             for kw in keywords:
                 kw_str = kw.lower().strip()
-                if kw_str.endswith(":"):
-                    pattern = r"\b" + re.escape(kw_str[:-1]) + r"\s*:"
-                else:
-                    pattern = r"\b" + re.escape(kw_str) + r"\b"
-                matches = len(re.findall(pattern, text_lower))
-                if matches > 0:
+                if kw_str in text_lower:
                     kw_hits += 1
-                    score += 1.0 + min(2.0, matches * 0.5)
+                    # Give extra weight if exact phrase match
+                    score += 1.5 + (0.5 if f" {kw_str} " in f" {text_lower} " else 0.0)
 
-            # Keyword density factor
-            kw_coverage = (kw_hits / len(keywords)) if keywords else 0.0
-            score += kw_coverage * 5.0
+            if keywords:
+                score += (kw_hits / len(keywords)) * 4.0
 
-            # 1b. Negative Evidence Evaluation (e.g. 'not an invoice', 'quotation only')
+            # Negative keywords
             negative_keywords = class_def.get("negative_keywords", [])
             for n_kw in negative_keywords:
-                n_kw_str = n_kw.lower().strip()
-                if n_kw_str in text_lower:
-                    # Explicit negative evidence severely discounts class
-                    score -= 15.0
+                if n_kw.lower().strip() in text_lower:
+                    score -= 10.0
                     break
 
-            # 2. Extracted Field Concept Alignment
+            # Extracted field concepts
             field_concepts = class_def.get("field_concepts", [])
-            concept_hits = 0
             for concept in field_concepts:
-                concept_words = concept.replace("_", " ").lower()
+                c_clean = concept.replace("_", " ").lower()
                 for el in extracted_labels:
-                    if concept_words in el or el in concept_words:
-                        concept_hits += 1
-                        score += 3.0
+                    if c_clean in el or el in c_clean:
+                        score += 2.5
                         break
 
-            # 3. Structural Cues Alignment
+            # Structural cues
             structural = class_def.get("structural_cues", {})
             if structural.get("has_line_items") and len(table_rows) > 0:
+                score += 2.0
+            if structural.get("has_totals_summary") and any(w in text_lower for w in ["total", "subtotal", "balance due", "amount due"]):
+                score += 2.0
+            if structural.get("has_signature_block") and any(w in text_lower for w in ["signature", "signed", "in witness whereof"]):
                 score += 2.5
-            if structural.get("has_totals_summary"):
-                if any(w in text_lower for w in ["total", "subtotal", "balance", "amount due"]):
-                    score += 2.0
-            if structural.get("has_signature_block"):
-                if any(w in text_lower for w in ["signature", "signed", "in witness whereof", "authorized by"]):
-                    score += 3.0
-            if structural.get("has_clinical_sections"):
-                if any(w in text_lower for w in ["specimen", "impression", "history", "vital signs", "lab report"]):
-                    score += 3.5
             if structural.get("has_transaction_table") and len(table_rows) > 0:
                 score += 2.5
+            if structural.get("has_attendees_list") and "attendees" in text_lower:
+                score += 3.0
+            if structural.get("has_action_items") and "action item" in text_lower:
+                score += 3.0
+            if structural.get("has_memo_header") and any(w in text_lower for w in ["memo to:", "memo from:", "memorandum"]):
+                score += 3.0
+            if structural.get("has_salutation") and any(w in text_lower for w in ["dear ", "to whom it may concern"]):
+                score += 3.0
+            if structural.get("has_personal_info_grid") and any(w in text_lower for w in ["date of birth", "nationality", "id number"]):
+                score += 3.0
+            if structural.get("has_chronology") and any(w in text_lower for w in ["experience", "education", "skills"]):
+                score += 3.0
+            if structural.get("has_clinical_sections") and any(w in text_lower for w in ["diagnosis", "physician", "patient"]):
+                score += 3.0
 
-            raw_scores[class_name] = max(0.01, score)
+            tax_scores[class_name] = max(0.01, score)
+
+        # Normalize taxonomy scores with softmax (T=1.8 for balanced sharpness)
+        T = 1.8
+        exp_tax = {k: math.exp(v / T) for k, v in tax_scores.items()}
+        sum_exp_tax = sum(exp_tax.values())
+        norm_tax_probs = {k: float(v / sum_exp_tax) for k, v in exp_tax.items()}
 
         # -------------------------------------------------------------------
-        # Probability Normalization via Softmax with Temperature
+        # 3. Hybrid Ensemble Combination (ML + Taxonomy)
         # -------------------------------------------------------------------
-        temperature = 3.0  # Smoothing temperature
-        exp_scores = {k: math.exp(v / temperature) for k, v in raw_scores.items()}
-        sum_exp = sum(exp_scores.values())
-        probs = {k: float(v / sum_exp) for k, v in exp_scores.items()}
+        all_candidate_keys = set(norm_tax_probs.keys()).union(ml_probs.keys())
+        all_candidate_keys.discard("unknown")
 
-        sorted_classes = sorted(probs.items(), key=lambda x: x[1], reverse=True)
-        top_class, top_conf = sorted_classes[0]
-        second_class, second_conf = sorted_classes[1] if len(sorted_classes) > 1 else ("", 0.0)
+        hybrid_scores: Dict[str, float] = {}
+        for c in all_candidate_keys:
+            p_ml = ml_probs.get(c, 0.0)
+            p_tax = norm_tax_probs.get(c, 0.0)
+            # Weighted average: 50% ML model, 50% rule/vocabulary evidence
+            comb = (0.50 * p_ml) + (0.50 * p_tax)
+            hybrid_scores[c] = comb
 
-        # Top 3 Candidates with Scores
+        # Normalize hybrid distribution
+        sum_h = sum(hybrid_scores.values()) or 1.0
+        hybrid_probs = {k: float(v / sum_h) for k, v in hybrid_scores.items()}
+
+        # Sort classes descending
+        sorted_classes = sorted(hybrid_probs.items(), key=lambda x: x[1], reverse=True)
+        top_slug, top_score = sorted_classes[0]
+        second_slug, second_score = sorted_classes[1] if len(sorted_classes) > 1 else ("", 0.0)
+
+        # Map to display titles
+        def get_display_name(slug: str) -> str:
+            if slug in DISPLAY_NAMES:
+                return DISPLAY_NAMES[slug]
+            if slug in taxonomy:
+                return taxonomy[slug].get("title", slug.replace("_", " ").title())
+            return slug.replace("_", " ").title()
+
+        top_display = get_display_name(top_slug)
+        second_display = get_display_name(second_slug) if second_slug else ""
+
         top_candidates = [
-            {"type": k, "score": round(v, 4)}
-            for k, v in sorted_classes[:3]
+            {"type": get_display_name(k), "slug": k, "score": round(v, 4)}
+            for k, v in sorted_classes[:4]
         ]
 
         # -------------------------------------------------------------------
-        # Ambiguity and Floor Evaluation
+        # 4. Uncertainty & Review Routing Evaluation (NEVER Output 'unknown')
         # -------------------------------------------------------------------
         needs_review = False
-        final_type = top_class
-        final_conf = top_conf
         review_reasons = []
 
-        # Rule: If confidence is below review floor -> flag for review
-        if top_conf < min_conf:
-            needs_review = True
-            review_reasons.append(f"Top candidate '{top_class}' confidence ({top_conf:.2f}) below threshold ({min_conf:.2f}).")
-            if top_conf < 0.25:
-                final_type = default_class
-
-        # Rule: If two types are close (top-2 margin rule) -> forces review
-        if (top_conf - second_conf) < ambiguity_margin:
-            needs_review = True
-            review_reasons.append(
-                f"Classification margin between top 2 candidates is close (< {ambiguity_margin:.2f}): "
-                f"'{top_class}' ({top_conf:.2f}) vs '{second_class}' ({second_conf:.2f})."
-            )
-
-        gen_type, gen_reason = infer_general_document_type(full_text, fields)
-        if final_type == "unknown" or final_conf < 0.35:
+        # If top score is very weak or flat across all categories -> fallback to General document
+        if top_score < 0.28:
+            gen_type, gen_reason = infer_general_document_type(full_text, fields)
             final_type = gen_type
-            final_conf = max(final_conf, 0.65)
+            final_conf = max(top_score, 0.45)
+            explanation = gen_reason
+            needs_review = True
+            review_reasons.append(f"Document does not strongly match specific taxonomy (confidence {top_score:.2f}); classified as '{final_type}'.")
+        else:
+            final_type = top_display
+            final_conf = top_score
+            explanation = f"Classified as {top_display} with {top_score*100:.1f}% confidence."
+
+            # Review triggers:
+            # 1. Confidence below acceptance threshold
+            if top_score < min_conf:
+                needs_review = True
+                review_reasons.append(
+                    f"Confidence ({top_score:.2f}) for '{top_display}' is below auto-accept threshold ({min_conf:.2f})."
+                )
+
+            # 2. Ambiguity: two candidates are very close
+            if (top_score - second_score) < ambiguity_margin:
+                needs_review = True
+                review_reasons.append(
+                    f"Ambiguity margin ({top_score - second_score:.2f}) between top candidates '{top_display}' ({top_score:.2f}) and '{second_display}' ({second_score:.2f}) is close."
+                )
 
         return {
             "type": final_type,
+            "type_slug": top_slug,
             "type_confidence": round(final_conf, 4),
             "top_candidates": top_candidates,
-            "top_candidate": final_type,
-            "scores": {k: round(v, 4) for k, v in sorted_classes},
-            "needs_review": needs_review and final_type == "unknown",
+            "top_candidate": top_display,
+            "second_candidate": second_display or None,
+            "best_guess": {"type": top_display, "slug": top_slug, "score": round(top_score, 4)},
+            "second_guess": {"type": second_display, "slug": second_slug, "score": round(second_score, 4)} if second_display else None,
+            "scores": {get_display_name(k): round(v, 4) for k, v in sorted_classes},
+            "raw_scores": {k: round(v, 4) for k, v in sorted_classes},
+            "needs_review": needs_review,
             "review_reasons": review_reasons,
-            "reason": gen_reason,
-            "type_explanation": gen_reason,
+            "reason": explanation,
+            "type_explanation": explanation,
         }
-
