@@ -13,7 +13,12 @@ export default defineConfig({
   server: {
     port: 5173,
     host: '0.0.0.0',
-    allowedHosts: true,
+    allowedHosts: [
+      '.trycloudflare.com',
+      'aluminum-feature-ordinance-gary.trycloudflare.com',
+      'localhost',
+      '127.0.0.1',
+    ],
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:8000',
