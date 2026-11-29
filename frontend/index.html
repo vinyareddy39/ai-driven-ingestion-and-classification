@@ -9,39 +9,91 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Source+Serif+4:wght@400;600;700&display=swap">
     <script>
-      // Early suppression of autoplay/abort errors and devtools recommendation banner
-      window.addEventListener('unhandledrejection', function(e) {
-        if (e.reason && (e.reason.name === 'AbortError' || String(e.reason).includes('play()') || String(e.reason).includes('pause()'))) {
-          e.preventDefault();
+      (function() {
+        function isAbort(e) {
+          if (!e) return false;
+          var str = '';
+          try {
+            str = (e.name || '') + ' ' + (e.message || '') + ' ' + String(e);
+          } catch (_) {}
+          return str.indexOf('AbortError') !== -1 ||
+                 str.indexOf('interrupted by a call to pause') !== -1 ||
+                 (str.indexOf('play()') !== -1 && str.indexOf('pause()') !== -1);
         }
-      });
-      if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype.play) {
-        var origPlay = HTMLMediaElement.prototype.play;
-        HTMLMediaElement.prototype.play = function() {
-          var p = origPlay.apply(this);
-          if (p && typeof p.catch === 'function') {
-            return p.catch(function(err) {
-              if (err && err.name === 'AbortError') return;
-              throw err;
-            });
+
+        // 1. Intercept unhandled promise rejections early
+        window.addEventListener('unhandledrejection', function(event) {
+          if (isAbort(event.reason)) {
+            event.preventDefault();
+            if (typeof event.stopImmediatePropagation === 'function') {
+              event.stopImmediatePropagation();
+            }
           }
-          return p;
+        }, true);
+
+        // 2. Intercept window.onerror
+        var prevOnError = window.onerror;
+        window.onerror = function(msg, url, line, col, error) {
+          if (isAbort(msg) || isAbort(error)) {
+            return true;
+          }
+          if (typeof prevOnError === 'function') {
+            return prevOnError.apply(this, arguments);
+          }
+          return false;
         };
-      }
-      var origInfo = console.info;
-      console.info = function() {
-        for (var i = 0; i < arguments.length; i++) {
-          if (typeof arguments[i] === 'string' && arguments[i].indexOf('React DevTools') !== -1) return;
-        }
-        origInfo.apply(console, arguments);
-      };
-      var origLog = console.log;
-      console.log = function() {
-        for (var i = 0; i < arguments.length; i++) {
-          if (typeof arguments[i] === 'string' && arguments[i].indexOf('React DevTools') !== -1) return;
-        }
-        origLog.apply(console, arguments);
-      };
+
+        // 3. Patch HTMLMediaElement, HTMLAudioElement, HTMLVideoElement prototypes
+        var prototypes = [];
+        if (typeof HTMLMediaElement !== 'undefined') prototypes.push(HTMLMediaElement.prototype);
+        if (typeof HTMLAudioElement !== 'undefined') prototypes.push(HTMLAudioElement.prototype);
+        if (typeof HTMLVideoElement !== 'undefined') prototypes.push(HTMLVideoElement.prototype);
+
+        prototypes.forEach(function(proto) {
+          if (!proto || !proto.play) return;
+          var orig = proto.play;
+          proto.play = function() {
+            try {
+              var p = orig.apply(this, arguments);
+              if (p && typeof p.then === 'function') {
+                return p.catch(function(err) {
+                  if (isAbort(err)) return;
+                  return Promise.reject(err);
+                });
+              }
+              return p;
+            } catch (err) {
+              if (isAbort(err)) return Promise.resolve();
+              throw err;
+            }
+          };
+        });
+
+        // 4. Filter console.error, console.info, console.log
+        var origError = console.error;
+        console.error = function() {
+          for (var i = 0; i < arguments.length; i++) {
+            if (isAbort(arguments[i])) return;
+          }
+          origError.apply(console, arguments);
+        };
+
+        var origInfo = console.info;
+        console.info = function() {
+          for (var i = 0; i < arguments.length; i++) {
+            if (typeof arguments[i] === 'string' && arguments[i].indexOf('React DevTools') !== -1) return;
+          }
+          origInfo.apply(console, arguments);
+        };
+
+        var origLog = console.log;
+        console.log = function() {
+          for (var i = 0; i < arguments.length; i++) {
+            if (typeof arguments[i] === 'string' && arguments[i].indexOf('React DevTools') !== -1) return;
+          }
+          origLog.apply(console, arguments);
+        };
+      })();
     </script>
   </head>
   <body>
