@@ -115,3 +115,30 @@ def get_current_user(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
 
     return user
+
+
+def get_optional_user(
+    request: Request,
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+) -> Optional[UserModel]:
+    """Extract authenticated user if token present; otherwise return None without raising 401."""
+    token = None
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+    elif "access_token" in request.cookies:
+        token = request.cookies.get("access_token")
+    elif "token" in request.query_params:
+        token = request.query_params.get("token")
+
+    if not token:
+        return None
+
+    try:
+        payload = decode_token(token)
+        user_id = payload.get("sub") or payload.get("user_id")
+        if not user_id:
+            return None
+        return db.query(UserModel).filter(UserModel.id == user_id).first()
+    except Exception:
+        return None

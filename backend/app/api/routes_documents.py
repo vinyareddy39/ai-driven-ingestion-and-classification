@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.jwt_auth import get_current_user
+from app.core.jwt_auth import get_current_user, get_optional_user
 from app.models.db import (
     BatchModel,
     CorrectionModel,
@@ -1144,7 +1144,7 @@ def get_workers_health(db: Session = Depends(get_db)):
 @router.get("/label-suggestions")
 def get_label_suggestions(
     doc_type: Optional[str] = Query(None),
-    user: UserModel = Depends(get_current_user),
+    user: Optional[UserModel] = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ):
     """Return field label suggestions from taxonomy config and human review history."""
@@ -1520,7 +1520,7 @@ def reclassify_region(
 
 @router.get("/corrections/export")
 def export_corrections(
-    format: str = Query("json", regex="^(json|csv)$"),
+    format: str = Query("json", pattern="^(json|csv)$"),
     user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
