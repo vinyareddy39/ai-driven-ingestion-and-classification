@@ -254,13 +254,18 @@ class LearnedRegistry:
             confidence = 0.86
             reason = "Prominent bold text at top of document"
 
-        # 6. Email or Phone
+        # 6. Account Number vs Email or Phone
+        elif any(k in combined_ctx for k in ["account", "acct", "a/c", "bank", "consumer no", "meter no"]) and re.search(r"\b\d{8,18}\b", val_clean):
+            suggested = "Account Number"
+            alternatives = ["Customer Number", "Reference Number"]
+            confidence = 0.94
+            reason = "Financial or utility account number format"
         elif "@" in val_clean and "." in val_clean:
             suggested = "Contact Email"
             alternatives = ["Customer Email", "Recipient Email"]
             confidence = 0.95
             reason = "Standard email address structure"
-        elif re.search(r"\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}", val_clean):
+        elif re.search(r"\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}", val_clean) and not any(k in combined_ctx for k in ["account", "acct", "a/c", "bank", "statement"]):
             suggested = "Phone Number"
             alternatives = ["Contact Phone", "Mobile Number"]
             confidence = 0.92

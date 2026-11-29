@@ -354,6 +354,43 @@ taxonomy:
       has_line_items: true
       has_shipping_details: true
 
+  utility_bill:
+    title: "Utility Bill"
+    description: "Periodic bill for public utility services including electricity, water, gas, sewage, internet, or waste management."
+    keywords:
+      - "utility bill"
+      - "electric bill"
+      - "electricity bill"
+      - "water bill"
+      - "gas bill"
+      - "power bill"
+      - "energy bill"
+      - "meter reading"
+      - "kwh"
+      - "units consumed"
+      - "units used"
+      - "consumer number"
+      - "service address"
+      - "billing period"
+      - "connection number"
+      - "customer number"
+      - "current charges"
+      - "previous reading"
+      - "tariff"
+    field_concepts:
+      - "consumer_number"
+      - "service_address"
+      - "billing_period"
+      - "due_date"
+      - "units_consumed"
+      - "amount_due"
+      - "meter_number"
+      - "utility_provider"
+    structural_cues:
+      has_usage_metrics: true
+      has_service_period: true
+      has_totals_summary: true
+
   general_document:
     title: "General document"
     description: "Standard document containing text, sections, or lists that does not conform to a specialized business taxonomy."

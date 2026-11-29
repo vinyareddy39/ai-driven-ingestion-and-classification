@@ -1260,6 +1260,7 @@ class LayoutAwareExtractor:
                     })
 
             # 3. Process lines and extras in vertical order
+            expecting_signoff_sender = False
             for line in p_lines:
                 line_clean = line.text.strip()
                 if not line_clean:
@@ -1272,6 +1273,32 @@ class LayoutAwareExtractor:
                     continue
 
                 bbox = self._normalize_bbox(line.bbox, pw, ph)
+
+                if expecting_signoff_sender:
+                    sender_clean = re.sub(r"[\s:;.,\-_]+$", "", line_clean).strip()
+                    if sender_clean and len(sender_clean.split()) <= 6:
+                        fields.append(self._create_detail_dict(
+                            label="Sender",
+                            value=sender_clean,
+                            value_confidence=line.confidence,
+                            label_confidence=0.98,
+                            page=line.page,
+                            bbox=bbox,
+                            source="document",
+                            reason="Sender name following sign-off",
+                            structure_type="label_value_pair",
+                            structure_group="fields",
+                            structure_confidence=0.98,
+                            section=current_section,
+                            reading_order=order_counter,
+                            hint="",
+                            grounding_text=line_clean,
+                        ))
+                        extracted_groundings.add(line_clean)
+                        order_counter += 1
+                        expecting_signoff_sender = False
+                        continue
+                    expecting_signoff_sender = False
 
                 # Check A: Section Heading / Title / Entity Name
                 is_bold = any(getattr(s, "is_bold", False) for s in line.spans) if line.spans else False
@@ -1336,8 +1363,9 @@ class LayoutAwareExtractor:
                             grounding_text=line_clean,
                         ))
                     else:
+                        item_label = "Action Item" if any(w in line_clean.lower() for w in ["finalize", "approve", "review", "deliver", "deploy", "todo", "action"]) else "Item"
                         fields.append(self._create_detail_dict(
-                            label="",
+                            label=item_label,
                             value=line_clean,
                             value_confidence=line.confidence,
                             label_confidence=0.98,
@@ -1382,9 +1410,172 @@ class LayoutAwareExtractor:
                     order_counter += 1
                     continue
 
-                # Check D: Block with no label (Requirement B: shown with plain label such as "Title" or "Name", never "needs label")
+                # Check D: Sign-off / Closing lines (Requirement 3: Never company name)
+                sign_off_match = re.match(
+                    r"^(?:sincerely|best regards|warm regards|with regards|regards|yours truly|yours faithfully|yours sincerely|cheers|respectfully|thanking you|thanks and regards|warmly|cordially)[\s,:]*(.*)$",
+                    line_clean,
+                    re.IGNORECASE
+                )
+                if sign_off_match:
+                    after_so = sign_off_match.group(1).strip().strip(",.- ")
+                    if after_so:
+                        fields.append(self._create_detail_dict(
+                            label="Sender",
+                            value=after_so,
+                            value_confidence=line.confidence,
+                            label_confidence=0.98,
+                            page=line.page,
+                            bbox=bbox,
+                            source="document",
+                            reason="Sender sign-off name",
+                            structure_type="label_value_pair",
+                            structure_group="fields",
+                            structure_confidence=0.98,
+                            section=current_section,
+                            reading_order=order_counter,
+                            hint="",
+                            grounding_text=line_clean,
+                        ))
+                        extracted_groundings.add(line_clean)
+                        order_counter += 1
+                    else:
+                        expecting_signoff_sender = True
+                        extracted_groundings.add(line_clean)
+                    continue
+
+                # Check E: Clause and Entity processing
+                # Requirement 4: Split Parties, Fees, Periods, and Emails in clauses FIRST
+                party_match = re.search(
+                    r"(?:by and between|between|among)\s+(?:the\s+)?([A-Z0-9][A-Za-z0-9\s,&.\-–—]+?)(?:\s*\([\"']?(?:First Party|Disclosing Party|Party A|Landlord|Employer|Client|Seller|Company)[\"']?\))?\s+(?:and|&)\s+(?:the\s+)?([A-Z0-9][A-Za-z0-9\s,&.\-–—]+?)(?:\s*\([\"']?(?:Second Party|Receiving Party|Party B|Tenant|Employee|Contractor|Buyer)[\"']?\))?(?:[.,;]|\s+dated|\s+effective|\s+hereby|\s+agree|\s+for\s|\n|$)",
+                    line_clean,
+                    re.IGNORECASE
+                )
+                clause_matched = False
+                if party_match:
+                    p1 = re.sub(r"[\s:;.,\-_]+$", "", party_match.group(1).strip())
+                    p2 = re.sub(r"[\s:;.,\-_]+$", "", party_match.group(2).strip())
+                    if 1 <= len(p1.split()) <= 8 and 1 <= len(p2.split()) <= 8:
+                        fields.append(self._create_detail_dict(
+                            label="First Party",
+                            value=p1,
+                            value_confidence=line.confidence,
+                            label_confidence=0.98,
+                            page=line.page,
+                            bbox=bbox,
+                            source="document",
+                            reason="First party in agreement clause",
+                            structure_type="label_value_pair",
+                            structure_group="fields",
+                            structure_confidence=0.98,
+                            section=current_section,
+                            reading_order=order_counter,
+                            hint="",
+                            grounding_text=party_match.group(0),
+                        ))
+                        order_counter += 1
+                        fields.append(self._create_detail_dict(
+                            label="Second Party",
+                            value=p2,
+                            value_confidence=line.confidence,
+                            label_confidence=0.98,
+                            page=line.page,
+                            bbox=bbox,
+                            source="document",
+                            reason="Second party in agreement clause",
+                            structure_type="label_value_pair",
+                            structure_group="fields",
+                            structure_confidence=0.98,
+                            section=current_section,
+                            reading_order=order_counter,
+                            hint="",
+                            grounding_text=party_match.group(0),
+                        ))
+                        order_counter += 1
+                        clause_matched = True
+
+                fee_match = re.search(
+                    r"\b(?:fee|rent|compensation|payment|rate|deposit|retainer|charges?)\s+(?:of|is|shall be)?\s*([$€£₹]\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?(?:\s*(?:per\s+(?:month|year|annum|hour|day)|\/\s*(?:mo|yr|hr)|USD|EUR|GBP|INR))?|\d{1,3}(?:,\d{3})*(?:\.\d{2})?\s*(?:USD|EUR|GBP|INR))\b",
+                    line_clean,
+                    re.IGNORECASE
+                )
+                if fee_match:
+                    f_val = fee_match.group(1).strip().strip(",. ")
+                    fields.append(self._create_detail_dict(
+                        label="Fee",
+                        value=f_val,
+                        value_confidence=line.confidence,
+                        label_confidence=0.98,
+                        page=line.page,
+                        bbox=bbox,
+                        source="document",
+                        reason="Fee specified in contract clause",
+                        structure_type="label_value_pair",
+                        structure_group="fields",
+                        structure_confidence=0.98,
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=fee_match.group(0),
+                    ))
+                    order_counter += 1
+                    clause_matched = True
+
+                period_match = re.search(
+                    r"\b(?:term|period|duration)\s+(?:of|is|shall be)?\s*(\d+\s*(?:days?|weeks?|months?|years?)|from\s+[A-Za-z0-9\s,]+\s+to\s+[A-Za-z0-9\s,]+)\b",
+                    line_clean,
+                    re.IGNORECASE
+                )
+                if period_match:
+                    p_val = period_match.group(1).strip().strip(",. ")
+                    fields.append(self._create_detail_dict(
+                        label="Period",
+                        value=p_val,
+                        value_confidence=line.confidence,
+                        label_confidence=0.98,
+                        page=line.page,
+                        bbox=bbox,
+                        source="document",
+                        reason="Period or duration specified in contract clause",
+                        structure_type="label_value_pair",
+                        structure_group="fields",
+                        structure_confidence=0.98,
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=period_match.group(0),
+                    ))
+                    order_counter += 1
+                    clause_matched = True
+
+                for em_match in re.finditer(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", line_clean):
+                    e_val = em_match.group(1).strip()
+                    fields.append(self._create_detail_dict(
+                        label="Email",
+                        value=e_val,
+                        value_confidence=line.confidence,
+                        label_confidence=0.98,
+                        page=line.page,
+                        bbox=bbox,
+                        source="document",
+                        reason="Email address in clause",
+                        structure_type="label_value_pair",
+                        structure_group="fields",
+                        structure_confidence=0.98,
+                        section=current_section,
+                        reading_order=order_counter,
+                        hint="",
+                        grounding_text=e_val,
+                    ))
+                    order_counter += 1
+                    clause_matched = True
+
+                if clause_matched:
+                    extracted_groundings.add(line_clean)
+                    continue
+
+                # Short unlabelled entity or company name block
                 is_short_block = len(line_clean.split()) <= 6
-                if is_short_block or is_company:
+                if is_short_block or (is_company and len(line_clean.split()) <= 6):
                     plain_label = "Company Name" if is_company else ("Title" if line.bbox[1] < 180 else "Name")
                     fields.append(self._create_detail_dict(
                         label=plain_label,
@@ -1403,24 +1594,8 @@ class LayoutAwareExtractor:
                         hint="",
                         grounding_text=line_clean,
                     ))
-                else:
-                    fields.append(self._create_detail_dict(
-                        label="",
-                        value=line_clean,
-                        value_confidence=line.confidence,
-                        label_confidence=0.95,
-                        page=line.page,
-                        bbox=bbox,
-                        source="document",
-                        reason="Paragraph text",
-                        structure_type="paragraph",
-                        structure_group="fields",
-                        structure_confidence=0.95,
-                        section=current_section,
-                        reading_order=order_counter,
-                        hint="",
-                        grounding_text=line_clean,
-                    ))
+                    order_counter += 1
+
                 extracted_groundings.add(line_clean)
                 order_counter += 1
 

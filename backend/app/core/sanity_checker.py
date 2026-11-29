@@ -17,7 +17,7 @@ def _parse_amount(text: str) -> Optional[float]:
         return None
     # Examine tokens in reverse (the actual amount is almost always the last token)
     for token in reversed(tokens):
-        clean = re.sub(r"[^\d.,-]", "", token)
+        clean = re.sub(r"[^\d.,-]", "", token).rstrip(".,;: ")
         if not clean or not any(c.isdigit() for c in clean):
             continue
         # Handle European format 1.234,56 vs US 1,234.56
@@ -32,6 +32,7 @@ def _parse_amount(text: str) -> Optional[float]:
                 clean = clean.replace(",", ".")
             else:
                 clean = clean.replace(",", "")
+        clean = clean.rstrip(".,;: ")
 
         try:
             return float(clean)
@@ -127,25 +128,35 @@ def run_sanity_checks(
     # 4. Format Sanity Checks: Dates & Amounts
     for idx, f in enumerate(updated_fields):
         lbl = f.get("label", "").lower().strip()
-        val_str = str(f.get("value", "")).strip()
+        val_raw = str(f.get("value", "")).strip()
+        val_str = re.sub(r"[\s:;.,\-_]+$", "", val_raw).strip()
+        lbl_raw = str(f.get("label", "")).strip()
+        lbl_clean = re.sub(r"[\s:;.,\-_]+$", "", lbl_raw).strip()
+        updated_fields[idx]["value"] = val_str
+        updated_fields[idx]["label"] = lbl_clean
 
         # Date Format Check
         if "date" in lbl or "collected on" in lbl or "dob" in lbl:
             # Check if parseable
             has_valid_date = False
-            for fmt in (
-                "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d",
-                "%d-%m-%Y", "%m-%d-%Y", "%B %d, %Y", "%b %d, %Y",
-                "%d %B %Y", "%d %b %Y"
-            ):
-                try:
-                    # Strip extra trailing tokens
-                    clean_date_str = re.sub(r"[^\w\s/.-]", "", val_str).strip()
-                    datetime.strptime(clean_date_str, fmt)
-                    has_valid_date = True
+            clean_date_str = re.sub(r"[^\w\s/.-]", "", val_str).strip()
+            date_part = clean_date_str.split()[0] if clean_date_str else ""
+            for check_str in (clean_date_str, date_part):
+                if has_valid_date:
                     break
-                except ValueError:
-                    pass
+                for fmt in (
+                    "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%Y/%m/%d",
+                    "%d-%m-%Y", "%m-%d-%Y", "%B %d, %Y", "%b %d, %Y",
+                    "%d %B %Y", "%d %b %Y",
+                    "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S",
+                    "%d/%m/%Y %H:%M", "%m/%d/%Y %H:%M"
+                ):
+                    try:
+                        datetime.strptime(check_str, fmt)
+                        has_valid_date = True
+                        break
+                    except ValueError:
+                        pass
 
             if not has_valid_date and re.search(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}", val_str):
                 # Malformed numbers in date

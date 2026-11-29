@@ -23,7 +23,7 @@ import zipfile
 import asyncio
 import hashlib
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("routes_documents")
 
@@ -284,7 +284,11 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                     time.sleep(0.3)
 
         if pipe_res is None or pipe_res.get("failed") or (len(pipe_res.get("fields", [])) == 0 and not pipe_res.get("full_text", "").strip()):
-            clean_reason = pipe_res.get("error", "no readable text found (tried 0°, 90°, 180°, 270° and contrast normalization)") if pipe_res else "text could not be read from the image"
+            raw_err = pipe_res.get("error", "") if pipe_res else ""
+            if "0°" in raw_err or "contrast" in raw_err.lower() or "readable text" in raw_err.lower() or not raw_err:
+                clean_reason = "No readable text found on this page. It may be blank."
+            else:
+                clean_reason = raw_err
             if error_category == "password":
                 clean_reason = "password protected file"
             elif error_category == "empty":
@@ -332,10 +336,83 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
         # Sort fields: keep top-to-bottom reading order intact
         sorted_details = extracted_fields
 
+        full_doc_text = pipe_res.get("full_text", "")
+
+        def _sanitize_label_and_value(lbl: str, val: str, doc_text: str = "") -> Tuple[str, str]:
+            if not lbl and not val:
+                return "", ""
+
+            lbl = str(lbl or "").strip()
+            val = str(val or "").strip()
+
+            # Rule: Never append the words "document" or any source tag to a value
+            val = re.sub(r"(?i)\s*\(?(?:document|read|ocr|source:\s*\w+)\)?\s*$", "", val).strip()
+            val = re.sub(r"(?i)\s+document\s*$", "", val).strip()
+            if val in ("-", '"-"', "'-'", "--", "N/A", "null"):
+                val = ""
+
+            # Rule: A label and its value must never be merged
+            if ":" in lbl and not val:
+                parts = lbl.split(":", 1)
+                lbl = parts[0].strip()
+                val = parts[1].strip()
+            elif not lbl and ":" in val:
+                parts = val.split(":", 1)
+                before_w = parts[0].strip().split()
+                if 1 <= len(before_w) <= 6:
+                    lbl = parts[0].strip()
+                    val = parts[1].strip()
+
+            # Rule: no stray colons, dots or trailing text on a value or label
+            lbl = re.sub(r"[\s:;.,\-_]+$", "", lbl).strip()
+            lbl = re.sub(r"^[\s:;.,\-_•\*\d+\.]+", "", lbl).strip()
+
+            val = re.sub(r"^[\s:;,\-_]+", "", val).strip()
+            val = re.sub(r"[\s:;]+$", "", val).strip()
+
+            if re.search(r"^\$?\d+[\d,.]*\.$", val) or re.search(r"^\d{4}[-/]\d{2}[-/]\d{2}\.$", val) or (len(val.split()) <= 3 and val.endswith(".") and not val.endswith("..")):
+                val = val.rstrip(".")
+
+            # Rule: A sender or company name must not be taken from a closing line such as a sign-off
+            sign_off_re = re.compile(
+                r"^(?:sincerely|best regards|warm regards|with regards|regards|yours truly|yours faithfully|yours sincerely|cheers|respectfully|thanking you|thanks and regards|warmly|cordially)[\s,:]*(.*)$",
+                re.IGNORECASE
+            )
+            so_match_val = sign_off_re.match(val)
+            if so_match_val:
+                after_signoff = so_match_val.group(1).strip().strip(",.- ")
+                if after_signoff:
+                    if lbl in ("Company Name", "Company", "Organization", "Vendor", ""):
+                        lbl = "Sender"
+                    val = after_signoff
+                else:
+                    if lbl in ("Company Name", "Company", "Organization", "Vendor"):
+                        lbl = "Closing"
+
+            so_match_lbl = sign_off_re.match(lbl)
+            if so_match_lbl:
+                after_signoff = so_match_lbl.group(1).strip().strip(",.- ")
+                if after_signoff and not val:
+                    lbl = "Sender"
+                    val = after_signoff
+                else:
+                    lbl = "Closing"
+
+            # Rule: No wrong labels such as an account number reported as a phone number
+            if lbl.lower() in ("phone", "phone number", "contact phone", "mobile", "mobile number"):
+                clean_digits = re.sub(r"\D", "", val)
+                is_formatted_phone = bool(re.search(r"^\+?\d{1,3}[-.\s]\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}", val) or re.search(r"^\(\d{3}\)\s*\d{3}[-.\s]\d{4}", val))
+                has_account_hint = bool(re.search(r"(?i)\b(?:account|acct|a/c|meter|consumer|statement|bank|card|policy|claim)\b", doc_text or val))
+                if len(clean_digits) >= 9 and (not is_formatted_phone and (len(clean_digits) > 10 or has_account_hint or not val.startswith("+"))):
+                    lbl = "Account Number"
+
+            return lbl, val
+
         new_fields = []
         for pos, d in enumerate(sorted_details):
-            clean_lbl = _clean_pg_text(d.get("label", ""))
-            clean_val = _clean_pg_text(d.get("value", ""))
+            raw_lbl = _clean_pg_text(d.get("label", ""))
+            raw_val = _clean_pg_text(d.get("value", ""))
+            clean_lbl, clean_val = _sanitize_label_and_value(raw_lbl, raw_val, full_doc_text)
             meta_dict = {
                 "value_confidence": d.get("value_confidence", d.get("confidence", 1.0)),
                 "label_confidence": d.get("label_confidence"),
@@ -872,12 +949,21 @@ def get_batch(
         else:
             clean_stage = "Waiting" if clean_stage == "Waiting" else "Still reading"
 
-        # Check reasons: never empty when check or failure is needed
+        # Check reasons: never empty when check or failure is needed; no sensitive findings flags
         check_reasons = getattr(f, "check_reasons", None) or clean_err
+        if check_reasons and "sensitive finding" in check_reasons.lower():
+            parts = [p.strip() for p in check_reasons.split(";") if "sensitive finding" not in p.lower()]
+            check_reasons = "; ".join(parts) if parts else None
+
+        if check_reasons and ("0°" in check_reasons or "contrast normalization" in check_reasons.lower() or "readable text" in check_reasons.lower()):
+            check_reasons = "No readable text found on this page. It may be blank."
+        if clean_err and ("0°" in clean_err or "contrast normalization" in clean_err.lower() or "readable text" in clean_err.lower()):
+            clean_err = "No readable text found on this page. It may be blank."
+
         if clean_status in ["Done, check", "Needs check"] and not check_reasons:
-            check_reasons = "Low confidence details require verification"
+            check_reasons = "Verification required for extracted details"
         elif clean_status == "Failed" and not check_reasons:
-            check_reasons = clean_err or "Reading failed"
+            check_reasons = clean_err or "No readable text found on this page. It may be blank."
         elif clean_status == "Done":
             check_reasons = None
 
@@ -1062,10 +1148,21 @@ def get_file(
         clean_stage = "Waiting" if clean_stage == "Waiting" else "Still reading"
 
     check_reasons = getattr(f, "check_reasons", None) or f.error
+    if check_reasons and "sensitive finding" in check_reasons.lower():
+        parts = [p.strip() for p in check_reasons.split(";") if "sensitive finding" not in p.lower()]
+        check_reasons = "; ".join(parts) if parts else None
+
+    if check_reasons and ("0°" in check_reasons or "contrast normalization" in check_reasons.lower() or "readable text" in check_reasons.lower()):
+        check_reasons = "No readable text found on this page. It may be blank."
+
+    err_clean = f.error
+    if err_clean and ("0°" in err_clean or "contrast normalization" in err_clean.lower() or "readable text" in err_clean.lower()):
+        err_clean = "No readable text found on this page. It may be blank."
+
     if clean_status in ["Done, check", "Needs check"] and not check_reasons:
-        check_reasons = "Low confidence details require verification"
+        check_reasons = "Verification required for extracted details"
     elif clean_status == "Failed" and not check_reasons:
-        check_reasons = f.error or "Reading failed"
+        check_reasons = err_clean or "No readable text found on this page. It may be blank."
     elif clean_status == "Done":
         check_reasons = None
 
@@ -1871,50 +1968,61 @@ def download_batch_zip(
                 rel = (f.relative_path or f.original_name).replace("\\", "/").lstrip("/")
                 zf.write(f.stored_path, arcname=f"original_documents/{rel}")
 
-        # 2. Build index.csv (Part 1, point 6 & Part 2, point 5)
-        # Quote values that contain commas, one column per label found across batch,
-        # leave cell empty when lacking detail, and column listing which labels were sensitive.
-        all_labels = []
+        # 2. Group files by final document type (each document type gets its own set of columns)
+        groups: Dict[str, List[FileModel]] = {}
         for f in batch.files:
-            for fld in f.fields:
-                if fld.label not in all_labels:
-                    all_labels.append(fld.label)
+            t = f.doc_type or "General document"
+            groups.setdefault(t, []).append(f)
 
-        csv_buffer = io.StringIO()
-        csv_writer = csv.writer(csv_buffer, quoting=csv.QUOTE_MINIMAL)
-        header = ["File", "Document Type"] + all_labels + ["Sensitive Labels", "Status"]
-        csv_writer.writerow(header)
-
-        for f in batch.files:
-            field_map = {}
-            for fld in f.fields:
-                if fld.label not in field_map:
-                    field_map[fld.label] = fld.value
-                elif fld.value not in field_map[fld.label]:
-                    field_map[fld.label] += "; " + fld.value
-            sensitive_labels = [fld.label for fld in f.fields if fld.is_sensitive]
-            row = [f.original_name, f.doc_type or "Document"]
-            for lbl in all_labels:
-                row.append(field_map.get(lbl, ""))
-            row.append("; ".join(sensitive_labels))
-            row.append(f.status)
-            csv_writer.writerow(row)
-
-        csv_bytes = csv_buffer.getvalue().encode("utf-8-sig")
-        zf.writestr("index.csv", csv_bytes)
-        zf.writestr("results.csv", csv_bytes)
-
-        # 2b. Build structured_details.csv (section, label, value, order per Requirement E)
-        struct_csv_buf = io.StringIO()
-        struct_csv_writer = csv.writer(struct_csv_buf, quoting=csv.QUOTE_MINIMAL)
-        struct_csv_writer.writerow(["File", "Page", "Section", "Label", "Value", "Type", "Order"])
-
-        # 3. Build results.xlsx (one sheet per document type + Structured Details sheet)
+        # 3. Build results.xlsx (one sheet per document type + Line Items + Structured Details)
         wb = openpyxl.Workbook()
         wb.remove(wb.active)  # Remove default initial sheet
 
+        # 3a. Line items & tables as separate rows linked to their file
+        ws_line_items = wb.create_sheet(title="Line Items & Tables")
+        li_header = ["File", "Document Type", "Page", "Table / Section", "Row #", "Description", "Quantity", "Unit Price", "Total Amount", "Extra Data"]
+        ws_line_items.append(li_header)
+        line_items_csv_rows = [li_header]
+
+        for f in batch.files:
+            tbls = []
+            if getattr(f, "tables_data", None):
+                try:
+                    tbls = json.loads(f.tables_data) if isinstance(f.tables_data, str) else (f.tables_data or [])
+                except Exception:
+                    tbls = []
+            for t_idx, tbl in enumerate(tbls):
+                t_name = tbl.get("name") or f"Table {t_idx + 1}"
+                t_page = tbl.get("page", 1)
+                rows = tbl.get("rows", [])
+                for r_idx, row_cells in enumerate(rows):
+                    if isinstance(row_cells, dict):
+                        cells_list = list(row_cells.values())
+                    elif isinstance(row_cells, (list, tuple)):
+                        cells_list = list(row_cells)
+                    else:
+                        cells_list = [str(row_cells)]
+                    desc = str(cells_list[0] or "").strip() if len(cells_list) > 0 else ""
+                    qty = str(cells_list[1] or "").strip() if len(cells_list) > 1 else ""
+                    price = str(cells_list[2] or "").strip() if len(cells_list) > 2 else ""
+                    amt = str(cells_list[3] or "").strip() if len(cells_list) > 3 else ""
+                    extra = "; ".join(str(c or "").strip() for c in cells_list[4:]) if len(cells_list) > 4 else ""
+                    li_row = [f.original_name, f.doc_type or "Document", t_page, t_name, r_idx + 1, desc, qty, price, amt, extra]
+                    ws_line_items.append(li_row)
+                    line_items_csv_rows.append(li_row)
+
+        li_csv_buf = io.StringIO()
+        li_writer = csv.writer(li_csv_buf, quoting=csv.QUOTE_MINIMAL)
+        for r in line_items_csv_rows:
+            li_writer.writerow(r)
+        zf.writestr("line_items.csv", li_csv_buf.getvalue().encode("utf-8-sig"))
+
+        # 3b. Structured Details sheet
         ws_struct = wb.create_sheet(title="Structured Details")
         ws_struct.append(["File", "Page", "Section", "Label", "Value", "Type", "Order"])
+        struct_csv_buf = io.StringIO()
+        struct_csv_writer = csv.writer(struct_csv_buf, quoting=csv.QUOTE_MINIMAL)
+        struct_csv_writer.writerow(["File", "Page", "Section", "Label", "Value", "Type", "Order"])
 
         for f in batch.files:
             for fld in f.fields:
@@ -1927,47 +2035,70 @@ def download_batch_zip(
                 sec = meta.get("section", "Overview")
                 stype = meta.get("structure_type", "label_value_pair")
                 order = meta.get("reading_order", fld.position + 1)
-                row_item = [f.original_name, fld.page or 1, sec, fld.label, fld.value, stype, order]
+                val_clean = (fld.value or "").strip()
+                if val_clean in ("-", '"-"', "'-'", "--", "N/A"):
+                    val_clean = ""
+                row_item = [f.original_name, fld.page or 1, sec, fld.label, val_clean, stype, order]
                 struct_csv_writer.writerow(row_item)
                 ws_struct.append(row_item)
 
         zf.writestr("structured_details.csv", struct_csv_buf.getvalue().encode("utf-8-sig"))
 
-        # Group files by doc_type
-        groups: Dict[str, List[FileModel]] = {}
-        for f in batch.files:
-            t = f.doc_type or "Document"
-            groups.setdefault(t, []).append(f)
+        # 3c. One sheet and one CSV per document type (no run of empty columns!)
+        global_csv_buffer = io.StringIO()
+        global_csv_writer = csv.writer(global_csv_buffer, quoting=csv.QUOTE_MINIMAL)
 
         for doc_type, group_files in groups.items():
-            # Clean sheet name (max 31 chars, valid chars)
-            sheet_title = re.sub(r"[\\/*?:\[\]]", "_", doc_type)[:31]
-            ws = wb.create_sheet(title=sheet_title)
+            clean_type_title = re.sub(r"[\\/*?:\[\]]", "_", doc_type).strip()[:31]
+            ws = wb.create_sheet(title=clean_type_title)
 
-            # Find unique labels for this group
+            # Columns: only the union of non-empty labels for THIS document type
             group_labels = []
             for f in group_files:
                 for fld in f.fields:
-                    if fld.label not in group_labels:
-                        group_labels.append(fld.label)
+                    clean_l = (fld.label or "").strip()
+                    if clean_l and clean_l not in group_labels:
+                        group_labels.append(clean_l)
 
-            sheet_header = ["File"] + group_labels + ["Sensitive Labels", "Status"]
+            sheet_header = ["File"] + group_labels + ["Status"]
             ws.append(sheet_header)
+
+            type_csv_buf = io.StringIO()
+            type_csv_writer = csv.writer(type_csv_buf, quoting=csv.QUOTE_MINIMAL)
+            type_csv_writer.writerow(sheet_header)
+
+            # Global CSV header for section
+            global_csv_writer.writerow([f"=== {doc_type} ({len(group_files)} files) ==="])
+            global_csv_writer.writerow(sheet_header)
 
             for f in group_files:
                 field_map = {}
                 for fld in f.fields:
-                    if fld.label not in field_map:
-                        field_map[fld.label] = fld.value
-                    elif fld.value not in field_map[fld.label]:
-                        field_map[fld.label] += "; " + fld.value
-                sensitive_labels = [fld.label for fld in f.fields if fld.is_sensitive]
+                    val_c = (fld.value or "").strip()
+                    if val_c in ("-", '"-"', "'-'", "--", "N/A"):
+                        val_c = ""
+                    lbl_c = (fld.label or "").strip()
+                    if lbl_c not in field_map:
+                        field_map[lbl_c] = val_c
+                    elif val_c and val_c not in field_map[lbl_c]:
+                        field_map[lbl_c] += "; " + val_c
+
                 row = [f.original_name]
                 for lbl in group_labels:
                     row.append(field_map.get(lbl, ""))
-                row.append("; ".join(sensitive_labels))
                 row.append(f.status)
+
                 ws.append(row)
+                type_csv_writer.writerow(row)
+                global_csv_writer.writerow(row)
+
+            global_csv_writer.writerow([])
+            clean_filename = re.sub(r'[\\/*?:"<>|]', '_', doc_type).strip()
+            zf.writestr(f"by_type/{clean_filename}.csv", type_csv_buf.getvalue().encode("utf-8-sig"))
+
+        global_csv_bytes = global_csv_buffer.getvalue().encode("utf-8-sig")
+        zf.writestr("index.csv", global_csv_bytes)
+        zf.writestr("results.csv", global_csv_bytes)
 
         excel_buffer = io.BytesIO()
         wb.save(excel_buffer)

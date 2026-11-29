@@ -971,15 +971,25 @@ class UniversalDocumentReader:
             if not is_already_captured(val):
                 add_detail("", val, conf=0.90, is_sens=True, tag="Govt ID", is_unlabelled=True)
 
+        # Bank Account & Financial Numbers
+        for m in BANK_ACCOUNT_REGEX.finditer(text):
+            val = m.group(1).strip()
+            if not is_already_captured(val):
+                add_detail("Account Number", val, conf=0.95, is_sens=False, tag="Account Number", is_unlabelled=False)
+
         # 2. Contacts
         for m in EMAIL_REGEX.finditer(text):
             val = m.group(0).strip()
             if not is_already_captured(val):
-                add_detail("", val, conf=0.95, is_sens=True, tag="Email", is_unlabelled=True)
+                add_detail("Email", val, conf=0.95, is_sens=False, tag="Email", is_unlabelled=False)
         for m in PHONE_REGEX.finditer(text):
             val = m.group(0).strip()
+            start_pos = max(0, m.start() - 35)
+            prefix = text[start_pos:m.start()].lower()
+            if any(k in prefix for k in ["account", "acct", "a/c", "consumer", "meter", "card", "policy", "claim", "statement"]):
+                continue
             if len(re.sub(r"\D", "", val)) >= 10 and not is_already_captured(val):
-                add_detail("", val, conf=0.95, is_sens=True, tag="Phone", is_unlabelled=True)
+                add_detail("Phone Number", val, conf=0.95, is_sens=False, tag="Phone", is_unlabelled=False)
         for m in URL_REGEX.finditer(text):
             val = m.group(0).strip()
             if not is_already_captured(val):

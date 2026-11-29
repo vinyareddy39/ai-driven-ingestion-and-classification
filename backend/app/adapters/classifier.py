@@ -22,6 +22,7 @@ ALL_CLASSES = [
     "resume",
     "medical_report",
     "purchase_order",
+    "utility_bill",
     "general_document",
 ]
 
@@ -101,6 +102,8 @@ class SklearnDocumentClassifier(Classifier):
             scores["medical_report"] += 0.88
         if any(w in text_lower for w in ["purchase order", "po number", "vendor", "requisition", "ship to"]):
             scores["purchase_order"] += 0.85
+        if any(w in text_lower for w in ["utility bill", "electric bill", "electricity", "water bill", "gas bill", "units consumed", "consumer number", "meter reading", "kwh", "service address"]):
+            scores["utility_bill"] += 0.90
 
         # Normalize to probability distribution
         total = sum(scores.values())

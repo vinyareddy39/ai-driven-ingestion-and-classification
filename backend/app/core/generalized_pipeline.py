@@ -5,6 +5,7 @@ are loaded from editable YAML configurations and dynamic learned registry.
 """
 
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 from app.core.config_loader import ConfigLoader
@@ -54,8 +55,8 @@ class GeneralizedDocumentPipeline:
             return {
                 "failed": True,
                 "status": "Failed",
-                "error": "no readable text found (tried 0°, 90°, 180°, 270° and contrast normalization)",
-                "review_reasons": ["no readable text found (tried 0°, 90°, 180°, 270° and contrast normalization)"],
+                "error": "No readable text found on this page. It may be blank.",
+                "review_reasons": ["No readable text found on this page. It may be blank."],
                 "needs_review": True,
                 "type": "Could not read",
                 "type_confidence": 0.0,
@@ -64,7 +65,7 @@ class GeneralizedDocumentPipeline:
                 "tables": [],
                 "regions": extraction.regions,
                 "page_quality": page_qual,
-                "summary": "Document processing failed: no readable text found.",
+                "summary": "No readable text found on this page. It may be blank.",
                 "tags": ["unreadable", "manual-triage"],
                 "routing": {
                     "destination": "MANUAL_TRIAGE_QUEUE",
@@ -207,23 +208,39 @@ class GeneralizedDocumentPipeline:
                     f"Field '{f.get('label') or 'detail'}' confidence ({f.get('confidence', 0):.2f}) is below threshold ({review_threshold:.2f})."
                 )
 
-        has_sensitive_review = False
-        for s in sensitive_findings:
-            if s.get("needs_review", False):
-                has_sensitive_review = True
-                review_reasons.append(
-                    f"Sensitive finding ({s.get('type')}) in field '{s.get('location', {}).get('label')}' flagged for review."
-                )
+        # Completeness & Certainty Check: confidence must match completeness
+        min_type_conf = float(self.loader.taxonomy_metadata.get("minimum_confidence", 0.45))
+        type_uncertain = type_conf < min_type_conf or classification.get("needs_review", False)
+        if type_uncertain and "Document type is uncertain. Please verify classification." not in review_reasons:
+            review_reasons.append("Document type is uncertain. Please verify classification.")
+
+        # Check for uncaptured totals / amounts in financial or transactional documents
+        text_lower = (extraction.full_text or "").lower()
+        has_totals_text = bool(re.search(r"\b(?:total|balance due|amount due|total paid|total due|units consumed)\b", text_lower))
+        captured_labels = [str(f.get("label", "")).lower() for f in checked_fields]
+        captured_has_total = any(any(k in lbl for k in ["total", "amount", "balance", "paid", "due"]) for lbl in captured_labels)
+
+        has_uncaptured_totals = False
+        if not captured_has_total and doc_type in ["Invoice", "Receipt", "Purchase Order", "Utility Bill"]:
+            has_uncaptured_totals = True
+            review_reasons.append("Main details such as total amount were not captured.")
+
+        # Check for uncaptured line items if table structure was detected on page
+        has_uncaptured_items = False
+        if extraction.tables and len(checked_fields) < 3 and doc_type in ["Invoice", "Receipt", "Purchase Order", "Bank Statement"]:
+            has_uncaptured_items = True
+            review_reasons.append("Main details or table items were not captured.")
 
         type_explanation = classification.get("type_explanation") or classification.get("reason") or "General document."
         if doc_type == "unknown":
             doc_type = "General document"
 
         needs_review = bool(
-            classification.get("needs_review", False) or
+            type_uncertain or
             has_low_conf_field or
             has_unlabelled_field or
-            has_sensitive_review or
+            has_uncaptured_totals or
+            has_uncaptured_items or
             len(sanity_reasons) > 0
         )
 
@@ -331,7 +348,7 @@ class GeneralizedDocumentPipeline:
         key_details = [f for f in clean_fields if not f.get("in_more_details", False)]
         more_details = [f for f in clean_fields if f.get("in_more_details", False)]
 
-        final_doc_name = doc_type.replace("_", " ").title() if doc_type not in ["unknown", "General document"] else "General Document"
+        final_doc_name = "General Document" if doc_type in ["unknown", "general_document", "General document"] else doc_type
         return {
             "document_kind": {
                 "name": final_doc_name,

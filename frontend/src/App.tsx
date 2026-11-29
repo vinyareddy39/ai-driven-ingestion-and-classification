@@ -1734,7 +1734,9 @@ export default function App() {
                                       className="note"
                                       style={{ color: 'var(--bad-fg)' }}
                                     >
-                                      {f.error}
+                                      {f.error.includes('0°') || f.error.toLowerCase().includes('contrast') || f.error.toLowerCase().includes('readable text')
+                                        ? 'No readable text found on this page. It may be blank.'
+                                        : f.error}
                                     </div>
                                   )}
                                 </td>
@@ -1745,22 +1747,9 @@ export default function App() {
                                   return match ? (
                                     <td key={c}>
                                       {match.value}
-                                      {match.src !== 'read' && (
-                                        <span
-                                          className="pill"
-                                          style={{
-                                            fontSize: '10px',
-                                            marginLeft: '4px',
-                                          }}
-                                        >
-                                          {match.src}
-                                        </span>
-                                      )}
                                     </td>
                                   ) : (
-                                    <td key={c} className="empty">
-                                      "-"
-                                    </td>
+                                    <td key={c} className="empty"></td>
                                   );
                                 })}
                                 <td>
@@ -1774,7 +1763,7 @@ export default function App() {
                                       ? f.error || 'Low confidence details require verification'
                                       : f.status === 'Failed' || f.stage === 'Failed'
                                       ? f.error || 'Reading failed'
-                                      : '-')}
+                                      : '')}
                                 </td>
                                 <td style={{ whiteSpace: 'nowrap' }}>
                                   <button
@@ -1897,6 +1886,7 @@ export default function App() {
                         "Resume / CV",
                         "Medical Report",
                         "Purchase Order",
+                        "Utility Bill",
                         "General document"
                       ].map((t) => (
                         <option key={t} value={t}>{t}</option>

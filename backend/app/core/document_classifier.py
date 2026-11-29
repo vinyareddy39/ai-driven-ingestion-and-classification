@@ -27,6 +27,7 @@ DISPLAY_NAMES = {
     "resume": "Resume / CV",
     "medical_report": "Medical Report",
     "purchase_order": "Purchase Order",
+    "utility_bill": "Utility Bill",
     "general_document": "General document",
 }
 
@@ -45,20 +46,22 @@ def infer_general_document_type(full_text: str, fields: List[Dict[str, Any]]) ->
         return "Resume / CV", "Document structured as personal curriculum vitae with employment history."
     if any(k in tl for k in ["bank statement", "account statement", "opening balance", "closing balance"]):
         return "Bank Statement", "Document contains financial account transaction summary and ledger balance."
+    if any(k in tl for k in ["utility bill", "electric bill", "electricity", "water bill", "gas bill", "units consumed", "consumer number", "meter reading", "kwh", "service address"]):
+        return "Utility Bill", "Document contains utility service consumption, meter details, and periodic billing."
+    if any(k in tl for k in ["receipt", "total paid", "payment received", "cash", "merchant", "store receipt"]):
+        return "Receipt", "Proof of purchase or payment acknowledgment."
+    if any(k in tl for k in ["purchase order", "po number", "po ref", "order date", "vendor", "ship to", "purchase requisition"]):
+        return "Purchase Order", "Commercial purchase requisition with itemized vendor order."
+    if any(k in tl for k in ["passport", "identity card", "national id", "driver license", "driving license", "date of birth", "aadhaar", "pan card"]):
+        return "ID Document", "Document contains identity credential details and date of birth."
+    if any(k in tl for k in ["patient", "diagnosis", "physician", "prescription", "vital signs", "hospital"]):
+        return "Medical Report", "Document contains patient diagnosis, physician details, or clinical findings."
     if any(k in tl for k in ["application form", "registration form", "intake form", "applicant signature"]):
         return "Form", "Document structured as form with input fields and applicant declaration."
-    if any(k in tl for k in ["passport", "identity card", "national id", "driver license", "date of birth"]):
-        return "ID Document", "Document contains identity credential details and date of birth."
-    if any(k in tl for k in ["patient", "diagnosis", "physician", "prescription", "vital signs"]):
-        return "Medical Report", "Document contains patient diagnosis, physician details, or clinical findings."
-    if any(k in tl for k in ["purchase order", "po number", "order date", "vendor", "ship to"]):
-        return "Purchase Order", "Commercial purchase requisition with itemized vendor order."
-    if any(k in tl for k in ["invoice", "bill to", "due date", "amount due", "remit to"]):
-        return "Invoice", "Commercial billing document requesting payment."
-    if any(k in tl for k in ["receipt", "total paid", "payment received", "cash", "merchant"]):
-        return "Receipt", "Proof of purchase or payment acknowledgment."
-    if any(k in tl for k in ["agreement", "parties", "hereby agree", "contract", "terms and conditions"]):
+    if any(k in tl for k in ["agreement", "parties", "hereby agree", "contract", "terms and conditions", "disclosing party"]):
         return "Contract / Agreement", "Legally binding agreement with terms and signatory blocks."
+    if any(k in tl for k in ["invoice", "invoice no", "bill to", "due date", "amount due", "remit to"]):
+        return "Invoice", "Commercial billing document requesting payment."
 
     pair_count = sum(1 for f in fields if f.get("structure_type") in ["pair", "label_value_pair"] or bool(f.get("label")))
     list_count = sum(1 for f in fields if f.get("structure_type") in ["list", "list_item", "list_pair"])
@@ -173,12 +176,33 @@ class GeneralizedDocumentClassifier:
                 score += 3.0
             if structural.get("has_salutation") and any(w in text_lower for w in ["dear ", "to whom it may concern"]):
                 score += 3.0
+            if structural.get("has_signoff") and any(w in text_lower for w in ["sincerely", "best regards", "regards", "yours truly", "yours faithfully"]):
+                score += 3.0
             if structural.get("has_personal_info_grid") and any(w in text_lower for w in ["date of birth", "nationality", "id number"]):
                 score += 3.0
             if structural.get("has_chronology") and any(w in text_lower for w in ["experience", "education", "skills"]):
                 score += 3.0
             if structural.get("has_clinical_sections") and any(w in text_lower for w in ["diagnosis", "physician", "patient"]):
                 score += 3.0
+            if structural.get("has_usage_metrics") and any(w in text_lower for w in ["meter reading", "kwh", "units consumed", "service address", "consumer number"]):
+                score += 3.5
+            if structural.get("has_service_period") and any(w in text_lower for w in ["billing period", "current charges", "bill date"]):
+                score += 2.5
+
+            # Prevent forcing into invoice when specific specialized document cues are present
+            if class_name == "invoice":
+                if any(k in text_lower for k in ["utility bill", "electric bill", "electricity", "water bill", "gas bill", "units consumed", "consumer number"]):
+                    score -= 8.0
+                elif any(k in text_lower for k in ["purchase order", "po number", "purchase requisition", "po ref"]):
+                    score -= 8.0
+                elif any(k in text_lower for k in ["bank statement", "account statement", "opening balance", "closing balance"]):
+                    score -= 8.0
+                elif any(k in text_lower for k in ["store receipt", "receipt no", "cash receipt", "auth code"]):
+                    score -= 5.0
+                elif any(k in text_lower for k in ["passport", "identity card", "national id", "driving license"]):
+                    score -= 8.0
+                elif any(k in text_lower for k in ["meeting notes", "meeting minutes", "attendees"]):
+                    score -= 8.0
 
             tax_scores[class_name] = max(0.01, score)
 
