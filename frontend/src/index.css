@@ -408,16 +408,26 @@ td.empty {
 }
 
 /* Document Reader Detail View Row Layout - Compact Single Row */
+.details-found-container {
+  margin-top: 10px;
+}
+
+.details-found-title {
+  font-size: 16px;
+  font-weight: 600;
+  margin: 0 0 12px 0;
+  color: var(--fg);
+}
+
 .fr-row {
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin-bottom: 4px;
-  padding: 3px 6px;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 6px;
+  padding: 6px 8px;
   border-radius: 4px;
   border: 1px solid transparent;
   transition: all 0.15s ease;
-  min-height: 32px;
 }
 
 .fr-row:hover {
@@ -430,10 +440,38 @@ td.empty {
   border-color: #0284c7;
 }
 
+/* Two aligned columns on desktop: Label ~33% width, Value fills rest */
+.fr-row-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: 100%;
+}
+
 .fr-col-label {
-  flex: 0 0 160px;
-  width: 160px;
+  flex: 0 0 32%;
+  width: 32%;
+  min-width: 120px;
   box-sizing: border-box;
+}
+
+.fr-label-input {
+  width: 100%;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 5px 8px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  transition: border-color 0.15s ease;
+  word-break: break-word;
+}
+
+.fr-label-input:focus, .fr-label-input:hover {
+  border-color: var(--line);
+  background: var(--panel);
+  color: var(--fg);
 }
 
 .fr-col-value {
@@ -441,7 +479,25 @@ td.empty {
   min-width: 0;
   box-sizing: border-box;
   display: flex;
-  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.fr-value-area {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  padding: 5px 8px;
+  min-height: 32px;
+  height: auto;
+  overflow: hidden;
+  resize: none;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--fg);
+  word-break: break-word;
 }
 
 .fr-col-actions {
@@ -449,33 +505,35 @@ td.empty {
   display: flex;
   align-items: center;
   gap: 4px;
-  padding-top: 2px;
+  padding-top: 3px;
 }
 
 .fr-meta-under {
   display: flex;
-  gap: 8px;
+  gap: 10px;
   align-items: center;
   flex-wrap: wrap;
   font-size: 11px;
   color: var(--muted);
-  margin-top: 5px;
+  margin-top: 4px;
+  margin-left: calc(32% + 12px);
 }
 
 .fr-meta-type-tag {
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.04);
+  border: 1px solid var(--line);
   font-weight: 500;
   color: var(--muted);
 }
 
+/* Phone width (375px / max-width: 640px): Label may go above the value, and only there */
 @media (max-width: 640px) {
-  .fr-row {
+  .fr-row-main {
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
   }
   .fr-col-label {
     flex: auto;
@@ -484,10 +542,94 @@ td.empty {
   .fr-col-value {
     width: 100%;
   }
-  .fr-col-actions {
-    flex-direction: row;
-    align-self: flex-end;
+  .fr-meta-under {
+    margin-left: 0;
   }
+}
+
+/* Part 2: Table Grid Styling - Real Tables, Sticky Header, Sticky First Column, Sideways & Vertical Scrolling */
+.table-grid-wrapper {
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 480px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  position: relative;
+}
+
+.table-grid {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+  table-layout: auto;
+}
+
+.table-grid th {
+  position: sticky;
+  top: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  padding: 6px 8px;
+  z-index: 2;
+  white-space: nowrap;
+}
+
+.table-grid th:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 3;
+  background: var(--bg);
+}
+
+.table-grid td {
+  border-bottom: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  padding: 4px 6px;
+  vertical-align: middle;
+  background: var(--panel);
+}
+
+.table-grid td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
+}
+
+.table-grid tr:hover td {
+  background: rgba(0, 0, 0, 0.02);
+}
+
+.table-grid tr:hover td:first-child {
+  background: var(--bg);
+}
+
+.table-cell-input {
+  width: 100%;
+  padding: 4px 6px;
+  font-size: 12px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--fg);
+  box-sizing: border-box;
+}
+
+.table-cell-input:focus, .table-cell-input:hover {
+  border-color: var(--line);
+  background: var(--panel);
+}
+
+.table-cell-number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-family: monospace;
 }
 
 .fr {

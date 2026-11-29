@@ -1957,11 +1957,16 @@ export default function App() {
 
                     {/* Right Panel: Review Screen with Details and Raw Text Tab */}
                     <div className="card details-panel-container">
-                      {/* Top Header: "N fields" + Tab Navigation + View Toggle + Copy JSON */}
+                      {/* Top Header: "Details found" + Tab Navigation + View Toggle + Copy JSON */}
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '8px' }}>
-                        <h3 style={{ margin: 0, fontSize: '16px', fontWeight: 600 }}>
-                          {draftFields.length} fields
-                        </h3>
+                        <div>
+                          <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 700, color: 'var(--fg)' }}>
+                            Details found
+                          </h2>
+                          <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                            {draftFields.length} {draftFields.length === 1 ? 'detail' : 'details'} extracted
+                          </span>
+                        </div>
                         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                           <div style={{ display: 'inline-flex', borderRadius: '6px', border: '1px solid var(--border)', overflow: 'hidden' }}>
                             <button
@@ -2084,17 +2089,11 @@ export default function App() {
                                   className={`fr-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
                                   key={i}
                                   onClick={() => handleDetailClick(i, x.bbox)}
-                                  style={{
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    gap: '2px',
-                                    marginBottom: '4px',
-                                    padding: '3px 6px',
-                                  }}
                                 >
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '100%' }}>
-                                    {/* Left Column: Fixed-width column for label on the same baseline */}
-                                    <div className="fr-col-label" style={{ flex: '0 0 170px', width: '170px' }}>
+                                  {/* Part 1: Label on left (~33%), Value on right, aligned columns on same line */}
+                                  <div className="fr-row-main">
+                                    {/* Left Column: Fixed-width column for label (about a third), muted text */}
+                                    <div className="fr-col-label">
                                       <input
                                         type="text"
                                         className="fr-label-input"
@@ -2103,15 +2102,14 @@ export default function App() {
                                         onChange={(e) => updateDraft(i, 'label', e.target.value)}
                                         placeholder={needsLabel ? 'needs label' : 'Add label'}
                                         aria-label={`Label for row ${i + 1}`}
-                                        style={{ width: '100%', fontSize: '12px', fontWeight: 500, padding: '3px 6px' }}
                                       />
                                     </div>
 
-                                    {/* Right Column: Value box on the same baseline, auto-growing, no scrollbars */}
-                                    <div className="fr-col-value" style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                    {/* Right Column: Value fills the rest of row, editable, wraps */}
+                                    <div className="fr-col-value">
                                       <textarea
                                         className="fr-value-area"
-                                        rows={Math.max(1, Math.ceil((displayValue || '').length / 60))}
+                                        rows={Math.max(1, Math.ceil((displayValue || '').length / 50))}
                                         value={displayValue}
                                         readOnly={isSensitive && !isUnmasked}
                                         onChange={(e) => updateDraft(i, 'value', e.target.value)}
@@ -2119,73 +2117,80 @@ export default function App() {
                                         aria-label={`Value for ${x.label || 'detail'}`}
                                         style={{
                                           ...valueBorderStyle,
-                                          width: '100%',
-                                          fontSize: '12px',
-                                          lineHeight: '1.35',
-                                          padding: '3px 6px',
-                                          minHeight: '26px',
-                                          height: 'auto',
-                                          overflow: 'hidden',
-                                          resize: 'none',
                                           fontFamily: isSensitive && !isUnmasked ? 'monospace' : 'inherit',
                                         }}
                                       />
 
-                                      {/* Sensitive unmask toggle */}
-                                      {isSensitive && (
+                                      {/* Controls: sensitive toggle, meta toggle, remove - at the end of row */}
+                                      <div className="fr-col-actions">
+                                        {isSensitive && (
+                                          <button
+                                            type="button"
+                                            className="btn"
+                                            style={{ fontSize: '11px', padding: '3px 7px' }}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setUnmaskedFieldIndices(prev => ({ ...prev, [i]: !prev[i] }));
+                                            }}
+                                            title={isUnmasked ? 'Mask sensitive data' : 'Unmask sensitive data'}
+                                          >
+                                            {isUnmasked ? 'Hide' : 'Show'}
+                                          </button>
+                                        )}
+
                                         <button
                                           type="button"
                                           className="btn"
-                                          style={{ fontSize: '11px', padding: '2px 6px', flexShrink: 0 }}
+                                          style={{ fontSize: '11px', padding: '3px 6px', color: 'var(--muted)' }}
                                           onClick={(e) => {
                                             e.stopPropagation();
-                                            setUnmaskedFieldIndices(prev => ({ ...prev, [i]: !prev[i] }));
+                                            setExpandedRowMeta(prev => ({ ...prev, [i]: !prev[i] }));
                                           }}
-                                          title={isUnmasked ? 'Mask sensitive data' : 'Unmask sensitive data'}
+                                          title={isRowExpanded ? 'Hide details' : 'More details'}
                                         >
-                                          {isUnmasked ? 'Hide' : 'Show'}
+                                          {isRowExpanded ? '▲' : 'ℹ️'}
                                         </button>
-                                      )}
 
-                                      {/* Row metadata toggle */}
-                                      <button
-                                        type="button"
-                                        className="btn"
-                                        style={{ fontSize: '10px', padding: '2px 5px', color: 'var(--muted)', flexShrink: 0 }}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setExpandedRowMeta(prev => ({ ...prev, [i]: !prev[i] }));
-                                        }}
-                                        title={isRowExpanded ? 'Hide details' : 'More details'}
-                                      >
-                                        {isRowExpanded ? '▲' : 'ℹ️'}
-                                      </button>
-
-                                      {/* Delete row */}
-                                      <button
-                                        type="button"
-                                        className="btn-not-field"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          removeDraftRow(i);
-                                        }}
-                                        title="Mark as not a field (remove noise)"
-                                        aria-label={`Mark as not a field: ${x.label || 'row'}`}
-                                        style={{ flexShrink: 0 }}
-                                      >
-                                        ✕
-                                      </button>
+                                        <button
+                                          type="button"
+                                          className="btn-not-field"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            removeDraftRow(i);
+                                          }}
+                                          title="Remove detail"
+                                          aria-label={`Remove detail: ${x.label || 'row'}`}
+                                        >
+                                          ✕
+                                        </button>
+                                      </div>
                                     </div>
                                   </div>
 
-                                  {/* Collapsed metadata shown ONLY when toggled open */}
+                                  {/* Controls beneath row in small text: confidence note, page number */}
+                                  <div className="fr-meta-under">
+                                    <span>Page {x.page || 1}</span>
+                                    <span>•</span>
+                                    <span>Conf {confPct}%</span>
+                                    {isUnsure && !isNotFound && (
+                                      <span className="pill warn" style={{ fontSize: '10px', padding: '1px 5px' }}>unsure</span>
+                                    )}
+                                    {isNotFound && (
+                                      <span className="pill warn" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', fontSize: '10px', padding: '1px 5px' }}>not found</span>
+                                    )}
+                                    {isRowEdited && (
+                                      <span className="pill warn" style={{ background: '#fef08a', color: '#854d0e', fontSize: '10px', padding: '1px 5px', fontWeight: 600 }}>edited</span>
+                                    )}
+                                  </div>
+
+                                  {/* Detailed classification meta if user expands */}
                                   {isRowExpanded && (
                                     <div
-                                      className="fr-meta-under"
                                       style={{
-                                        marginLeft: '178px',
+                                        marginLeft: 'calc(32% + 12px)',
+                                        marginTop: '4px',
                                         padding: '4px 8px',
-                                        background: 'var(--card-hover)',
+                                        background: 'rgba(0, 0, 0, 0.03)',
                                         borderRadius: '4px',
                                         display: 'flex',
                                         gap: '8px',
@@ -2198,18 +2203,9 @@ export default function App() {
                                       <span className="fr-meta-type-tag">
                                         {STRUCTURE_TYPES.find(st => st.value === x.structure_type)?.label || x.structure_type || 'Label-Value'}
                                       </span>
-                                      <span>Conf {confPct}% · {x.src === 'ocr' ? 'OCR' : (x.src || 'OCR')} · Page {x.page || 1}</span>
-                                      {isUnsure && !isNotFound && (
-                                        <span className="pill warn" style={{ fontSize: '10px', padding: '1px 5px' }}>unsure</span>
-                                      )}
-                                      {isNotFound && (
-                                        <span className="pill warn" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', fontSize: '10px', padding: '1px 5px' }}>not found</span>
-                                      )}
-                                      {isRowEdited && (
-                                        <span className="pill warn" style={{ background: '#fef08a', color: '#854d0e', fontSize: '10px', padding: '1px 5px', fontWeight: 600 }}>edited</span>
-                                      )}
+                                      <span>Source: {x.src === 'ocr' ? 'OCR' : (x.src || 'OCR')}</span>
                                       {x.grounding_span && (
-                                        <span style={{ fontSize: '10px', color: 'var(--muted)' }}>📍 Grounded</span>
+                                        <span>📍 Grounded</span>
                                       )}
                                       <select
                                         value={x.structure_type || 'label_value_pair'}
@@ -2219,7 +2215,7 @@ export default function App() {
                                         }}
                                         style={{
                                           fontSize: '10px',
-                                          padding: '1px 3px',
+                                          padding: '1px 4px',
                                           borderRadius: '3px',
                                           border: '1px solid var(--border)',
                                           background: 'var(--panel)',
@@ -2353,11 +2349,12 @@ export default function App() {
                                         });
 
                                         return (
-                                          <div key={tIdx} style={{ marginBottom: '16px', border: '1px solid var(--border)', borderRadius: '6px', padding: '12px', background: 'var(--card)' }}>
-                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap', gap: '6px' }}>
+                                          <div key={tIdx} style={{ marginBottom: '20px', border: '1px solid var(--line)', borderRadius: '6px', padding: '14px', background: 'var(--panel)' }}>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '6px' }}>
                                               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                <span style={{ fontWeight: 600, fontSize: '13px' }}>
-                                                  Table {tIdx + 1} (Page {tbl.page || 1}) · {lineItems.length} line items
+                                                {/* Title: Table 1, page 1 - and row and column count */}
+                                                <span style={{ fontWeight: 600, fontSize: '14px', color: 'var(--fg)' }}>
+                                                  Table {tIdx + 1}, page {tbl.page || 1} ({lineItems.length} rows, {tbl.headers.length} columns)
                                                 </span>
                                                 {unsureCellCount > 0 && (
                                                   <span className="pill warn" style={{ fontSize: '11px', padding: '2px 6px' }}>
@@ -2367,7 +2364,7 @@ export default function App() {
                                               </div>
                                               <div style={{ display: 'flex', gap: '6px' }}>
                                                 <button type="button" className="btn" style={{ fontSize: '11px', padding: '2px 8px' }} onClick={() => addTableColumn(tIdx)}>+ Column</button>
-                                                <button type="button" className="btn" style={{ fontSize: '11px', padding: '2px 8px' }} onClick={() => addTableRow(tIdx)}>+ Line Item</button>
+                                                <button type="button" className="btn" style={{ fontSize: '11px', padding: '2px 8px' }} onClick={() => addTableRow(tIdx)}>+ Row</button>
                                               </div>
                                             </div>
 
@@ -2393,64 +2390,75 @@ export default function App() {
                                               </div>
                                             )}
 
-                                            {/* Grid Table for Line Items */}
-                                            <div style={{ overflowX: 'auto' }}>
-                                              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                                            {/* Part 2: Wide tables scroll sideways inside their own box with the first column kept in view. Long tables scroll inside box with header kept in view. All rows shown. */}
+                                            <div className="table-grid-wrapper">
+                                              <table className="table-grid">
                                                 <thead>
-                                                  <tr style={{ background: 'var(--card-hover)', borderBottom: '1px solid var(--border)' }}>
-                                                    <th style={{ width: '28px', padding: '4px', textAlign: 'center' }}>#</th>
-                                                    {tbl.headers.map((h, hIdx) => (
-                                                      <th key={hIdx} style={{ padding: '6px', textAlign: 'left' }}>
-                                                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                                                          <input
-                                                            type="text"
-                                                            value={h}
-                                                            onChange={(e) => updateTableHeader(tIdx, hIdx, e.target.value)}
-                                                            style={{ fontWeight: 600, padding: '2px 4px', width: '100%', fontSize: '11px' }}
-                                                          />
-                                                          <button
-                                                            type="button"
-                                                            onClick={() => removeTableColumn(tIdx, hIdx)}
-                                                            title="Delete column"
-                                                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--muted)', fontSize: '11px' }}
-                                                          >
-                                                            ✕
-                                                          </button>
-                                                        </div>
-                                                      </th>
-                                                    ))}
-                                                    <th style={{ width: '32px', padding: '4px' }}></th>
+                                                  <tr>
+                                                    <th style={{ width: '40px', textAlign: 'center' }}>#</th>
+                                                    {tbl.headers.map((h, hIdx) => {
+                                                      const isNumericHeader = /amount|total|price|qty|quantity|rate|balance|due|subtotal|tax|vat/i.test(h);
+                                                      return (
+                                                        <th key={hIdx} style={{ textAlign: isNumericHeader ? 'right' : 'left' }}>
+                                                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: isNumericHeader ? 'flex-end' : 'flex-start', gap: '4px' }}>
+                                                            <input
+                                                              type="text"
+                                                              value={h}
+                                                              onChange={(e) => updateTableHeader(tIdx, hIdx, e.target.value)}
+                                                              style={{
+                                                                fontWeight: 600,
+                                                                padding: '2px 4px',
+                                                                fontSize: '12px',
+                                                                textAlign: isNumericHeader ? 'right' : 'left',
+                                                                background: 'transparent',
+                                                                border: 'none',
+                                                                color: 'var(--fg)',
+                                                              }}
+                                                            />
+                                                            <button
+                                                              type="button"
+                                                              onClick={() => removeTableColumn(tIdx, hIdx)}
+                                                              title="Delete column"
+                                                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--muted)', fontSize: '11px' }}
+                                                            >
+                                                              ✕
+                                                            </button>
+                                                          </div>
+                                                        </th>
+                                                      );
+                                                    })}
+                                                    <th style={{ width: '32px', textAlign: 'center' }}></th>
                                                   </tr>
                                                 </thead>
                                                 <tbody>
                                                   {lineItems.map((row, rIdx) => (
-                                                    <tr key={rIdx} style={{ borderBottom: '1px solid var(--border)' }}>
-                                                      <td style={{ textAlign: 'center', color: 'var(--muted)', fontSize: '11px' }}>{rIdx + 1}</td>
+                                                    <tr key={rIdx}>
+                                                      <td style={{ textAlign: 'center', color: 'var(--muted)', fontSize: '11px', fontWeight: 500 }}>{rIdx + 1}</td>
                                                       {tbl.headers.map((h, hIdx) => {
                                                         const cellVal = row[h] || '';
-                                                        const isCellUnsure = !cellVal || !cellVal.trim() || cellVal === '?' || cellVal === '[unclear]';
+                                                        const isCellUnsure = cellVal === '?' || cellVal === '[unclear]';
+                                                        const isNumericCol = /amount|total|price|qty|quantity|rate|balance|due|subtotal|tax|vat/i.test(h) || /^[\$€£]?\s*-?\d+([,\.]\d+)?%?$/.test(cellVal.trim());
                                                         return (
-                                                          <td key={hIdx} style={{ padding: '3px' }}>
+                                                          <td key={hIdx}>
                                                             <input
                                                               type="text"
+                                                              className={`table-cell-input ${isNumericCol ? 'table-cell-number' : ''}`}
                                                               value={cellVal}
                                                               onChange={(e) => updateTableCell(tIdx, rIdx, h, e.target.value)}
+                                                              placeholder=""
                                                               style={{
-                                                                width: '100%',
-                                                                padding: '3px 5px',
-                                                                fontSize: '12px',
-                                                                border: isCellUnsure ? '1px solid #f59e0b' : '1px solid var(--border)',
-                                                                background: isCellUnsure ? 'rgba(245, 158, 11, 0.08)' : 'var(--panel)',
+                                                                border: isCellUnsure ? '1px solid #f59e0b' : undefined,
+                                                                background: isCellUnsure ? 'rgba(245, 158, 11, 0.08)' : undefined,
                                                               }}
                                                             />
                                                           </td>
                                                         );
                                                       })}
-                                                      <td style={{ textAlign: 'center', padding: '3px' }}>
+                                                      <td style={{ textAlign: 'center' }}>
                                                         <button
                                                           type="button"
                                                           onClick={() => removeTableRow(tIdx, rIdx)}
-                                                          title="Delete line item"
+                                                          title="Delete row"
                                                           style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#ef4444', fontSize: '12px' }}
                                                         >
                                                           ✕
