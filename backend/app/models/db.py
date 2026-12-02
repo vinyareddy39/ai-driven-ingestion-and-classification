@@ -214,6 +214,37 @@ class CorrectionModel(Base):
     user = relationship("UserModel", back_populates="corrections")
 
 
+class PersonalOverrideModel(Base):
+    """Stores user personal-information overrides (add/mark/remove/edit) separately from AI output."""
+    __tablename__ = "personal_overrides"
+
+    id = Column(String(36), primary_key=True, default=gen_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    file_id = Column(String(36), nullable=True, index=True)
+    file_sha256 = Column(String(64), nullable=False, index=True)
+    label = Column(String(255), nullable=False)
+    value = Column(Text, nullable=False)
+    action = Column(String(32), nullable=False)  # 'add', 'mark_personal', 'unmark_personal'
+    category = Column(String(64), default="Other")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PersonalCorrectionLogModel(Base):
+    """Audit log of user personal-information corrections for later export."""
+    __tablename__ = "personal_correction_logs"
+
+    id = Column(String(36), primary_key=True, default=gen_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    file_id = Column(String(36), nullable=False, index=True)
+    file_name = Column(String(512), nullable=False)
+    file_sha256 = Column(String(64), nullable=False, index=True)
+    label = Column(String(255), nullable=False)
+    value = Column(Text, nullable=False)
+    action = Column(String(32), nullable=False)  # 'add', 'mark_personal', 'remove_personal', 'edit', 'delete'
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
 # ---------------------------------------------------------------------------
 # ECM Ingest & Classification Pipeline Models
 # ---------------------------------------------------------------------------
@@ -544,10 +575,10 @@ def get_db_session():
 
 
 def get_db() -> Generator:
-    global _SessionFactory
-    if _SessionFactory is None:
+    global _engine
+    if _engine is None:
         init_db()
-    db = _SessionFactory()
+    db = sessionmaker(autocommit=False, autoflush=False, bind=_engine)()
     try:
         yield db
     finally:

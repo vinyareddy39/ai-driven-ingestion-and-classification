@@ -240,6 +240,81 @@ def render_first_page_image(file_path: str, dpi: int = 150) -> Tuple[np.ndarray,
     return img, page_count
 
 
+def render_docx_to_png_bytes(file_path: str, page_num: int = 1, dpi: int = 150) -> bytes:
+    """Render a DOCX file into high-quality PNG bytes for visual preview."""
+    import io
+    from PIL import Image, ImageDraw
+
+    try:
+        import docx
+        doc = docx.Document(file_path)
+    except Exception as e:
+        img = Image.new("RGB", (800, 600), color=(250, 250, 250))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([(40, 40), (760, 560)], outline=(220, 38, 38), width=2)
+        draw.text((80, 100), "Could not open this file", fill=(220, 38, 38))
+        draw.text((80, 140), f"Details: {str(e)[:120]}", fill=(100, 100, 100))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+
+    width = 800
+    y = 50
+    margin = 50
+    content_w = width - (2 * margin)
+
+    est_height = 100
+    for p in doc.paragraphs:
+        if p.text.strip():
+            est_height += 35
+        else:
+            est_height += 15
+    for t in doc.tables:
+        est_height += (len(t.rows) * 35) + 40
+
+    canvas_h = max(1050, est_height + 100)
+    img = Image.new("RGB", (width, canvas_h), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    for p in doc.paragraphs:
+        txt = p.text.strip()
+        if not txt:
+            y += 15
+            continue
+        style_name = p.style.name.lower() if p.style else ""
+        is_heading = "heading" in style_name or "title" in style_name
+        fill_color = (15, 23, 42) if not is_heading else (30, 58, 138)
+        draw.text((margin, y), txt, fill=fill_color)
+        y += 35 if is_heading else 24
+
+    for tbl in doc.tables:
+        y += 15
+        num_cols = len(tbl.columns)
+        if num_cols == 0:
+            continue
+        col_w = content_w / max(1, num_cols)
+        for r_idx, row in enumerate(tbl.rows):
+            is_hdr = (r_idx == 0)
+            row_h = 30
+            if is_hdr:
+                draw.rectangle([(margin, y), (margin + content_w, y + row_h)], fill=(241, 245, 249), outline=(203, 213, 225))
+            else:
+                draw.rectangle([(margin, y), (margin + content_w, y + row_h)], outline=(226, 232, 240))
+            
+            for c_idx, cell in enumerate(row.cells):
+                cx = margin + (c_idx * col_w) + 8
+                cy = y + 7
+                c_txt = cell.text.strip()
+                cell_color = (15, 23, 42) if is_hdr else (51, 65, 85)
+                draw.text((cx, cy), c_txt[:35], fill=cell_color)
+            y += row_h
+        y += 20
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def render_page_to_png_bytes(file_path: str, page_num: int = 1, dpi: int = 150) -> bytes:
     """Render a specific page to PNG bytes for preview."""
     ext = os.path.splitext(file_path)[1].lower()
@@ -253,7 +328,17 @@ def render_page_to_png_bytes(file_path: str, page_num: int = 1, dpi: int = 150) 
         png_bytes = pix.tobytes("png")
         doc.close()
         return png_bytes
+    elif ext in [".docx", ".doc"]:
+        return render_docx_to_png_bytes(file_path, page_num=page_num, dpi=dpi)
     else:
+        # Check if file has ZIP/DOCX header
+        try:
+            with open(file_path, "rb") as bf:
+                if bf.read(4) == b"PK\x03\x04":
+                    return render_docx_to_png_bytes(file_path, page_num=page_num, dpi=dpi)
+        except Exception:
+            pass
+
         try:
             img_bgr = cv2.imread(file_path)
             if img_bgr is not None:
@@ -263,8 +348,16 @@ def render_page_to_png_bytes(file_path: str, page_num: int = 1, dpi: int = 150) 
                 return png_buf.tobytes()
         except Exception:
             pass
-        with open(file_path, "rb") as f:
-            return f.read()
+
+        # Clean fallback image - never return raw container bytes as image
+        from PIL import Image, ImageDraw
+        import io
+        img = Image.new("RGB", (600, 400), color=(248, 250, 252))
+        draw = ImageDraw.Draw(img)
+        draw.text((50, 50), f"Preview unavailable for {os.path.basename(file_path)}", fill=(100, 116, 139))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
 
 
 def detect_page_condition(img_bgr: np.ndarray) -> Tuple[str, float]:

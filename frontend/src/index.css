@@ -443,23 +443,23 @@ td.empty {
 /* Two aligned columns on desktop: Label ~33% width, Value fills rest */
 .fr-row-main {
   display: flex;
-  align-items: flex-start;
-  gap: 12px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   width: 100%;
 }
 
 .fr-col-label {
-  flex: 0 0 32%;
-  width: 32%;
-  min-width: 120px;
+  flex: none;
+  width: 100%;
   box-sizing: border-box;
 }
 
 .fr-label-input {
   width: 100%;
-  font-size: 13px;
-  font-weight: 500;
-  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 4px;
   color: var(--muted);
   background: transparent;
   border: 1px solid transparent;
@@ -475,22 +475,23 @@ td.empty {
 }
 
 .fr-col-value {
-  flex: 1;
+  width: 100%;
   min-width: 0;
   box-sizing: border-box;
   display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
 }
 
 .fr-value-area {
-  flex: 1;
+  width: 100%;
+  box-sizing: border-box;
   min-width: 0;
   font-size: 13px;
-  line-height: 1.4;
-  padding: 5px 8px;
-  min-height: 32px;
-  height: auto;
+  line-height: 1.45;
+  padding: 6px 9px;
+  min-height: 34px;
   overflow: hidden;
   resize: none;
   border-radius: 4px;
@@ -498,14 +499,17 @@ td.empty {
   background: var(--panel);
   color: var(--fg);
   word-break: break-word;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .fr-col-actions {
-  flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding-top: 3px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
 }
 
 .fr-meta-under {
@@ -579,7 +583,7 @@ td.empty {
   white-space: normal;
   word-break: break-word;
   overflow-wrap: anywhere;
-  min-width: 65px;
+  min-width: 120px;
 }
 
 .table-grid th:first-child {
@@ -587,6 +591,8 @@ td.empty {
   left: 0;
   z-index: 3;
   background: var(--bg);
+  min-width: 40px;
+  width: 40px;
 }
 
 .table-grid td {
@@ -598,7 +604,7 @@ td.empty {
   white-space: normal;
   word-break: break-word;
   overflow-wrap: anywhere;
-  min-width: 60px;
+  min-width: 120px;
 }
 
 .table-grid td:first-child {
@@ -607,6 +613,17 @@ td.empty {
   z-index: 1;
   background: var(--panel);
   border-right: 1px solid var(--line);
+  min-width: 40px;
+  width: 40px;
+}
+
+.table-cell-input::-webkit-inner-spin-button,
+.table-cell-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.table-cell-input {
+  -moz-appearance: textfield;
 }
 
 .table-grid tr:hover td {
@@ -837,6 +854,49 @@ td.empty {
   background: rgba(15, 118, 110, 0.08);
   border-radius: 6px;
   padding: 4px;
+}
+
+.hover-reveal-row .hover-action {
+  opacity: 0;
+  transition: opacity 0.12s ease-in-out;
+}
+.hover-reveal-row:hover .hover-action,
+.hover-reveal-row:focus-within .hover-action {
+  opacity: 1;
+}
+
+.more-menu-wrap {
+  position: relative;
+  display: inline-block;
+}
+.more-menu-dropdown {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  min-width: 170px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.more-menu-dropdown button {
+  width: 100%;
+  text-align: left;
+  padding: 6px 10px;
+  font-size: 13px;
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.more-menu-dropdown button:hover {
+  background: var(--bg);
 }
 
 @media (prefers-reduced-motion: reduce) {

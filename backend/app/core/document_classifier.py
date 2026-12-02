@@ -17,7 +17,7 @@ DISPLAY_NAMES = {
     "invoice": "Invoice",
     "receipt": "Receipt",
     "contract": "Contract / Agreement",
-    "letter": "Letter / Correspondence",
+    "letter": "Email / Message / Letter",
     "meeting_notes": "Meeting Notes",
     "memo": "Memo",
     "form": "Form",
@@ -40,8 +40,10 @@ def infer_general_document_type(full_text: str, fields: List[Dict[str, Any]]) ->
         return "Meeting Notes", "Document contains meeting agenda, attendees, or action items."
     if any(k in tl for k in ["memorandum", "internal memo", "memo to:", "notice to all"]):
         return "Memo", "Document contains formal internal memorandum header."
-    if any(k in tl for k in ["dear ", "sincerely", "best regards", "yours faithfully", "to whom it may concern"]):
-        return "Letter / Correspondence", "Document structured as business correspondence with salutation/signoff."
+    if any(k in tl for k in ["dear ", "sincerely", "best regards", "yours faithfully", "to whom it may concern"]) or (
+        "subject:" in tl and ("from:" in tl or "to:" in tl)
+    ):
+        return "Email / Message / Letter", "Document structured as email, message, or letter correspondence."
     if any(k in tl for k in ["resume", "curriculum vitae", "work experience", "education", "employment history"]):
         return "Resume / CV", "Document structured as personal curriculum vitae with employment history."
     if any(k in tl for k in ["bank statement", "account statement", "opening balance", "closing balance"]):

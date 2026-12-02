@@ -444,6 +444,9 @@ class PageStructureAnalyzer:
         elif re.search(r"\binitials\b", text, re.IGNORECASE):
             sig_kind = "initials"
 
+        # Check if the line has a blank fill-in line (e.g. "Signature: ________")
+        has_blank_line = bool(re.search(r"[_.\-—–]{3,}", text)) or text.strip().endswith(":")
+
         # Search nearby lines for printed name or date
         nearby_signer = ""
         nearby_date = ""
@@ -473,9 +476,11 @@ class PageStructureAnalyzer:
                         if nm and not any(k in o_txt.lower() for k in ["signature", "date", "page"]):
                             nearby_signer = o_txt
 
+        status = "missing" if has_blank_line or not nearby_signer else "inferred"
+
         return {
             "kind": sig_kind,
-            "status": "present",
+            "status": status,
             "confidence": 0.95,
             "printed_signer": nearby_signer or None,
             "signature_date": nearby_date or None,

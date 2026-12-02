@@ -1,5 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { api, pingBackendWithColdStartRetry, BatchItem, FieldItem, FileItem, TableItem, User } from './api/client';
+import { api, pingBackendWithColdStartRetry, BatchItem, BatchPersonalDetailsResponse, FieldItem, FileItem, TableItem, User } from './api/client';
+import {
+  bindBatchFilesToLocalFiles,
+  clearLocalPreviewCaches,
+  getLocalFile,
+  getOrCreateImagePreview,
+  isImageFile,
+  isPdfFile,
+  prefetchLocalPreview,
+  registerLocalFilesForBatch,
+  renderPdfPageToUrl,
+} from './utils/localPreview';
 
 type ViewMode = 'auth' | 'dash' | 'proc' | 'results' | 'view';
 
@@ -65,6 +76,7 @@ export default function App() {
   const [unlockError, setUnlockError] = useState('');
   const [isUnlocking, setIsUnlocking] = useState(false);
   const [zoomLevel, setZoomLevel] = useState(1.0);
+  const [previewView, setPreviewView] = useState<'cleaned' | 'original'>('cleaned');
   const [labelSuggestions, setLabelSuggestions] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<'details' | 'raw_text'>('details');
   const [detailsViewMode, setDetailsViewMode] = useState<'row' | 'table'>('row');
@@ -76,6 +88,184 @@ export default function App() {
   const [isWakingUp, setIsWakingUp] = useState(false);
   const [wakingElapsed, setWakingElapsed] = useState(0);
   const [isExportingAccount, setIsExportingAccount] = useState(false);
+
+  // Batch Personal Information Modal
+  const [showPersonalModal, setShowPersonalModal] = useState(false);
+  const [personalLoading, setPersonalLoading] = useState(false);
+  const [personalError, setPersonalError] = useState('');
+  const [personalData, setPersonalData] = useState<BatchPersonalDetailsResponse | null>(null);
+  const [revealedPersonalKeys, setRevealedPersonalKeys] = useState<Record<string, boolean>>({});
+  const [addingForFileId, setAddingForFileId] = useState<string | null>(null);
+  const [addLabel, setAddLabel] = useState('');
+  const [addValue, setAddValue] = useState('');
+  const [editingOverride, setEditingOverride] = useState<{ fileId: string; overrideId: string; label: string; value: string } | null>(null);
+  const [personalActionBusy, setPersonalActionBusy] = useState(false);
+  const [showMoreMenu, setShowMoreMenu] = useState(false);
+  const [collapsedPersonalGroups, setCollapsedPersonalGroups] = useState<Record<string, boolean>>({});
+  const [previewPage, setPreviewPage] = useState<number>(1);
+  const [pageFilter, setPageFilter] = useState<number | 'all'>('all');
+  const [previewObjectUrl, setPreviewObjectUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState<boolean>(false);
+  const [previewError, setPreviewError] = useState<string>('');
+  const [previewRetryNonce, setPreviewRetryNonce] = useState<number>(0);
+
+  const activeFile = view === 'view' && batch ? batch.files[activeFileIndex] : undefined;
+  const activeFileId = activeFile?.id || '';
+
+  useEffect(() => {
+    setZoomLevel(1.0);
+    setPreviewPage(1);
+    setHighlightedBbox(null);
+    setActiveDetailIdx(null);
+    setPreviewError('');
+  }, [activeFileId]);
+
+  useEffect(() => {
+    if (view !== 'view' || !activeFileId || !activeFile) {
+      setPreviewObjectUrl(null);
+      setPreviewError('');
+      setPreviewLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    let activeRenderTask: { cancel: () => void } | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const tag = `${activeFileId}:${previewPage}`;
+
+    console.time(`preview:file-selected:${tag}`);
+    console.time(`preview:blob-ready:${tag}`);
+    console.time(`preview:decoded-or-rendered:${tag}`);
+    console.time(`preview:shown:${tag}`);
+
+    setPreviewLoading(true);
+    setPreviewError('');
+
+    const run = async () => {
+      try {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('Preview timed out after 10s')), 10000);
+        });
+
+        const localFile = getLocalFile(activeFileId, activeFile.name, batch?.id);
+        console.timeEnd(`preview:blob-ready:${tag}`);
+        if (!localFile) {
+          throw new Error('Local file blob not available in this browser session');
+        }
+
+        const renderPromise = (async () => {
+          if (isImageFile(localFile)) {
+            const { fullUrl, thumbUrl } = await getOrCreateImagePreview(activeFileId, localFile);
+            if (controller.signal.aborted) return;
+            if (thumbUrl) {
+              setPreviewObjectUrl(thumbUrl);
+              setPreviewLoading(false);
+            }
+            setPreviewObjectUrl(fullUrl);
+            console.timeEnd(`preview:decoded-or-rendered:${tag}`);
+          } else if (isPdfFile(localFile)) {
+            const pdfUrl = await renderPdfPageToUrl(
+              activeFileId,
+              localFile,
+              previewPage,
+              (task) => {
+                activeRenderTask = task;
+              },
+              controller.signal
+            );
+            if (controller.signal.aborted) return;
+            setPreviewObjectUrl(pdfUrl);
+            console.timeEnd(`preview:decoded-or-rendered:${tag}`);
+          } else {
+            throw new Error(`Unsupported file type for preview: ${localFile.name}`);
+          }
+        })();
+
+        await Promise.race([renderPromise, timeoutPromise]);
+        if (!controller.signal.aborted) {
+          setPreviewLoading(false);
+          console.timeEnd(`preview:file-selected:${tag}`);
+          console.timeEnd(`preview:shown:${tag}`);
+
+          // Prefetch adjacent previews in background
+          if (batch) {
+            const neighbors = [batch.files[activeFileIndex - 1], batch.files[activeFileIndex + 1]].filter(Boolean);
+            setTimeout(() => {
+              for (const nf of neighbors) {
+                const nLocal = getLocalFile(nf.id, nf.name, batch.id);
+                if (nLocal) prefetchLocalPreview(nf.id, nLocal);
+              }
+            }, 30);
+          }
+        }
+      } catch (err: any) {
+        if (controller.signal.aborted || err?.name === 'AbortError' || err?.name === 'RenderingCancelledException') {
+          return;
+        }
+        console.error('Preview failed:', err);
+        setPreviewObjectUrl(null);
+        setPreviewError(err?.message || 'Preview failed');
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (!controller.signal.aborted) {
+          setPreviewLoading(false);
+        }
+      }
+    };
+
+    run();
+
+    return () => {
+      controller.abort();
+      if (timeoutId) clearTimeout(timeoutId);
+      if (activeRenderTask) {
+        try {
+          activeRenderTask.cancel();
+        } catch {
+          // Ignore cancel errors
+        }
+      }
+    };
+  }, [view, activeFileId, previewPage, previewRetryNonce]);
+
+  const refreshPersonalAndBatch = async (targetBatchId: string) => {
+    const [bRes, pdRes] = await Promise.all([
+      api.getBatch(targetBatchId),
+      api.getBatchPersonalDetails(targetBatchId),
+    ]);
+    setBatch(bRes);
+    setPersonalData(pdRes);
+  };
+
+  useEffect(() => {
+    const resizeAll = () => {
+      document.querySelectorAll<HTMLTextAreaElement>('textarea.fr-value-area, textarea.table-cell-input').forEach((el) => {
+        el.style.height = 'auto';
+        el.style.height = `${el.scrollHeight}px`;
+      });
+    };
+    const raf = requestAnimationFrame(resizeAll);
+    window.addEventListener('resize', resizeAll);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', resizeAll);
+    };
+  }, [view, draftFields, draftTables, unmaskedFieldIndices]);
+
+  useEffect(() => {
+    setPersonalData(null);
+    setRevealedPersonalKeys({});
+    setAddingForFileId(null);
+    setEditingOverride(null);
+    if (showPersonalModal && batch?.id) {
+      setPersonalLoading(true);
+      setPersonalError('');
+      api.getBatchPersonalDetails(batch.id)
+        .then((res) => setPersonalData(res))
+        .catch((err: any) => setPersonalError(err?.message || 'Failed to load personal details.'))
+        .finally(() => setPersonalLoading(false));
+    }
+  }, [batch?.id, batch?.files?.length]);
 
   // Staged Files & Folder Upload Preview
   const [stagedFiles, setStagedFiles] = useState<StagedFile[]>([]);
@@ -255,6 +445,7 @@ export default function App() {
   const handleLogout = async () => {
     await api.logout();
     setUser(null);
+    clearLocalPreviewCaches();
     setBatch(null);
     setCurrentBatchId(null);
     setDraftFields([]);
@@ -373,6 +564,7 @@ export default function App() {
       const batchRes = await api.initBatch(batchName);
       const batchId = batchRes.id;
       setCurrentBatchId(batchId);
+      registerLocalFilesForBatch(batchId, stagedFiles.map((s) => s.file));
 
       // Upload in chunks of 5 with retry
       const CHUNK_SIZE = 5;
@@ -390,6 +582,7 @@ export default function App() {
 
       await api.startBatch(batchId);
       const initialBatch = await api.getBatch(batchId);
+      bindBatchFilesToLocalFiles(batchId, initialBatch.files);
       setBatch(initialBatch);
       clearStagedFiles();
       setView('proc');
@@ -427,6 +620,8 @@ export default function App() {
   // Open View Screen
   const openView = (index: number) => {
     if (!batch || !batch.files[index]) return;
+    setPreviewPage(1);
+    setPageFilter('all');
     setActiveFileIndex(index);
     const f = batch.files[index];
     const mapped = f.fields.map((x) => ({
@@ -454,6 +649,8 @@ export default function App() {
 
   const handleDetailClick = (idx: number, bbox?: number[] | null) => {
     setActiveDetailIdx(idx);
+    const targetPage = draftFields[idx]?.page || 1;
+    setPreviewPage(targetPage);
     if (bbox && Array.isArray(bbox) && bbox.length === 4) {
       setHighlightedBbox(bbox);
     } else {
@@ -776,6 +973,11 @@ export default function App() {
   const navFile = (newIdx: number) => {
     if (!batch || newIdx < 0 || newIdx >= batch.files.length) return;
     setActiveFileIndex(newIdx);
+    setPreviewPage(1);
+    setZoomLevel(1.0);
+    setHighlightedBbox(null);
+    setActiveDetailIdx(null);
+    setPreviewError('');
     const f = batch.files[newIdx];
     const mapped = f.fields.map((x) => ({
       ...x,
@@ -911,6 +1113,7 @@ export default function App() {
         console.error('Delete error:', err);
       }
     }
+    clearLocalPreviewCaches();
     setBatch(null);
     setCurrentBatchId(null);
     loadPastBatches();
@@ -1069,6 +1272,7 @@ export default function App() {
                   </label>
                   <input
                     id="nm"
+                    name="name"
                     autoComplete="name"
                     value={authName}
                     onChange={(e) => setAuthName(e.target.value)}
@@ -1080,6 +1284,7 @@ export default function App() {
               </label>
               <input
                 id="em"
+                name="email"
                 type="email"
                 autoComplete="email"
                 value={authEmail}
@@ -1090,6 +1295,7 @@ export default function App() {
               </label>
               <input
                 id="pw"
+                name="password"
                 type="password"
                 autoComplete={
                   authMode === 'reg' ? 'new-password' : 'current-password'
@@ -1172,6 +1378,8 @@ export default function App() {
               <p>Drop folders or files here, or choose them below.</p>
               <input
                 type="file"
+                id="file-upload-input"
+                name="file_upload"
                 multiple
                 ref={fileInputRef}
                 style={{ display: 'none' }}
@@ -1188,6 +1396,8 @@ export default function App() {
               />
               <input
                 type="file"
+                id="folder-upload-input"
+                name="folder_upload"
                 ref={folderInputRef}
                 style={{ display: 'none' }}
                 {...({ webkitdirectory: '', directory: '', multiple: true } as any)}
@@ -1572,6 +1782,7 @@ export default function App() {
                     </label>
                     <select
                       id="folder-filter"
+                      name="folder_filter"
                       value={folderFilter}
                       onChange={(e) => setFolderFilter(e.target.value)}
                       style={{
@@ -1599,34 +1810,37 @@ export default function App() {
                 );
               })()}
               <button
-                id="do-again-all"
-                style={{
-                  backgroundColor: '#0284c7',
-                  color: '#ffffff',
-                  fontWeight: 600,
-                  marginRight: '8px',
-                  padding: '7px 14px',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  border: 'none',
+                id="view-personal-info-btn"
+                type="button"
+                className="pri"
+                style={{ marginRight: '8px' }}
+                onClick={async () => {
+                  setShowPersonalModal(true);
+                  setPersonalError('');
+                  setPersonalLoading(true);
+                  try {
+                    const res = await api.getBatchPersonalDetails(batch.id);
+                    setPersonalData(res);
+                  } catch (err: any) {
+                    setPersonalError(err?.message || 'Failed to load personal information.');
+                  } finally {
+                    setPersonalLoading(false);
+                  }
                 }}
-                onClick={handleDoAllAgain}
-                title="Re-run AI extraction for all documents in this batch"
               >
-                🔄 Do again
-              </button>
-              <button id="clr" onClick={handleClearBatch}>
-                Clear this batch
+                View Personal Information ({batch.personal_file_count ?? personalData?.files_with_personal_count ?? 0})
               </button>
               <a
                 href={api.getDownloadUrl(batch.id)}
                 download
-                style={{ textDecoration: 'none' }}
+                style={{ textDecoration: 'none', marginRight: '8px' }}
               >
-                <button className="pri">Download all as ZIP</button>
+                <button type="button">Download ZIP</button>
               </a>
               <button
                 id="again"
+                type="button"
+                style={{ marginRight: '8px' }}
                 onClick={() => {
                   loadPastBatches();
                   setView('dash');
@@ -1634,6 +1848,39 @@ export default function App() {
               >
                 Upload more
               </button>
+              <div className="more-menu-wrap">
+                <button
+                  type="button"
+                  onClick={() => setShowMoreMenu((prev) => !prev)}
+                  aria-expanded={showMoreMenu}
+                >
+                  More ▾
+                </button>
+                {showMoreMenu && (
+                  <div className="more-menu-dropdown">
+                    <button
+                      id="do-again-all"
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        handleDoAllAgain();
+                      }}
+                    >
+                      Do again
+                    </button>
+                    <button
+                      id="clr"
+                      type="button"
+                      onClick={() => {
+                        setShowMoreMenu(false);
+                        handleClearBatch();
+                      }}
+                    >
+                      Clear this batch
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
             <p className="sub">
               {batch.files.length} files, grouped by the type the app found.
@@ -1646,6 +1893,586 @@ export default function App() {
                 </span>
               )}
             </p>
+
+            {/* Personal Information Panel */}
+            {showPersonalModal && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Personal Information"
+                style={{
+                  position: 'fixed',
+                  inset: 0,
+                  zIndex: 1000,
+                  background: 'rgba(6, 12, 16, 0.78)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '20px',
+                }}
+                onClick={() => setShowPersonalModal(false)}
+              >
+                <div
+                  className="card"
+                  style={{
+                    width: '100%',
+                    maxWidth: '880px',
+                    maxHeight: '86vh',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    overflow: 'hidden',
+                    background: 'var(--panel)',
+                    color: 'var(--fg)',
+                    border: '1px solid var(--line)',
+                    padding: 0,
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* Sticky Header */}
+                  <div
+                    style={{
+                      position: 'sticky',
+                      top: 0,
+                      zIndex: 10,
+                      background: 'var(--panel)',
+                      padding: '14px 18px',
+                      borderBottom: '1px solid var(--line)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '10px',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                      <h2 style={{ margin: 0, fontSize: '18px' }}>Personal Information</h2>
+                      {personalData && (
+                        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                          {personalData.files.filter((fl) => fl.items.length > 0).length} of {personalData.files.length} files have personal information
+                        </span>
+                      )}
+                    </div>
+                    <span className="sp"></span>
+                    {personalData && (
+                      <button
+                        type="button"
+                        className="pri"
+                        onClick={() => {
+                          const exportFull = window.confirm(
+                            'Export full unmasked personal values in the CSV?\n\nClick OK to export full values, or Cancel to export masked values.'
+                          );
+                          const esc = (v: any) => {
+                            const s = String(v ?? '');
+                            return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+                          };
+                          const rows = [['File', 'Document Type', 'Category', 'Label', 'Value', 'Page', 'Confidence']];
+                          for (const fl of personalData.files) {
+                            if (fl.none_found || fl.items.length === 0) {
+                              rows.push([fl.file_name, fl.doc_type, '', '', 'No personal information found', '', '']);
+                            } else {
+                              for (const it of fl.items) {
+                                const exportVal = it.is_sensitive && !exportFull ? it.masked_value : it.value;
+                                rows.push([
+                                  fl.file_name,
+                                  fl.doc_type,
+                                  it.personal_category || it.category || 'Identity',
+                                  it.label || it.type,
+                                  exportVal,
+                                  String(it.page),
+                                  `${Math.round(it.confidence * 100)}%`,
+                                ]);
+                              }
+                            }
+                          }
+                          const csv = rows.map((r) => r.map(esc).join(',')).join('\n');
+                          const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = `personal_information_${batch.id.slice(0, 8)}.csv`;
+                          document.body.appendChild(a);
+                          a.click();
+                          a.remove();
+                          URL.revokeObjectURL(url);
+                        }}
+                      >
+                        Download CSV
+                      </button>
+                    )}
+                    <button type="button" onClick={() => setShowPersonalModal(false)}>
+                      Close
+                    </button>
+                  </div>
+
+                  {/* Scrollable Body */}
+                  <div style={{ padding: '14px 18px', overflowY: 'auto', flex: 1 }}>
+                    {personalLoading && <div className="sub">Loading personal information...</div>}
+                    {personalError && <div className="err">{personalError}</div>}
+                    {!personalLoading && personalData && (() => {
+                      const CAT_ORDER = ['Identity', 'IDs', 'Contact', 'Address', 'Financial', 'Health', 'Relationships', 'Credentials'];
+                      const filesWithPersonal = personalData.files.filter((fl) => fl.items.length > 0);
+                      const filesWithoutPersonal = personalData.files.filter((fl) => fl.items.length === 0);
+
+                      return (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                          {filesWithPersonal.map((fl) => {
+                            const groupedByCat: Record<string, Array<{ it: typeof fl.items[0]; idx: number }>> = {};
+                            fl.items.forEach((it, idx) => {
+                              const rawCat = it.personal_category || it.category || 'Identity';
+                              const cat = CAT_ORDER.includes(rawCat) ? rawCat : 'Identity';
+                              if (!groupedByCat[cat]) groupedByCat[cat] = [];
+                              groupedByCat[cat].push({ it, idx });
+                            });
+                            const activeCats = CAT_ORDER.filter((c) => groupedByCat[c]?.length);
+
+                            return (
+                              <div
+                                key={fl.file_id}
+                                style={{
+                                  border: '1px solid var(--line)',
+                                  borderRadius: '8px',
+                                  padding: '12px 14px',
+                                  background: 'var(--bg)',
+                                }}
+                              >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                                  <strong style={{ fontSize: '14px' }}>{fl.file_name}</strong>
+                                  <span className="pill">{fl.doc_type}</span>
+                                  <span className="sp"></span>
+                                  <button
+                                    type="button"
+                                    style={{ padding: '4px 10px', minHeight: '28px', fontSize: '12px' }}
+                                    onClick={() => {
+                                      setAddingForFileId(addingForFileId === fl.file_id ? null : fl.file_id);
+                                      setAddLabel('');
+                                      setAddValue('');
+                                    }}
+                                  >
+                                    + Add detail
+                                  </button>
+                                </div>
+
+                                {addingForFileId === fl.file_id && (
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      gap: '8px',
+                                      flexWrap: 'wrap',
+                                      alignItems: 'center',
+                                      marginBottom: '10px',
+                                      padding: '8px',
+                                      borderRadius: '6px',
+                                      background: 'var(--panel)',
+                                      border: '1px solid var(--line)',
+                                    }}
+                                  >
+                                    <input
+                                      type="text"
+                                      placeholder="Label (e.g. Mobile Number)"
+                                      value={addLabel}
+                                      onChange={(e) => setAddLabel(e.target.value)}
+                                      style={{ flex: '1 1 160px', padding: '6px 8px', fontSize: '13px' }}
+                                    />
+                                    <input
+                                      type="text"
+                                      placeholder="Value"
+                                      value={addValue}
+                                      onChange={(e) => setAddValue(e.target.value)}
+                                      style={{ flex: '2 1 220px', padding: '6px 8px', fontSize: '13px' }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="pri"
+                                      disabled={personalActionBusy || !addLabel.trim() || !addValue.trim()}
+                                      style={{ padding: '6px 12px', minHeight: '30px', fontSize: '12px' }}
+                                      onClick={async () => {
+                                        if (!batch) return;
+                                        setPersonalActionBusy(true);
+                                        try {
+                                          await api.addPersonalDetail(fl.file_id, addLabel.trim(), addValue.trim());
+                                          setAddingForFileId(null);
+                                          setAddLabel('');
+                                          setAddValue('');
+                                          await refreshPersonalAndBatch(batch.id);
+                                        } catch (err: any) {
+                                          setPersonalError(err?.message || 'Failed to add personal detail');
+                                        } finally {
+                                          setPersonalActionBusy(false);
+                                        }
+                                      }}
+                                    >
+                                      Save
+                                    </button>
+                                  </div>
+                                )}
+
+                                {/* Expanded card body grouped by person when multiple individuals exist */}
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                                  {(() => {
+                                    const personMap: Record<string, Array<{ it: typeof fl.items[0]; idx: number }>> = {};
+                                    const personOrder: string[] = [];
+                                    fl.items.forEach((it, idx) => {
+                                      const pName = (it.person_group || '').trim() || 'Individual';
+                                      if (!personMap[pName]) {
+                                        personMap[pName] = [];
+                                        personOrder.push(pName);
+                                      }
+                                      personMap[pName].push({ it, idx });
+                                    });
+                                    const showPersonHeaders = personOrder.length > 1 || (personOrder.length === 1 && personOrder[0] !== 'Individual');
+
+                                    return personOrder.map((pName) => {
+                                      const pItems = personMap[pName];
+                                      const pGroupedByCat: Record<string, Array<{ it: typeof fl.items[0]; idx: number }>> = {};
+                                      pItems.forEach(({ it, idx }) => {
+                                        const rawCat = it.personal_category || it.category || 'Identity';
+                                        const cat = CAT_ORDER.includes(rawCat) ? rawCat : 'Identity';
+                                        if (!pGroupedByCat[cat]) pGroupedByCat[cat] = [];
+                                        pGroupedByCat[cat].push({ it, idx });
+                                      });
+                                      const pCats = CAT_ORDER.filter((c) => pGroupedByCat[c]?.length);
+
+                                      return (
+                                        <div
+                                          key={`${fl.file_id}_person_${pName}`}
+                                          style={
+                                            showPersonHeaders
+                                              ? { borderLeft: '2px solid var(--accent)', paddingLeft: '10px', display: 'flex', flexDirection: 'column', gap: '6px' }
+                                              : { display: 'flex', flexDirection: 'column', gap: '6px' }
+                                          }
+                                        >
+                                          {showPersonHeaders && (
+                                            <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--fg)' }}>
+                                              {pName}
+                                            </div>
+                                          )}
+                                          {pCats.map((cat) => {
+                                            const grpKey = `${fl.file_id}_${pName}_${cat}`;
+                                            const isCollapsed = Boolean(collapsedPersonalGroups[grpKey]);
+                                            return (
+                                              <div key={grpKey}>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setCollapsedPersonalGroups((prev) => ({
+                                                      ...prev,
+                                                      [grpKey]: !prev[grpKey],
+                                                    }))
+                                                  }
+                                                  style={{
+                                                    background: 'transparent',
+                                                    border: 'none',
+                                                    padding: '2px 0',
+                                                    marginBottom: '4px',
+                                                    fontSize: '11px',
+                                                    fontWeight: 700,
+                                                    textTransform: 'uppercase',
+                                                    letterSpacing: '0.04em',
+                                                    color: 'var(--muted)',
+                                                    cursor: 'pointer',
+                                                    display: 'flex',
+                                                    alignItems: 'center',
+                                                    gap: '6px',
+                                                  }}
+                                                >
+                                                  <span>{isCollapsed ? '▸' : '▾'}</span>
+                                                  <span>{cat} ({pGroupedByCat[cat].length})</span>
+                                                </button>
+                                                {!isCollapsed && (
+                                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                                    {pGroupedByCat[cat].map(({ it, idx }) => {
+                                                      const rowKey = `${fl.file_id}_${idx}`;
+                                                      const isRevealed = Boolean(revealedPersonalKeys[rowKey]);
+                                                      const shownVal = it.is_sensitive && !isRevealed ? it.masked_value : it.value;
+                                                      const itemLabel = it.label || it.type;
+                                                      const tooltip = `${fl.file_name} · Page ${it.page} · Conf ${Math.round(it.confidence * 100)}%`;
+                                                      const isEditingThis =
+                                                        editingOverride &&
+                                                        editingOverride.fileId === fl.file_id &&
+                                                        editingOverride.overrideId === it.override_id;
+
+                                                      return (
+                                                        <div
+                                                          key={rowKey}
+                                                          title={tooltip}
+                                                          className="hover-reveal-row"
+                                                          style={{
+                                                            display: 'flex',
+                                                            alignItems: 'center',
+                                                            justifyContent: 'space-between',
+                                                            gap: '10px',
+                                                            padding: '5px 8px',
+                                                            borderRadius: '6px',
+                                                            background: 'var(--panel)',
+                                                            border: '1px solid var(--line)',
+                                                          }}
+                                                        >
+                                                          {isEditingThis ? (
+                                                            <div style={{ display: 'flex', gap: '6px', flex: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+                                                              <input
+                                                                type="text"
+                                                                value={editingOverride.label}
+                                                                onChange={(e) => setEditingOverride({ ...editingOverride, label: e.target.value })}
+                                                                style={{ flex: '1 1 130px', padding: '4px 8px', fontSize: '12px' }}
+                                                              />
+                                                              <input
+                                                                type="text"
+                                                                value={editingOverride.value}
+                                                                onChange={(e) => setEditingOverride({ ...editingOverride, value: e.target.value })}
+                                                                style={{ flex: '2 1 180px', padding: '4px 8px', fontSize: '12px' }}
+                                                              />
+                                                              <button
+                                                                type="button"
+                                                                className="pri"
+                                                                disabled={personalActionBusy}
+                                                                style={{ padding: '4px 10px', minHeight: '26px', fontSize: '12px' }}
+                                                                onClick={async () => {
+                                                                  if (!batch) return;
+                                                                  setPersonalActionBusy(true);
+                                                                  try {
+                                                                    await api.editPersonalDetail(
+                                                                      editingOverride.fileId,
+                                                                      editingOverride.overrideId,
+                                                                      editingOverride.label.trim(),
+                                                                      editingOverride.value.trim()
+                                                                    );
+                                                                    setEditingOverride(null);
+                                                                    await refreshPersonalAndBatch(batch.id);
+                                                                  } catch (err: any) {
+                                                                    setPersonalError(err?.message || 'Failed to edit item');
+                                                                  } finally {
+                                                                    setPersonalActionBusy(false);
+                                                                  }
+                                                                }}
+                                                              >
+                                                                Save
+                                                              </button>
+                                                              <button
+                                                                type="button"
+                                                                style={{ padding: '4px 8px', minHeight: '26px', fontSize: '12px' }}
+                                                                onClick={() => setEditingOverride(null)}
+                                                              >
+                                                                Cancel
+                                                              </button>
+                                                            </div>
+                                                          ) : (
+                                                            <>
+                                                              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', flex: 1, minWidth: 0, flexWrap: 'wrap' }}>
+                                                                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--muted)' }}>
+                                                                  {itemLabel}:
+                                                                </span>
+                                                                <span style={{ fontFamily: it.is_sensitive ? 'monospace' : 'inherit', fontSize: '13px', overflowWrap: 'anywhere', textAlign: 'right' }}>
+                                                                  {shownVal}
+                                                                </span>
+                                                              </div>
+                                                              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0, flexWrap: 'wrap' }}>
+                                                                {it.review && (
+                                                                  <span
+                                                                    className="pill warn"
+                                                                    style={{ fontSize: '10px', padding: '1px 6px' }}
+                                                                    title={it.ocr_alternative || 'Needs verification'}
+                                                                  >
+                                                                    Check
+                                                                  </span>
+                                                                )}
+                                                                {it.added_by_user && (
+                                                                  <span className="pill" style={{ fontSize: '10px', padding: '1px 6px' }}>
+                                                                    Added by you
+                                                                  </span>
+                                                                )}
+                                                                {it.is_sensitive && (
+                                                                  <button
+                                                                    type="button"
+                                                                    title={isRevealed ? 'Hide value' : 'Reveal value'}
+                                                                    aria-label={isRevealed ? `Hide ${itemLabel}` : `Reveal ${itemLabel}`}
+                                                                    style={{ padding: '3px 8px', minHeight: '26px', fontSize: '11px', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                                                                    onClick={() =>
+                                                                      setRevealedPersonalKeys((prev) => ({
+                                                                        ...prev,
+                                                                        [rowKey]: !prev[rowKey],
+                                                                      }))
+                                                                    }
+                                                                  >
+                                                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                                                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                                                                      <circle cx="12" cy="12" r="3" />
+                                                                    </svg>
+                                                                    <span>{isRevealed ? 'Hide' : 'Reveal'}</span>
+                                                                  </button>
+                                                                )}
+                                                                {it.added_by_user && it.override_id && (
+                                                                  <>
+                                                                    <button
+                                                                      type="button"
+                                                                      title="Edit added detail"
+                                                                      style={{ padding: '3px 8px', minHeight: '26px', fontSize: '11px' }}
+                                                                      onClick={() =>
+                                                                        setEditingOverride({
+                                                                          fileId: fl.file_id,
+                                                                          overrideId: String(it.override_id),
+                                                                          label: itemLabel,
+                                                                          value: it.value,
+                                                                        })
+                                                                      }
+                                                                    >
+                                                                      Edit
+                                                                    </button>
+                                                                    <button
+                                                                      type="button"
+                                                                      title="Delete added detail"
+                                                                      disabled={personalActionBusy}
+                                                                      style={{ padding: '3px 8px', minHeight: '26px', fontSize: '11px' }}
+                                                                      onClick={async () => {
+                                                                        if (!batch) return;
+                                                                        setPersonalActionBusy(true);
+                                                                        try {
+                                                                          await api.deletePersonalDetail(fl.file_id, String(it.override_id));
+                                                                          await refreshPersonalAndBatch(batch.id);
+                                                                        } catch (err: any) {
+                                                                          setPersonalError(err?.message || 'Failed to delete item');
+                                                                        } finally {
+                                                                          setPersonalActionBusy(false);
+                                                                        }
+                                                                      }}
+                                                                    >
+                                                                      Delete
+                                                                    </button>
+                                                                  </>
+                                                                )}
+                                                                <button
+                                                                  type="button"
+                                                                  title="Remove from personal"
+                                                                  aria-label={`Remove ${itemLabel} from personal`}
+                                                                  disabled={personalActionBusy}
+                                                                  style={{ padding: '3px 8px', minHeight: '26px', fontSize: '11px' }}
+                                                                  onClick={async () => {
+                                                                    if (!batch) return;
+                                                                    setPersonalActionBusy(true);
+                                                                    try {
+                                                                      await api.markPersonalDetail(fl.file_id, itemLabel, it.value, false, it.category || 'Other');
+                                                                      await refreshPersonalAndBatch(batch.id);
+                                                                    } catch (err: any) {
+                                                                      setPersonalError(err?.message || 'Failed to remove from personal');
+                                                                    } finally {
+                                                                      setPersonalActionBusy(false);
+                                                                    }
+                                                                  }}
+                                                                >
+                                                                  Remove
+                                                                </button>
+                                                              </div>
+                                                            </>
+                                                          )}
+                                                        </div>
+                                                      );
+                                                    })}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      );
+                                    });
+                                  })()}
+                                </div>
+                              </div>
+                            );
+                          })}
+
+                          {/* Single-line summary for files with no personal info + Add detail links */}
+                          {filesWithoutPersonal.length > 0 && (
+                            <div
+                              style={{
+                                borderTop: '1px solid var(--line)',
+                                paddingTop: '10px',
+                                fontSize: '13px',
+                                color: 'var(--muted)',
+                              }}
+                            >
+                              <div>
+                                No personal information found in:{' '}
+                                {filesWithoutPersonal.map((fl, idx) => (
+                                  <span key={fl.file_id}>
+                                    {idx > 0 && ', '}
+                                    <strong style={{ color: 'var(--fg)' }}>{fl.file_name}</strong>{' '}
+                                    <button
+                                      type="button"
+                                      className="link"
+                                      style={{ fontSize: '12px', padding: 0 }}
+                                      onClick={() => {
+                                        setAddingForFileId(addingForFileId === fl.file_id ? null : fl.file_id);
+                                        setAddLabel('');
+                                        setAddValue('');
+                                      }}
+                                    >
+                                      + Add detail
+                                    </button>
+                                  </span>
+                                ))}
+                              </div>
+
+                              {filesWithoutPersonal.some((fl) => fl.file_id === addingForFileId) && (
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    gap: '8px',
+                                    flexWrap: 'wrap',
+                                    alignItems: 'center',
+                                    marginTop: '8px',
+                                    padding: '8px',
+                                    borderRadius: '6px',
+                                    background: 'var(--bg)',
+                                    border: '1px solid var(--line)',
+                                  }}
+                                >
+                                  <input
+                                    type="text"
+                                    placeholder="Label (e.g. Mobile Number)"
+                                    value={addLabel}
+                                    onChange={(e) => setAddLabel(e.target.value)}
+                                    style={{ flex: '1 1 160px', padding: '6px 8px', fontSize: '13px' }}
+                                  />
+                                  <input
+                                    type="text"
+                                    placeholder="Value"
+                                    value={addValue}
+                                    onChange={(e) => setAddValue(e.target.value)}
+                                    style={{ flex: '2 1 220px', padding: '6px 8px', fontSize: '13px' }}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="pri"
+                                    disabled={personalActionBusy || !addLabel.trim() || !addValue.trim() || !addingForFileId}
+                                    style={{ padding: '6px 12px', minHeight: '30px', fontSize: '12px' }}
+                                    onClick={async () => {
+                                      if (!batch || !addingForFileId) return;
+                                      setPersonalActionBusy(true);
+                                      try {
+                                        await api.addPersonalDetail(addingForFileId, addLabel.trim(), addValue.trim());
+                                        setAddingForFileId(null);
+                                        setAddLabel('');
+                                        setAddValue('');
+                                        await refreshPersonalAndBatch(batch.id);
+                                      } catch (err: any) {
+                                        setPersonalError(err?.message || 'Failed to add personal detail');
+                                      } finally {
+                                        setPersonalActionBusy(false);
+                                      }
+                                    }}
+                                  >
+                                    Save
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Render groups dynamically */}
             {(() => {
@@ -1673,129 +2500,241 @@ export default function App() {
                 });
                 if (filteredIdxs.length === 0) return null;
 
-                // Columns are ONLY the union of labels found in this group
-                const cols: string[] = [];
-                filteredIdxs.forEach((i) => {
-                  batch.files[i].fields.forEach((x) => {
-                    if (!cols.includes(x.label)) cols.push(x.label);
-                  });
-                });
-
                 return (
                   <div className="grp" key={g}>
                     <h2>
                       {g}
                       <span>{filteredIdxs.length}</span>
                     </h2>
-                    <div className="tw">
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>File</th>
-                            {cols.map((c) => (
-                              <th key={c}>{c}</th>
-                            ))}
-                            <th>Status</th>
-                            <th>Check reasons</th>
-                            <th></th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {filteredIdxs.map((i) => {
-                            const f = batch.files[i];
-                            const isLow = f.fields.some(
-                              (x) => (x.conf ?? 1.0) < 0.85
-                            );
-                            const pillClass =
-                              f.status === 'Done'
-                                ? 'ok'
-                                : f.status === 'Done, check' || f.status === 'Needs check'
-                                ? 'warn'
-                                : 'bad';
-                            return (
-                              <tr key={f.id}>
-                                <td>
-                                  {f.name}
-                                  {f.relative_path && f.relative_path.includes('/') && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                      {filteredIdxs.map((i) => {
+                        const f = batch.files[i];
+                        const pillClass =
+                          f.status === 'Done'
+                            ? 'ok'
+                            : f.status === 'Done, check' || f.status === 'Needs check'
+                            ? 'warn'
+                            : 'bad';
+                        const personalCount = f.personal_count ?? f.fields.filter((x) => x.is_personal).length;
+                        const validTables = (f.tables || []).filter(
+                          (tbl) =>
+                            tbl &&
+                            tbl.headers &&
+                            tbl.headers.length > 0 &&
+                            tbl.rows &&
+                            tbl.rows.some((row) => Object.values(row).some((v) => v && String(v).trim().length > 0))
+                        );
+
+                        return (
+                          <div
+                            key={f.id}
+                            className="card"
+                            style={{
+                              padding: '12px 14px',
+                              border: '1px solid var(--line)',
+                              borderRadius: '8px',
+                              background: 'var(--panel)',
+                            }}
+                          >
+                            {/* Card Header */}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                              <strong style={{ fontSize: '14px' }}>{f.name}</strong>
+                              <span className="pill">{f.type}</span>
+                              {(f.page_count || 1) > 1 && (
+                                <span className="pill">{f.page_count} pages</span>
+                              )}
+                              <span className={`pill ${pillClass}`}>{f.status}</span>
+                              {f.taking_longer && (
+                                <span className="pill warn">Taking longer than expected</span>
+                              )}
+                              <span className="sp"></span>
+                              {((f.failed_pages && f.failed_pages.length > 0) || f.taking_longer || f.status === 'Failed') && (
+                                <button
+                                  type="button"
+                                  style={{ padding: '4px 10px', minHeight: '28px', fontSize: '12px' }}
+                                  onClick={async () => {
+                                    if (!batch) return;
+                                    if (f.failed_pages && f.failed_pages.length > 0) {
+                                      await api.retryFailedPages(f.id);
+                                      await refreshPersonalAndBatch(batch.id);
+                                    } else {
+                                      await handleDoAgain(f.id);
+                                    }
+                                  }}
+                                >
+                                  Retry
+                                </button>
+                              )}
+                              {f.remaining_pages && f.remaining_pages.length > 0 && (
+                                <button
+                                  type="button"
+                                  style={{ padding: '4px 10px', minHeight: '28px', fontSize: '12px' }}
+                                  onClick={async () => {
+                                    if (!batch) return;
+                                    await api.readRemainingPages(f.id);
+                                    await refreshPersonalAndBatch(batch.id);
+                                  }}
+                                >
+                                  Read remaining pages ({f.remaining_pages.length})
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                style={{ padding: '4px 10px', minHeight: '28px', fontSize: '12px' }}
+                                onClick={() => openView(i)}
+                              >
+                                View &amp; edit
+                              </button>
+                              <button
+                                type="button"
+                                className="pri"
+                                style={{ padding: '4px 10px', minHeight: '28px', fontSize: '12px' }}
+                                onClick={async () => {
+                                  setShowPersonalModal(true);
+                                  setPersonalError('');
+                                  setPersonalLoading(true);
+                                  try {
+                                    const res = await api.getBatchPersonalDetails(batch.id);
+                                    setPersonalData(res);
+                                  } catch (err: any) {
+                                    setPersonalError(err?.message || 'Failed to load personal information.');
+                                  } finally {
+                                    setPersonalLoading(false);
+                                  }
+                                }}
+                              >
+                                Personal info ({personalCount})
+                              </button>
+                            </div>
+
+                            {f.dup && f.dup !== f.name && (
+                              <div className="note" style={{ marginBottom: '6px' }}>
+                                Same content as {f.dup}
+                              </div>
+                            )}
+                            {f.error && !f.error.includes('Fast Lane') && !f.error.includes('connect to text LLMs') && (
+                              <div className="note" style={{ color: 'var(--bad-fg)', marginBottom: '6px' }}>
+                                {f.error.includes('0°') || f.error.toLowerCase().includes('contrast') || f.error.toLowerCase().includes('readable text')
+                                  ? 'No readable text found on this page. It may be blank.'
+                                  : f.error}
+                              </div>
+                            )}
+
+                            {/* Clean two-column list (label left, value right, no horizontal scrolling) */}
+                            {f.fields.length === 0 ? (
+                              <div style={{ fontSize: '12px', color: 'var(--muted)' }}>No key details extracted</div>
+                            ) : (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                {f.fields.map((fld, fIdx) => {
+                                  const lbl = fld.label || 'Field';
+                                  const val = fld.value || '';
+                                  const tooltip = `${f.name} · Page ${fld.page || 1} · Conf ${Math.round((fld.conf ?? 0.9) * 100)}%`;
+                                  return (
                                     <div
-                                      className="note"
-                                      style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '2px' }}
+                                      key={fld.id || `${f.id}_${fIdx}`}
+                                      title={tooltip}
+                                      className="hover-reveal-row"
+                                      style={{
+                                        display: 'grid',
+                                        gridTemplateColumns: 'minmax(120px, 34%) 1fr auto',
+                                        alignItems: 'center',
+                                        gap: '10px',
+                                        padding: '5px 8px',
+                                        borderRadius: '6px',
+                                        background: 'var(--bg)',
+                                        border: '1px solid var(--line)',
+                                      }}
                                     >
-                                      📁 {f.relative_path.substring(0, f.relative_path.lastIndexOf('/'))}
+                                      <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)', overflowWrap: 'anywhere' }}>
+                                        {lbl}
+                                      </span>
+                                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '6px', flexWrap: 'wrap', minWidth: 0 }}>
+                                        <span style={{ fontSize: '13px', overflowWrap: 'anywhere', textAlign: 'right' }}>{val}</span>
+                                        {fld.is_personal && (
+                                          <span className="pill ok" style={{ fontSize: '10px', padding: '1px 6px' }}>
+                                            Personal
+                                          </span>
+                                        )}
+                                        {fld.added_by_app && (
+                                          <span className="pill" style={{ fontSize: '10px', padding: '1px 6px' }}>
+                                            added by the app
+                                          </span>
+                                        )}
+                                        {fld.added_by_user && (
+                                          <span className="pill" style={{ fontSize: '10px', padding: '1px 6px' }}>
+                                            Added by you
+                                          </span>
+                                        )}
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className="hover-action"
+                                        disabled={personalActionBusy}
+                                        title={fld.is_personal ? 'Remove from personal' : 'Mark as personal'}
+                                        aria-label={fld.is_personal ? `Remove ${lbl} from personal` : `Mark ${lbl} as personal`}
+                                        style={{
+                                          padding: '2px 6px',
+                                          minHeight: '24px',
+                                          fontSize: '13px',
+                                          background: 'transparent',
+                                          border: 'none',
+                                          color: fld.is_personal ? 'var(--accent)' : 'var(--muted)',
+                                          cursor: 'pointer',
+                                        }}
+                                        onClick={async () => {
+                                          setPersonalActionBusy(true);
+                                          try {
+                                            await api.markPersonalDetail(f.id, lbl, val, !fld.is_personal);
+                                            await refreshPersonalAndBatch(batch.id);
+                                          } catch (err: any) {
+                                            setPersonalError(err?.message || 'Failed to update personal status');
+                                          } finally {
+                                            setPersonalActionBusy(false);
+                                          }
+                                        }}
+                                      >
+                                        👤
+                                      </button>
                                     </div>
-                                  )}
-                                  {f.dup && f.dup !== f.name && (
-                                    <div className="note">
-                                      Same content as {f.dup}
-                                    </div>
-                                  )}
-                                  {f.error && !f.error.includes('Fast Lane') && !f.error.includes('connect to text LLMs') && (
-                                    <div
-                                      className="note"
-                                      style={{ color: 'var(--bad-fg)' }}
-                                    >
-                                      {f.error.includes('0°') || f.error.toLowerCase().includes('contrast') || f.error.toLowerCase().includes('readable text')
-                                        ? 'No readable text found on this page. It may be blank.'
-                                        : f.error}
-                                    </div>
-                                  )}
-                                </td>
-                                {cols.map((c) => {
-                                  const match = f.fields.find(
-                                    (y) => y.label === c
-                                  );
-                                  return match ? (
-                                    <td key={c}>
-                                      {match.value}
-                                    </td>
-                                  ) : (
-                                    <td key={c} className="empty"></td>
                                   );
                                 })}
-                                <td>
-                                  <span className={`pill ${pillClass}`}>
-                                    {f.status}
-                                  </span>
-                                </td>
-                                <td>
-                                  {f.check_reasons ||
-                                    (f.status === 'Done, check' || f.status === 'Needs check'
-                                      ? f.error || 'Low confidence details require verification'
-                                      : f.status === 'Failed' || f.stage === 'Failed'
-                                      ? f.error || 'Reading failed'
-                                      : '')}
-                                </td>
-                                <td style={{ whiteSpace: 'nowrap' }}>
-                                  <button
-                                    className="link"
-                                    onClick={() => openView(i)}
-                                  >
-                                    View
-                                  </button>
-                                  <button
-                                    className="btn"
-                                    style={{
-                                      marginLeft: '8px',
-                                      padding: '4px 10px',
-                                      fontSize: '12px',
-                                      backgroundColor: '#0284c7',
-                                      color: '#ffffff',
-                                      border: 'none',
-                                      borderRadius: '4px',
-                                      cursor: 'pointer',
-                                      fontWeight: 600,
-                                    }}
-                                    onClick={() => handleDoAgain(f.id)}
-                                    title="Re-run AI extraction for this document"
-                                  >
-                                    🔄 Do again
-                                  </button>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                              </div>
+                            )}
+
+                            {/* Line items / entries as a small table inside the card */}
+                            {validTables.length > 0 && (
+                              <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                {validTables.map((tbl, tIdx) => (
+                                  <div key={tIdx} style={{ overflowX: 'auto', border: '1px solid var(--line)', borderRadius: '6px' }}>
+                                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                                      <thead>
+                                        <tr style={{ background: 'var(--bg)' }}>
+                                          {tbl.headers.map((h, hIdx) => (
+                                            <th key={hIdx} style={{ textAlign: 'left', padding: '5px 8px', borderBottom: '1px solid var(--line)', color: 'var(--muted)' }}>
+                                              {h}
+                                            </th>
+                                          ))}
+                                        </tr>
+                                      </thead>
+                                      <tbody>
+                                        {tbl.rows.map((row, rIdx) => (
+                                          <tr key={rIdx}>
+                                            {tbl.headers.map((h, cIdx) => (
+                                              <td key={cIdx} style={{ padding: '4px 8px', borderBottom: '1px solid var(--line)' }}>
+                                                {row[h] ?? ''}
+                                              </td>
+                                            ))}
+                                          </tr>
+                                        ))}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 );
@@ -1859,6 +2798,8 @@ export default function App() {
                       <strong>Document Type:</strong>
                     </div>
                     <select
+                      id="doc-type-select"
+                      name="doc_type"
                       value={f.type || 'General document'}
                       onChange={(e) => handleUpdateDocType(f.id, e.target.value)}
                       style={{
@@ -1924,6 +2865,8 @@ export default function App() {
                       <p className="sub" style={{ margin: '0 0 10px 0' }}>Enter the document password to unlock and read all pages.</p>
                       <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                         <input
+                          id="unlock-password"
+                          name="unlock_password"
                           type="password"
                           placeholder="Password"
                           value={unlockPassword}
@@ -1945,8 +2888,8 @@ export default function App() {
 
                   <div className="split">
                     {/* Left Panel: Real Document Page Image with BBox Highlight and Zoom Controls */}
-                    <div className="paperbox">
-                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '8px' }}>
+                    <div className="paperbox" key={f.id}>
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', marginBottom: '8px', flexWrap: 'wrap' }}>
                         <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)' }}>Zoom:</span>
                         <button
                           type="button"
@@ -1977,6 +2920,9 @@ export default function App() {
                         >
                           Reset
                         </button>
+                        <span style={{ marginLeft: 'auto', fontSize: '11px', color: 'var(--muted)' }} title={f.name}>
+                          {f.name}
+                        </span>
                       </div>
                       <div
                         className="paper-viewer"
@@ -1990,27 +2936,95 @@ export default function App() {
                           }
                         }}
                       >
-                        <div style={{ position: 'relative', transform: `scale(${zoomLevel})`, transformOrigin: 'top left', display: 'inline-block', width: '100%' }}>
-                          <img
-                            src={api.getPageImageUrl(f.id, 1)}
-                            alt={`Original document ${f.name}`}
-                            style={{ display: 'block', width: '100%', height: 'auto' }}
-                          />
-                          {highlightedBbox && (
-                            <div
-                              className="highlight-box"
-                              style={{
-                                top: `${highlightedBbox[0] / 10}%`,
-                                left: `${highlightedBbox[1] / 10}%`,
-                                height: `${Math.max(0.6, (highlightedBbox[2] - highlightedBbox[0]) / 10)}%`,
-                                width: `${Math.max(1.0, (highlightedBbox[3] - highlightedBbox[1]) / 10)}%`,
+                        {previewLoading && (
+                          <div style={{ padding: '48px 16px', color: 'var(--muted)', fontSize: '13px' }}>
+                            Loading preview for {f.name}...
+                          </div>
+                        )}
+                        {!previewLoading && previewError && (
+                          <div style={{ padding: '48px 16px', color: 'var(--muted)', fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'center' }}>
+                            <div>Preview failed for {f.name}: {previewError}</div>
+                            <button type="button" className="btn" onClick={() => setPreviewRetryNonce((n) => n + 1)}>
+                              Retry
+                            </button>
+                          </div>
+                        )}
+                        {!previewLoading && !previewError && previewObjectUrl && (
+                          <div style={{ position: 'relative', transform: `scale(${zoomLevel})`, transformOrigin: 'top left', display: 'inline-block', width: '100%' }}>
+                            <img
+                              key={`${f.id}-${previewPage}`}
+                              src={previewObjectUrl}
+                              alt={`Original document ${f.name} page ${previewPage}`}
+                              style={{ display: 'block', width: '100%', height: 'auto' }}
+                              onError={() => {
+                                console.error('Preview image decode failed for', f.name);
+                                setPreviewError('Preview failed');
                               }}
-                              title="Detail location on page"
                             />
-                          )}
-                        </div>
+                            {highlightedBbox && (
+                              <div
+                                className="highlight-box"
+                                style={{
+                                  top: `${highlightedBbox[0] / 10}%`,
+                                  left: `${highlightedBbox[1] / 10}%`,
+                                  height: `${Math.max(0.6, (highlightedBbox[2] - highlightedBbox[0]) / 10)}%`,
+                                  width: `${Math.max(1.0, (highlightedBbox[3] - highlightedBbox[1]) / 10)}%`,
+                                }}
+                                title="Detail location on page"
+                              />
+                            )}
+                          </div>
+                        )}
                       </div>
                       <div className="cap">
+                        {(f.page_count || 1) > 1 && (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginBottom: '8px' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                disabled={previewPage <= 1}
+                                style={{ padding: '3px 9px', minHeight: '26px', fontSize: '12px' }}
+                                onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                              >
+                                Previous
+                              </button>
+                              <span style={{ fontSize: '12px', fontWeight: 600 }}>
+                                Page {previewPage} of {f.page_count || 1}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={previewPage >= (f.page_count || 1)}
+                                style={{ padding: '3px 9px', minHeight: '26px', fontSize: '12px' }}
+                                onClick={() => setPreviewPage((p) => Math.min(f.page_count || 1, p + 1))}
+                              >
+                                Next
+                              </button>
+                            </div>
+                            <div style={{ display: 'flex', gap: '4px', overflowX: 'auto', paddingBottom: '4px' }}>
+                              {Array.from({ length: Math.min(f.page_count || 1, 20) }, (_, idx) => idx + 1).map((pNum) => (
+                                <button
+                                  key={pNum}
+                                  type="button"
+                                  onClick={() => setPreviewPage(pNum)}
+                                  title={`Jump to page ${pNum}`}
+                                    style={{
+                                      padding: '4px 8px',
+                                      borderRadius: '4px',
+                                      border: previewPage === pNum ? '2px solid var(--accent)' : '1px solid var(--line)',
+                                      background: previewPage === pNum ? 'var(--accent)' : 'var(--bg)',
+                                      color: previewPage === pNum ? '#fff' : 'var(--fg)',
+                                      fontSize: '11px',
+                                      fontWeight: 600,
+                                      cursor: 'pointer',
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    P{pNum}
+                                  </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                         Original page. Page condition detected: {f.cond}.
                         {highlightedBbox && <span> · Highlighting selected detail</span>}
                         <span style={{ display: 'block', fontSize: '11px', color: 'var(--muted)', marginTop: '2px' }}>
@@ -2301,6 +3315,7 @@ export default function App() {
                                 <div
                                   className={`fr-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
                                   key={i}
+                                  title={`Page ${x.page || 1} · Conf ${confPct}%${x.section ? ` · ${x.section}` : ''}`}
                                   onClick={() => handleDetailClick(i, x.bbox)}
                                 >
                                   {/* Part 1: Label on left (~33%), Value on right, aligned columns on same line */}
@@ -2322,10 +3337,14 @@ export default function App() {
                                     <div className="fr-col-value">
                                       <textarea
                                         className="fr-value-area"
-                                        rows={Math.max(1, Math.ceil((displayValue || '').length / 50))}
+                                        rows={1}
                                         value={displayValue}
                                         readOnly={isSensitive && !isUnmasked}
-                                        onChange={(e) => updateDraft(i, 'value', e.target.value)}
+                                        onChange={(e) => {
+                                          e.target.style.height = 'auto';
+                                          e.target.style.height = `${e.target.scrollHeight}px`;
+                                          updateDraft(i, 'value', e.target.value);
+                                        }}
                                         placeholder="Value"
                                         aria-label={`Value for ${x.label || 'detail'}`}
                                         style={{
@@ -2334,8 +3353,27 @@ export default function App() {
                                         }}
                                       />
 
-                                      {/* Controls: sensitive toggle, meta toggle, remove - at the end of row */}
+                                      {/* Controls: Check badge (clickable to highlight preview), Personal badge, Reveal/Hide, Mark personal, Delete */}
                                       <div className="fr-col-actions">
+                                        {(((x.conf ?? 1.0) < 0.85) || Boolean((x as any).review)) && (
+                                          <button
+                                            type="button"
+                                            className="pill warn"
+                                            style={{ fontSize: '10px', padding: '2px 7px', cursor: 'pointer', border: 'none' }}
+                                            title={(x as any).check_reason || (x as any).ocr_alternative || `Low confidence (${confPct}%)`}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              handleDetailClick(i, x.bbox);
+                                            }}
+                                          >
+                                            Check: {(x as any).check_reason || (x as any).ocr_alternative || `Low confidence (${confPct}%)`}
+                                          </button>
+                                        )}
+                                        {x.is_personal && (
+                                          <span className="pill ok" style={{ fontSize: '10px', padding: '1px 6px' }}>
+                                            Personal
+                                          </span>
+                                        )}
                                         {isSensitive && (
                                           <button
                                             type="button"
@@ -2347,54 +3385,42 @@ export default function App() {
                                             }}
                                             title={isUnmasked ? 'Mask sensitive data' : 'Unmask sensitive data'}
                                           >
-                                            {isUnmasked ? 'Hide' : 'Show'}
+                                            {isUnmasked ? 'Hide' : 'Reveal'}
                                           </button>
                                         )}
 
                                         <button
                                           type="button"
                                           className="btn"
-                                          style={{ fontSize: '11px', padding: '3px 6px', color: 'var(--muted)' }}
-                                          onClick={(e) => {
+                                          style={{ fontSize: '11px', padding: '3px 7px' }}
+                                          onClick={async (e) => {
                                             e.stopPropagation();
-                                            setExpandedRowMeta(prev => ({ ...prev, [i]: !prev[i] }));
+                                            const nextPersonal = !x.is_personal;
+                                            updateDraft(i, 'is_personal', nextPersonal);
+                                            try {
+                                              await api.markPersonalDetail(f.id, x.label, x.value, nextPersonal);
+                                              if (batch?.id) await refreshPersonalAndBatch(batch.id);
+                                            } catch {}
                                           }}
-                                          title={isRowExpanded ? 'Hide details' : 'More details'}
                                         >
-                                          {isRowExpanded ? '▲' : 'ℹ️'}
+                                          {x.is_personal ? 'Unmark personal' : 'Mark personal'}
                                         </button>
 
                                         <button
                                           type="button"
                                           className="btn-not-field"
+                                          style={{ fontSize: '11px', padding: '3px 7px', width: 'auto' }}
                                           onClick={(e) => {
                                             e.stopPropagation();
                                             removeDraftRow(i);
                                           }}
-                                          title="Remove detail"
-                                          aria-label={`Remove detail: ${x.label || 'row'}`}
+                                          title="Delete detail"
+                                          aria-label={`Delete detail: ${x.label || 'row'}`}
                                         >
-                                          ✕
+                                          Delete
                                         </button>
                                       </div>
                                     </div>
-                                  </div>
-
-                                  {/* Controls beneath row in small text: confidence note, page number */}
-                                  <div className="fr-meta-under">
-                                    <span>Page {x.page || 1}</span>
-                                    <span>•</span>
-                                    <span>Conf {confPct}%</span>
-                                    {x.section && <span>• {x.section}</span>}
-                                    {isUnsure && !isNotFound && (
-                                      <span className="pill warn" style={{ fontSize: '10px', padding: '1px 5px' }}>unsure</span>
-                                    )}
-                                    {isNotFound && (
-                                      <span className="pill warn" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca', fontSize: '10px', padding: '1px 5px' }}>not found</span>
-                                    )}
-                                    {isRowEdited && (
-                                      <span className="pill warn" style={{ background: '#fef08a', color: '#854d0e', fontSize: '10px', padding: '1px 5px', fontWeight: 600 }}>edited</span>
-                                    )}
                                   </div>
 
                                   {/* Detailed classification meta if user expands */}
@@ -2491,7 +3517,8 @@ export default function App() {
                             const findingsCount = sensitiveFindings.length;
 
                             // Separate details by region group
-                            const fieldsGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => !item.structure_group || item.structure_group === 'fields');
+                            const pageMatches = (item: FieldItem) => pageFilter === 'all' || (item.page || 1) === pageFilter;
+                            const fieldsGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => (!item.structure_group || item.structure_group === 'fields') && pageMatches(item));
                             const listsGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'lists');
                             const checkboxesGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'checkboxes');
                             const signaturesGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'signatures_and_stamps');
@@ -2505,6 +3532,21 @@ export default function App() {
 
                             return (
                               <div>
+                                {(f.page_count || 1) > 1 && (
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>Filter by page:</span>
+                                    <select
+                                      value={pageFilter}
+                                      onChange={(e) => setPageFilter(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+                                      style={{ padding: '4px 8px', fontSize: '12px', borderRadius: '6px', border: '1px solid var(--line)', background: 'var(--bg)', color: 'var(--fg)' }}
+                                    >
+                                      <option value="all">All pages ({f.page_count})</option>
+                                      {Array.from({ length: f.page_count || 1 }, (_, idx) => idx + 1).map((pNum) => (
+                                        <option key={pNum} value={pNum}>Page {pNum}</option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                )}
 
                                 {/* Tables Section: Render table only if document really has one */}
                                 {(() => {
@@ -2620,7 +3662,7 @@ export default function App() {
                                                     {tbl.headers.map((h, hIdx) => {
                                                       const isNumericHeader = /amount|total|price|qty|quantity|rate|balance|due|subtotal|tax|vat/i.test(h);
                                                       return (
-                                                        <th key={hIdx} style={{ textAlign: isNumericHeader ? 'right' : 'left', verticalAlign: 'top', minWidth: '70px' }}>
+                                                        <th key={hIdx} style={{ textAlign: isNumericHeader ? 'right' : 'left', verticalAlign: 'top', minWidth: isNumericHeader ? '95px' : '150px' }}>
                                                           <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: isNumericHeader ? 'flex-end' : 'flex-start', gap: '4px' }}>
                                                             <textarea
                                                               className="table-header-textarea"
@@ -2654,12 +3696,16 @@ export default function App() {
                                                         const isCellUnsure = cellVal === '?' || cellVal === '[unclear]';
                                                         const isNumericCol = /amount|total|price|qty|quantity|rate|balance|due|subtotal|tax|vat/i.test(h) || /^[\$€£]?\s*-?\d+([,\.]\d+)?%?$/.test(cellVal.trim());
                                                         return (
-                                                          <td key={hIdx} style={{ verticalAlign: 'top', minWidth: '60px' }}>
+                                                          <td key={hIdx} style={{ verticalAlign: 'top', minWidth: isNumericCol ? '95px' : '150px' }}>
                                                             <textarea
-                                                              rows={Math.max(1, Math.ceil((cellVal || '').length / 20))}
+                                                              rows={1}
                                                               className={`table-cell-input ${isNumericCol ? 'table-cell-number' : ''}`}
                                                               value={cellVal}
-                                                              onChange={(e) => updateTableCell(tIdx, rIdx, h, e.target.value)}
+                                                              onChange={(e) => {
+                                                                e.target.style.height = 'auto';
+                                                                e.target.style.height = `${e.target.scrollHeight}px`;
+                                                                updateTableCell(tIdx, rIdx, h, e.target.value);
+                                                              }}
                                                               placeholder=""
                                                               style={{
                                                                 border: isCellUnsure ? '1px solid #f59e0b' : undefined,

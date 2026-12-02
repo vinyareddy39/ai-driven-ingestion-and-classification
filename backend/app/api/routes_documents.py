@@ -31,6 +31,7 @@ import openpyxl
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.jwt_auth import get_current_user, get_optional_user
@@ -39,6 +40,8 @@ from app.models.db import (
     CorrectionModel,
     FieldModel,
     FileModel,
+    PersonalCorrectionLogModel,
+    PersonalOverrideModel,
     UserModel,
     get_db,
     init_db,
@@ -283,6 +286,34 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                         safe_commit(db)
                     time.sleep(0.3)
 
+        ocr_ms = round((time.perf_counter() - t_read) * 1000, 2)
+
+        # Before marking a file "Could not read", retry with the vision model on the page image
+        if (pipe_res is None or pipe_res.get("failed") or (len(pipe_res.get("fields", [])) == 0 and not pipe_res.get("full_text", "").strip())) and error_category not in ("password", "empty", "damaged"):
+            try:
+                from app.core.personal_details import extract_all_fields_single_pass
+                _vis_res = extract_all_fields_single_pass({}, f.stored_path or "")
+                if _vis_res.get("fields") or _vis_res.get("tables"):
+                    for _vf in _vis_res.get("fields", []):
+                        if float(_vf.get("confidence", 0.8)) < 0.85:
+                            _vf["review"] = True
+                    pipe_res = {
+                        "failed": False,
+                        "status": "Done, check",
+                        "needs_review": True,
+                        "review_reasons": ["Recovered via vision model from page image"],
+                        "type": _vis_res.get("document_type") or "Document",
+                        "type_confidence": 0.80,
+                        "fields": _vis_res.get("fields", []),
+                        "tables": _vis_res.get("tables", []),
+                        "raw_text_by_page": {},
+                        "page_quality": "low contrast / vision recovered",
+                        "page_conditions": [{"page": 1, "condition": "vision recovered"}],
+                    }
+                    logger.info(f"[{f.original_name}] Vision recovery succeeded with {len(pipe_res['fields'])} fields")
+            except Exception as _vre:
+                logger.debug(f"[{f.original_name}] Vision recovery attempt failed: {_vre}")
+
         if pipe_res is None or pipe_res.get("failed") or (len(pipe_res.get("fields", [])) == 0 and not pipe_res.get("full_text", "").strip()):
             raw_err = pipe_res.get("error", "") if pipe_res else ""
             if "0°" in raw_err or "contrast" in raw_err.lower() or "readable text" in raw_err.lower() or not raw_err:
@@ -320,7 +351,7 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 return [_clean_pg_text(x) for x in val]
             return val
 
-        f.page_count = len(pipe_res.get("page_conditions", [1])) or 1
+        f.page_count = len(pipe_res.get("page_conditions") or []) or len(pipe_res.get("raw_text_by_page") or {}) or 1
         f.doc_type = _clean_pg_text(pipe_res.get("type", "Document"))
         f.page_condition = _clean_pg_text(pipe_res.get("page_quality", "clean"))
         f.document_summary = _clean_pg_text(pipe_res.get("summary"))
@@ -332,6 +363,89 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
         f.registry_version = pipe_res.get("registry_version", "2.3.0")
 
         extracted_fields = pipe_res.get("fields", [])
+        failed_pages_list: List[int] = []
+        remaining_pages_list: List[int] = []
+        page_limit_notice: Optional[str] = None
+        try:
+            from app.core.personal_details import (
+                MULTIPAGE_LIMITS,
+                extract_all_fields_single_pass,
+                verify_personal_values_against_image,
+            )
+            _raw_pages = _clean_pg_text(pipe_res.get("raw_text_by_page", {})) or {}
+            _pages_int = {int(k): str(v) for k, v in _raw_pages.items()} if isinstance(_raw_pages, dict) else {}
+            all_pnums = sorted(_pages_int.keys()) or list(range(1, (f.page_count or 1) + 1))
+            max_p = MULTIPAGE_LIMITS["MAX_PAGES_PER_RUN"]
+            if len(all_pnums) > max_p:
+                target_pnums = all_pnums[:max_p]
+                remaining_pages_list = all_pnums[max_p:]
+                page_limit_notice = f"Read {len(target_pnums)} of {len(all_pnums)} pages, limit reached"
+            else:
+                target_pnums = all_pnums
+
+            def _on_page_progress(done_cnt: int, total_cnt: int, p_num: int, _pf: Any, _pt: Any) -> None:
+                try:
+                    with _sqlite_write_lock:
+                        db.query(FileModel).filter(FileModel.id == f.id).update(
+                            {"stage": f"Reading page {done_cnt} of {total_cnt}"},
+                            synchronize_session=False,
+                        )
+                        safe_commit(db)
+                except Exception:
+                    pass
+
+            with _sqlite_write_lock:
+                db.query(FileModel).filter(FileModel.id == f.id).update(
+                    {"stage": "Extracting details"},
+                    synchronize_session=False,
+                )
+                safe_commit(db)
+
+            t_ext0 = time.perf_counter()
+            _sp_res = extract_all_fields_single_pass(
+                _pages_int,
+                f.stored_path or "",
+                page_nums=target_pnums,
+                progress_cb=_on_page_progress,
+            )
+            extract_ms = round((time.perf_counter() - t_ext0) * 1000, 2)
+            doc_type_mismatch_reason: Optional[str] = None
+            failed_pages_list = list(_sp_res.get("failed_pages") or [])
+            if _sp_res.get("document_type") and f.doc_type != "Could not read":
+                _cls_dt = str(f.doc_type or "").strip()
+                _sp_dt = str(_sp_res["document_type"]).strip()
+                if _cls_dt and _sp_dt and _cls_dt.lower() != _sp_dt.lower() and _cls_dt.lower() not in ("general document", "document", "unknown", "not sure of the type"):
+                    doc_type_mismatch_reason = f"Document type check: '{_cls_dt}' vs '{_sp_dt}'"
+                f.doc_type = _sp_dt
+            verify_ms = 0.0
+            if _sp_res.get("fields"):
+                with _sqlite_write_lock:
+                    db.query(FileModel).filter(FileModel.id == f.id).update(
+                        {"stage": "Verifying values"},
+                        synchronize_session=False,
+                    )
+                    safe_commit(db)
+                t_ver0 = time.perf_counter()
+                _sp_res["fields"] = verify_personal_values_against_image(
+                    _sp_res["fields"],
+                    stored_path=f.stored_path or "",
+                    page_condition=f.page_condition or "",
+                )
+                verify_ms = round((time.perf_counter() - t_ver0) * 1000, 2)
+                # Preserve bounding boxes from layout_extractor when values match
+                _bbox_by_val = {
+                    str(pf.get("value") or "").strip().lower(): pf.get("bbox")
+                    for pf in extracted_fields
+                    if pf.get("bbox")
+                }
+                for sf in _sp_res["fields"]:
+                    if not sf.get("bbox"):
+                        sf["bbox"] = _bbox_by_val.get(str(sf.get("value") or "").strip().lower())
+                extracted_fields = _sp_res["fields"]
+            if _sp_res.get("tables"):
+                f.tables_data = json.dumps(_clean_pg_text(_sp_res["tables"]))
+        except Exception as _spe:
+            logger.debug(f"Single-pass extraction fallback to layout_extractor: {_spe}")
 
         # Sort fields: keep top-to-bottom reading order intact
         sorted_details = extracted_fields
@@ -398,14 +512,6 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 else:
                     lbl = "Closing"
 
-            # Rule: No wrong labels such as an account number reported as a phone number
-            if lbl.lower() in ("phone", "phone number", "contact phone", "mobile", "mobile number"):
-                clean_digits = re.sub(r"\D", "", val)
-                is_formatted_phone = bool(re.search(r"^\+?\d{1,3}[-.\s]\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}", val) or re.search(r"^\(\d{3}\)\s*\d{3}[-.\s]\d{4}", val))
-                has_account_hint = bool(re.search(r"(?i)\b(?:account|acct|a/c|meter|consumer|statement|bank|card|policy|claim)\b", doc_text or val))
-                if len(clean_digits) >= 9 and (not is_formatted_phone and (len(clean_digits) > 10 or has_account_hint or not val.startswith("+"))):
-                    lbl = "Account Number"
-
             return lbl, val
 
         new_fields = []
@@ -431,6 +537,15 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 "in_more_details": d.get("in_more_details", False),
                 "is_promoted": d.get("is_promoted", True),
                 "masked_value": _clean_pg_text(d.get("masked_value")),
+                "is_personal": bool(d.get("is_personal", False)),
+                "personal_category": d.get("personal_category"),
+                "person_group": d.get("person_group"),
+                "added_by_app": bool(d.get("added_by_app", False)),
+                "review": bool(d.get("review", False)),
+                "check_reason": _clean_pg_text(d.get("check_reason")) or (
+                    f"Low confidence ({round(float(d.get('confidence', 1.0)) * 100)}%)" if float(d.get("confidence", 1.0)) < 0.85 else None
+                ),
+                "ocr_alternative": _clean_pg_text(d.get("ocr_alternative")),
             }
             new_fields.append(FieldModel(
                 file_id=f.id,
@@ -448,8 +563,17 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 meta_info=json.dumps(_clean_pg_text(meta_dict)),
             ))
 
-        final_status = "Done, check" if pipe_res.get("needs_review") else "Done"
-        final_reasons = "; ".join(pipe_res.get("review_reasons", [])) if pipe_res.get("review_reasons") else None
+        final_status = "Done, check" if (pipe_res.get("needs_review") or locals().get("doc_type_mismatch_reason")) else "Done"
+        _reasons_list = list(pipe_res.get("review_reasons") or [])
+        if locals().get("doc_type_mismatch_reason"):
+            _reasons_list.append(locals()["doc_type_mismatch_reason"])
+        final_reasons = "; ".join(_reasons_list) if _reasons_list else None
+        if failed_pages_list:
+            inc_msg = f"Incomplete: pages {', '.join(map(str, failed_pages_list))} failed"
+            final_status = inc_msg
+            final_reasons = f"{inc_msg}; {final_reasons}" if final_reasons else inc_msg
+        elif page_limit_notice:
+            final_reasons = f"{page_limit_notice}; {final_reasons}" if final_reasons else page_limit_notice
         if final_status == "Done, check" and not final_reasons:
             final_reasons = "Low confidence details require verification"
 
@@ -468,27 +592,141 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
             logger.warning(f"Could not generate preview_data for {f.original_name}: {pe}")
 
         sens_count = sum(1 for x in new_fields if getattr(x, 'is_sensitive', False))
-        with _sqlite_write_lock:
-            db.query(FieldModel).filter(FieldModel.file_id == f.id).delete()
-            db.add_all(new_fields)
-            f.stage = "Done"
+        logical_docs = pipe_res.get("logical_documents", [])
+
+        if len(logical_docs) > 1:
+            split_msg = f"{len(logical_docs)} documents found in this file"
+            final_reasons = split_msg
+
+            # Partition Document 1
+            doc1_info = logical_docs[0]
+            doc1_pages = set(range(doc1_info["start_page"], doc1_info["end_page"] + 1))
+            doc1_fields = [fld for fld in new_fields if fld.page in doc1_pages]
+            base_name = f.original_name.split(" (Document ")[0]
+            f.original_name = f"{base_name} (Document 1 of {len(logical_docs)})"
+            f.doc_type = doc1_info["type"]
+            f.check_reasons = split_msg
             f.status = final_status
-            f.error = None
-            f.check_reasons = final_reasons
-            f.finished_at = datetime.now(timezone.utc)
-            f.stage_timings = json.dumps({
-                "queue_wait_ms": queue_wait_ms,
-                "total_ms": total_ms,
-                "provider": "generalized_pipeline",
-                "details_count": len(new_fields),
-                "sensitive_count": sens_count,
-                "type_confidence": pipe_res.get("type_confidence", 0.95),
-                "top_candidates": pipe_res.get("top_candidates", []),
-                "best_guess": pipe_res.get("best_guess", {"type": f.doc_type, "score": pipe_res.get("type_confidence", 0.95)}),
-                "second_guess": pipe_res.get("second_guess", None),
-                "type_explanation": pipe_res.get("type_explanation", ""),
-            })
-            safe_commit(db)
+
+            extra_files = []
+            extra_fields = []
+            for d_idx, ldoc in enumerate(logical_docs[1:], start=2):
+                sub_pages = set(range(ldoc["start_page"], ldoc["end_page"] + 1))
+                sub_id = str(uuid.uuid4())
+                sub_preview = None
+                try:
+                    p_bytes = render_page_to_png_bytes(f.stored_path, page_num=ldoc["start_page"], dpi=120)
+                    if p_bytes:
+                        sub_preview = base64.b64encode(p_bytes).decode('ascii')
+                except Exception:
+                    pass
+
+                sub_f = FileModel(
+                    id=sub_id,
+                    batch_id=f.batch_id,
+                    original_name=f"{base_name} (Document {d_idx} of {len(logical_docs)})",
+                    stored_path=f.stored_path,
+                    doc_type=ldoc["type"],
+                    stage="Done",
+                    status=final_status,
+                    error=None,
+                    check_reasons=split_msg,
+                    preview_data=sub_preview,
+                    finished_at=datetime.now(timezone.utc),
+                )
+                extra_files.append(sub_f)
+
+                for pos_idx, fld in enumerate(new_fields):
+                    if fld.page in sub_pages:
+                        extra_fields.append(FieldModel(
+                            file_id=sub_id,
+                            label=fld.label,
+                            original_label=fld.original_label,
+                            value=fld.value,
+                            original_value=fld.original_value,
+                            confidence=fld.confidence,
+                            source=fld.source,
+                            position=pos_idx + 1,
+                            page=fld.page,
+                            bbox=fld.bbox,
+                            is_sensitive=fld.is_sensitive,
+                            detector_tag=fld.detector_tag,
+                            meta_info=fld.meta_info,
+                        ))
+
+            with _sqlite_write_lock:
+                db.query(FieldModel).filter(FieldModel.file_id == f.id).delete()
+                db.add_all(doc1_fields)
+                db.add_all(extra_files)
+                db.add_all(extra_fields)
+                f.stage = "Done"
+                f.error = None
+                f.finished_at = datetime.now(timezone.utc)
+                safe_commit(db)
+        else:
+            with _sqlite_write_lock:
+                db.query(FieldModel).filter(FieldModel.file_id == f.id).delete()
+                db.add_all(new_fields)
+                f.stage = "Done"
+                f.status = final_status
+                f.error = None
+                f.check_reasons = final_reasons
+                f.finished_at = datetime.now(timezone.utc)
+                _pd_items = []
+                for fld in new_fields:
+                    try:
+                        _m = json.loads(fld.meta_info) if fld.meta_info else {}
+                    except Exception:
+                        _m = {}
+                    if _m.get("is_personal"):
+                        _pd_items.append({
+                            "label": fld.label,
+                            "type": fld.label,
+                            "value": fld.value,
+                            "masked_value": _m.get("masked_value") or fld.value,
+                            "is_sensitive": bool(fld.is_sensitive),
+                            "category": _m.get("personal_category") or "Identity",
+                            "personal_category": _m.get("personal_category") or "Identity",
+                            "person_group": _m.get("person_group"),
+                            "page": fld.page or 1,
+                            "confidence": float(fld.confidence or 0.90),
+                            "review": bool(_m.get("review", False) or float(fld.confidence or 0.90) < 0.85),
+                            "check_reason": _m.get("check_reason") or (
+                                f"Low confidence ({round(float(fld.confidence or 0.90) * 100)}%)"
+                                if (_m.get("review") or float(fld.confidence or 0.90) < 0.85)
+                                else None
+                            ),
+                            "ocr_alternative": _m.get("ocr_alternative"),
+                        })
+
+                _timings_payload = {
+                    "queue_wait_ms": queue_wait_ms,
+                    "total_ms": total_ms,
+                    "provider": "generalized_pipeline",
+                    "details_count": len(new_fields),
+                    "sensitive_count": sens_count,
+                    "type_confidence": pipe_res.get("type_confidence", 0.95),
+                    "top_candidates": pipe_res.get("top_candidates", []),
+                    "best_guess": pipe_res.get("best_guess", {"type": f.doc_type, "score": pipe_res.get("type_confidence", 0.95)}),
+                    "second_guess": pipe_res.get("second_guess", None),
+                    "type_explanation": pipe_res.get("type_explanation", ""),
+                    "personal_details_cache_v3": _pd_items,
+                    "failed_pages": failed_pages_list,
+                    "remaining_pages": remaining_pages_list,
+                    "page_limit_notice": page_limit_notice,
+                    "stage_breakdown_ms": {
+                        "render_ocr_ms": ocr_ms,
+                        "extract_ms": locals().get("extract_ms", 0.0),
+                        "verify_ms": locals().get("verify_ms", 0.0),
+                        "total_ms": total_ms,
+                    },
+                }
+                logger.info(
+                    f"[{f.original_name}] stages_ms render_ocr={ocr_ms} extract={locals().get('extract_ms', 0.0)} "
+                    f"verify={locals().get('verify_ms', 0.0)} total={total_ms} pages={f.page_count}"
+                )
+                f.stage_timings = json.dumps(_timings_payload)
+                safe_commit(db)
 
         # Ephemeral storage cleanup: keep file for zip export if ALLOW_LOCAL_EXPORT is True
         from app.core.config import get_app_settings
@@ -863,6 +1101,7 @@ def get_batch(
     all_latencies = []
     batch_retries = 0
     batch_429s = 0
+    personal_file_count = 0
 
     for f in batch.files:
         fields_data = []
@@ -909,6 +1148,14 @@ def get_batch(
                 "split_suggestion": meta.get("split_suggestion"),
                 "in_more_details": meta.get("in_more_details", False),
                 "is_promoted": meta.get("is_promoted", True),
+                "added_by_app": bool(meta.get("added_by_app", False)),
+                "review": bool(meta.get("review", False) or (fld.confidence is not None and fld.confidence < 0.85)),
+                "check_reason": meta.get("check_reason") or (
+                    f"Low confidence ({round(float(fld.confidence or 0.90) * 100)}%)"
+                    if (meta.get("review") or (fld.confidence is not None and fld.confidence < 0.85))
+                    else None
+                ),
+                "ocr_alternative": meta.get("ocr_alternative"),
             })
         
         timings_dict = {}
@@ -940,14 +1187,26 @@ def get_batch(
         clean_status = f.status
         clean_stage = f.stage
         if clean_status in ["Failed", "Damaged", "Empty", "Locked"]:
-            clean_stage = "Failed"
-            clean_status = "Failed"
+            if len(fields_data) > 0:
+                clean_stage = "Done"
+                clean_status = "Done, check"
+            else:
+                clean_stage = "Failed"
+                clean_status = "Failed"
         elif clean_stage == "Failed":
-            clean_status = "Failed"
+            if len(fields_data) > 0:
+                clean_stage = "Done"
+                clean_status = "Done, check"
+            else:
+                clean_status = "Failed"
         elif clean_stage == "Done":
-            clean_status = clean_status if clean_status in ["Done", "Done, check", "Needs check"] else "Done"
+            if clean_status and clean_status.startswith("Incomplete"):
+                pass
+            else:
+                clean_status = clean_status if clean_status in ["Done", "Done, check", "Needs check"] else "Done"
         else:
-            clean_stage = "Waiting" if clean_stage == "Waiting" else "Still reading"
+            if not (clean_stage and (clean_stage.startswith("Reading page") or clean_stage in ("Extracting details", "Verifying values"))):
+                clean_stage = "Waiting" if clean_stage == "Waiting" else "Still reading"
 
         # Check reasons: never empty when check or failure is needed; no sensitive findings flags
         check_reasons = getattr(f, "check_reasons", None) or clean_err
@@ -991,10 +1250,102 @@ def get_batch(
             except Exception:
                 raw_text_dict = {}
 
+        # Merge AI personal-information flags + persisted user overrides (survives reprocess & re-upload)
+        try:
+            from app.core.personal_details import deduplicate_personal_list, merge_personal_items_with_overrides
+            ai_pd_items = timings_dict.get("personal_details_cache_v3")
+            if not isinstance(ai_pd_items, list):
+                ai_pd_items = []
+            ov_rows = (
+                db.query(PersonalOverrideModel)
+                .filter(
+                    PersonalOverrideModel.user_id == user.id,
+                    or_(
+                        PersonalOverrideModel.file_id == f.id,
+                        PersonalOverrideModel.file_sha256 == f.sha256,
+                    ),
+                )
+                .order_by(PersonalOverrideModel.updated_at.asc())
+                .all()
+            )
+            merged_pd, personal_keys = merge_personal_items_with_overrides(ai_pd_items, fields_data, ov_rows)
+            merged_pd = deduplicate_personal_list(merged_pd)
+            ov_by_key = {
+                (str(o.label).strip().lower(), str(o.value).strip().lower()): o
+                for o in ov_rows
+            }
+            for fd in fields_data:
+                fk = (str(fd.get("label") or "").strip().lower(), str(fd.get("value") or "").strip().lower())
+                fd["is_personal"] = fk in personal_keys
+                fd["added_by_user"] = False
+                ov_match = ov_by_key.get(fk)
+                fd["override_id"] = ov_match.id if ov_match else None
+
+            existing_fks = {
+                (str(fd.get("label") or "").strip().lower(), str(fd.get("value") or "").strip().lower())
+                for fd in fields_data
+            }
+            for pd_it in merged_pd:
+                if pd_it.get("added_by_user"):
+                    pk = (str(pd_it["label"]).strip().lower(), str(pd_it["value"]).strip().lower())
+                    if pk not in existing_fks:
+                        fields_data.append({
+                            "id": f"user_{pd_it['override_id']}",
+                            "label": pd_it["label"],
+                            "orig_label": pd_it["label"],
+                            "value": pd_it["value"],
+                            "orig": pd_it["value"],
+                            "conf": 1.0,
+                            "val_conf": 1.0,
+                            "lbl_conf": 1.0,
+                            "structure_type": "label_value_pair",
+                            "structure_group": "fields",
+                            "structure_confidence": 1.0,
+                            "region_id": None,
+                            "section": "Personal Details",
+                            "reading_order": len(fields_data) + 1,
+                            "src": "user",
+                            "page": 1,
+                            "bbox": None,
+                            "is_sensitive": bool(pd_it.get("is_sensitive", False)),
+                            "detector_tag": None,
+                            "masked_value": pd_it.get("masked_value"),
+                            "is_unlabelled": False,
+                            "is_edited": False,
+                            "reason": "",
+                            "suggested_label": "",
+                            "alternatives": [],
+                            "hint": "",
+                            "grounding_span": None,
+                            "split_suggestion": None,
+                            "in_more_details": False,
+                            "is_promoted": True,
+                            "is_personal": True,
+                            "added_by_user": True,
+                            "override_id": pd_it["override_id"],
+                        })
+            personal_count = len(merged_pd)
+            if len(merged_pd) > 0:
+                personal_file_count += 1
+        except Exception as _pde:
+            logger.debug(f"Personal merge in get_batch skipped: {_pde}")
+            personal_count = 0
+
+        taking_longer = bool(
+            clean_stage not in ("Done", "Failed")
+            and getattr(f, "started_at", None)
+            and (datetime.now(timezone.utc) - (f.started_at if f.started_at.tzinfo else f.started_at.replace(tzinfo=timezone.utc))).total_seconds() > 45
+        )
         files_data.append({
             "id": f.id,
             "name": f.original_name,
             "relative_path": f.relative_path or f.original_name,
+            "page_count": f.page_count or len(raw_text_dict) or 1,
+            "personal_count": personal_count,
+            "failed_pages": timings_dict.get("failed_pages", []),
+            "remaining_pages": timings_dict.get("remaining_pages", []),
+            "page_limit_notice": timings_dict.get("page_limit_notice"),
+            "taking_longer": taking_longer,
             "type": doc_type_val,
             "type_confidence": timings_dict.get("type_confidence", 0.95),
             "top_candidates": timings_dict.get("top_candidates", [{"type": doc_type_val, "score": 0.95}]),
@@ -1062,6 +1413,7 @@ def get_batch(
         "failed_count": failed_files,
         "progress_pct": pct,
         "corrections_count": corrections_count,
+        "personal_file_count": personal_file_count,
         "summary": batch_summary,
         "files": files_data,
     }
@@ -1075,6 +1427,571 @@ def get_batch_files_list(
 ):
     batch_data = get_batch(batch_id, user, db)
     return batch_data["files"]
+
+
+@router.get("/batches/{batch_id}/personal-details")
+def get_batch_personal_details(
+    batch_id: str,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return document-agnostic personal details for every file in the signed-in user's batch, cached per file."""
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    from app.core.personal_details import deduplicate_personal_list, extract_all_fields_single_pass, merge_personal_items_with_overrides
+
+    grouped_files = []
+    cache_updated = False
+
+    files = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    for f in files:
+        try:
+            timings_dict = json.loads(f.stage_timings) if f.stage_timings else {}
+        except Exception:
+            timings_dict = {}
+
+        file_fields = db.query(FieldModel).filter(FieldModel.file_id == f.id).all()
+        fields_list = [
+            {
+                "label": fld.label,
+                "value": fld.value,
+                "page": fld.page or 1,
+                "confidence": float(fld.confidence or 0.90),
+            }
+            for fld in file_fields
+        ]
+
+        cached = timings_dict.get("personal_details_cache_v3")
+        if isinstance(cached, list):
+            ai_items = cached
+        else:
+            pages_text: Dict[int, str] = {}
+            if f.raw_text_by_page:
+                try:
+                    raw_parsed = json.loads(f.raw_text_by_page)
+                    if isinstance(raw_parsed, dict):
+                        pages_text = {int(k): str(v) for k, v in raw_parsed.items()}
+                except Exception:
+                    pages_text = {1: str(f.raw_text_by_page)}
+
+            _sp_fallback = extract_all_fields_single_pass(pages_text, f.stored_path or "")
+            ai_items = [fld for fld in (_sp_fallback.get("fields") or []) if fld.get("is_personal")]
+            timings_dict["personal_details_cache_v3"] = ai_items
+            db.query(FileModel).filter(FileModel.id == f.id).update(
+                {"stage_timings": json.dumps(timings_dict)},
+                synchronize_session=False,
+            )
+            cache_updated = True
+
+        ov_rows = (
+            db.query(PersonalOverrideModel)
+            .filter(
+                PersonalOverrideModel.user_id == user.id,
+                or_(
+                    PersonalOverrideModel.file_id == f.id,
+                    PersonalOverrideModel.file_sha256 == f.sha256,
+                ),
+            )
+            .order_by(PersonalOverrideModel.updated_at.asc())
+            .all()
+        )
+        items, _ = merge_personal_items_with_overrides(ai_items, fields_list, ov_rows)
+        items = deduplicate_personal_list(items)
+
+        grouped_files.append({
+            "file_id": f.id,
+            "file_name": f.original_name,
+            "doc_type": f.doc_type or "Unknown",
+            "items": items,
+            "none_found": len(items) == 0,
+        })
+
+    if cache_updated:
+        with _sqlite_write_lock:
+            safe_commit(db)
+
+    files_with_personal_count = sum(1 for fl in grouped_files if not fl["none_found"])
+    logger.info(f"Served personal-details for batch {batch_id} ({len(grouped_files)} files)")
+    return {
+        "batch_id": batch.id,
+        "files_with_personal_count": files_with_personal_count,
+        "files": grouped_files,
+    }
+
+
+class MarkPersonalRequest(BaseModel):
+    label: str
+    value: str
+    is_personal: bool
+    category: str = "Other"
+
+
+class AddPersonalRequest(BaseModel):
+    label: str
+    value: str
+    category: str = "Other"
+
+
+def _get_owned_file(db: Session, file_id: str, user_id: str) -> FileModel:
+    f = (
+        db.query(FileModel)
+        .join(BatchModel, BatchModel.id == FileModel.batch_id)
+        .filter(FileModel.id == file_id, BatchModel.user_id == user_id)
+        .first()
+    )
+    if not f:
+        raise HTTPException(status_code=404, detail="File not found")
+    return f
+
+
+def _log_personal_correction(
+    db: Session,
+    user_id: str,
+    f: FileModel,
+    label: str,
+    value: str,
+    action: str,
+) -> None:
+    db.add(
+        PersonalCorrectionLogModel(
+            user_id=user_id,
+            file_id=f.id,
+            file_name=f.original_name,
+            file_sha256=f.sha256,
+            label=label,
+            value=value,
+            action=action,
+        )
+    )
+
+
+@router.post("/files/{file_id}/personal-details/mark")
+def mark_personal_detail(
+    file_id: str,
+    req: MarkPersonalRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Mark an extracted field as personal or remove it from personal details."""
+    f = _get_owned_file(db, file_id, user.id)
+    lbl = req.label.strip()
+    val = req.value.strip()
+    if not lbl or not val:
+        raise HTTPException(status_code=400, detail="Label and value are required")
+
+    target_action = "mark_personal" if req.is_personal else "unmark_personal"
+    existing = (
+        db.query(PersonalOverrideModel)
+        .filter(
+            PersonalOverrideModel.user_id == user.id,
+            or_(
+                PersonalOverrideModel.file_id == f.id,
+                PersonalOverrideModel.file_sha256 == f.sha256,
+            ),
+        )
+        .all()
+    )
+    lk, vk = lbl.lower(), val.lower()
+    matched = [
+        o for o in existing
+        if str(o.label).strip().lower() == lk and str(o.value).strip().lower() == vk
+    ]
+
+    if matched:
+        ov = matched[0]
+        if ov.action == "add" and not req.is_personal:
+            # Removing a user-added item from personal removes that add override or marks unmark
+            db.delete(ov)
+        else:
+            ov.action = target_action
+            ov.file_id = f.id
+    else:
+        db.add(
+            PersonalOverrideModel(
+                user_id=user.id,
+                file_id=f.id,
+                file_sha256=f.sha256,
+                label=lbl,
+                value=val,
+                action=target_action,
+                category=req.category or "Other",
+            )
+        )
+
+    _log_personal_correction(
+        db,
+        user.id,
+        f,
+        lbl,
+        val,
+        "mark_personal" if req.is_personal else "remove_personal",
+    )
+    with _sqlite_write_lock:
+        safe_commit(db)
+    return {"ok": True, "is_personal": req.is_personal}
+
+
+@router.post("/files/{file_id}/personal-details/add")
+def add_personal_detail(
+    file_id: str,
+    req: AddPersonalRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Add a missed personal detail to a file (deduplicates if label+value already exists)."""
+    f = _get_owned_file(db, file_id, user.id)
+    lbl = req.label.strip()
+    val = req.value.strip()
+    if not lbl or not val:
+        raise HTTPException(status_code=400, detail="Label and value are required")
+
+    lk, vk = lbl.lower(), val.lower()
+
+    # Check if (label, value) already exists in extracted fields or AI personal items
+    file_fields = db.query(FieldModel).filter(FieldModel.file_id == f.id).all()
+    exists_in_fields = any(
+        str(fld.label).strip().lower() == lk and str(fld.value).strip().lower() == vk
+        for fld in file_fields
+    )
+    try:
+        timings_dict = json.loads(f.stage_timings) if f.stage_timings else {}
+    except Exception:
+        timings_dict = {}
+    ai_items = timings_dict.get("personal_details_cache_v3") or []
+    exists_in_ai = any(
+        str(it.get("label") or it.get("type") or "").strip().lower() == lk
+        and str(it.get("value") or "").strip().lower() == vk
+        for it in ai_items
+    )
+
+    existing_ovs = (
+        db.query(PersonalOverrideModel)
+        .filter(
+            PersonalOverrideModel.user_id == user.id,
+            or_(
+                PersonalOverrideModel.file_id == f.id,
+                PersonalOverrideModel.file_sha256 == f.sha256,
+            ),
+        )
+        .all()
+    )
+    matched_ov = next(
+        (
+            o for o in existing_ovs
+            if str(o.label).strip().lower() == lk and str(o.value).strip().lower() == vk
+        ),
+        None,
+    )
+
+    if exists_in_fields or exists_in_ai or matched_ov is not None:
+        # Do not create a duplicate — mark existing one as personal instead
+        if matched_ov is not None:
+            if matched_ov.action == "unmark_personal":
+                matched_ov.action = "mark_personal"
+            matched_ov.file_id = f.id
+            ov_id = matched_ov.id
+        else:
+            ov = PersonalOverrideModel(
+                user_id=user.id,
+                file_id=f.id,
+                file_sha256=f.sha256,
+                label=lbl,
+                value=val,
+                action="mark_personal",
+                category=req.category or "Other",
+            )
+            db.add(ov)
+            db.flush()
+            ov_id = ov.id
+        _log_personal_correction(db, user.id, f, lbl, val, "mark_personal")
+        with _sqlite_write_lock:
+            safe_commit(db)
+        return {"ok": True, "deduplicated": True, "override_id": ov_id}
+
+    ov = PersonalOverrideModel(
+        user_id=user.id,
+        file_id=f.id,
+        file_sha256=f.sha256,
+        label=lbl,
+        value=val,
+        action="add",
+        category=req.category or "Other",
+    )
+    db.add(ov)
+    db.flush()
+    _log_personal_correction(db, user.id, f, lbl, val, "add")
+    with _sqlite_write_lock:
+        safe_commit(db)
+    return {"ok": True, "deduplicated": False, "override_id": ov.id}
+
+
+@router.post("/files/{file_id}/retry-pages")
+def retry_failed_pages(
+    file_id: str,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Retry only failed pages for an Incomplete multi-page file and merge results."""
+    f = _get_owned_file(db, file_id, user.id)
+    try:
+        timings_dict = json.loads(f.stage_timings) if f.stage_timings else {}
+    except Exception:
+        timings_dict = {}
+
+    failed_pages = list(timings_dict.get("failed_pages") or [])
+    if not failed_pages:
+        return {"ok": True, "retried_pages": [], "failed_pages": []}
+
+    from app.core.personal_details import extract_all_fields_single_pass, verify_personal_values_against_image
+
+    pages_text: Dict[int, str] = {}
+    if f.raw_text_by_page:
+        try:
+            raw_parsed = json.loads(f.raw_text_by_page)
+            if isinstance(raw_parsed, dict):
+                pages_text = {int(k): str(v) for k, v in raw_parsed.items()}
+        except Exception:
+            pass
+
+    sp_res = extract_all_fields_single_pass(pages_text, f.stored_path or "", page_nums=failed_pages)
+    new_fields_dicts = sp_res.get("fields") or []
+    if new_fields_dicts:
+        new_fields_dicts = verify_personal_values_against_image(new_fields_dicts, f.stored_path or "", f.page_condition or "")
+
+    existing_count = db.query(FieldModel).filter(FieldModel.file_id == f.id).count()
+    added_models = []
+    for idx, d in enumerate(new_fields_dicts):
+        meta_dict = {
+            "section": d.get("section", "Overview"),
+            "masked_value": d.get("masked_value"),
+            "is_personal": bool(d.get("is_personal", False)),
+            "personal_category": d.get("personal_category"),
+            "person_group": d.get("person_group"),
+            "review": bool(d.get("review", False)),
+            "ocr_alternative": d.get("ocr_alternative"),
+        }
+        added_models.append(FieldModel(
+            file_id=f.id,
+            label=d["label"],
+            original_label=d["label"],
+            value=d["value"],
+            original_value=d["value"],
+            confidence=float(d.get("confidence", 0.9)),
+            source="document",
+            position=existing_count + idx,
+            page=int(d.get("page", 1)),
+            is_sensitive=bool(d.get("is_sensitive", False)),
+            meta_info=json.dumps(meta_dict),
+        ))
+
+    still_failed = list(sp_res.get("failed_pages") or [])
+    timings_dict["failed_pages"] = still_failed
+    # Refresh personal_details_cache_v3
+    pd_cache = list(timings_dict.get("personal_details_cache_v3") or [])
+    pd_cache.extend([d for d in new_fields_dicts if d.get("is_personal")])
+    timings_dict["personal_details_cache_v3"] = pd_cache
+
+    with _sqlite_write_lock:
+        if added_models:
+            db.add_all(added_models)
+        f.stage_timings = json.dumps(timings_dict)
+        if still_failed:
+            f.status = f"Incomplete: pages {', '.join(map(str, still_failed))} failed"
+        else:
+            f.status = "Done"
+            f.check_reasons = timings_dict.get("page_limit_notice")
+        safe_commit(db)
+
+    return {"ok": True, "retried_pages": failed_pages, "failed_pages": still_failed}
+
+
+@router.post("/files/{file_id}/read-remaining")
+def read_remaining_pages(
+    file_id: str,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Read remaining pages beyond the initial MAX_PAGES_PER_RUN limit."""
+    f = _get_owned_file(db, file_id, user.id)
+    try:
+        timings_dict = json.loads(f.stage_timings) if f.stage_timings else {}
+    except Exception:
+        timings_dict = {}
+
+    rem_pages = list(timings_dict.get("remaining_pages") or [])
+    if not rem_pages:
+        return {"ok": True, "processed_pages": [], "remaining_pages": []}
+
+    from app.core.personal_details import MULTIPAGE_LIMITS, extract_all_fields_single_pass, verify_personal_values_against_image
+
+    max_p = MULTIPAGE_LIMITS["MAX_PAGES_PER_RUN"]
+    batch_pages = rem_pages[:max_p]
+    leftover_pages = rem_pages[max_p:]
+
+    pages_text: Dict[int, str] = {}
+    if f.raw_text_by_page:
+        try:
+            raw_parsed = json.loads(f.raw_text_by_page)
+            if isinstance(raw_parsed, dict):
+                pages_text = {int(k): str(v) for k, v in raw_parsed.items()}
+        except Exception:
+            pass
+
+    sp_res = extract_all_fields_single_pass(pages_text, f.stored_path or "", page_nums=batch_pages)
+    new_fields_dicts = sp_res.get("fields") or []
+    if new_fields_dicts:
+        new_fields_dicts = verify_personal_values_against_image(new_fields_dicts, f.stored_path or "", f.page_condition or "")
+
+    existing_count = db.query(FieldModel).filter(FieldModel.file_id == f.id).count()
+    added_models = []
+    for idx, d in enumerate(new_fields_dicts):
+        meta_dict = {
+            "section": d.get("section", "Overview"),
+            "masked_value": d.get("masked_value"),
+            "is_personal": bool(d.get("is_personal", False)),
+            "personal_category": d.get("personal_category"),
+            "person_group": d.get("person_group"),
+            "review": bool(d.get("review", False)),
+            "ocr_alternative": d.get("ocr_alternative"),
+        }
+        added_models.append(FieldModel(
+            file_id=f.id,
+            label=d["label"],
+            original_label=d["label"],
+            value=d["value"],
+            original_value=d["value"],
+            confidence=float(d.get("confidence", 0.9)),
+            source="document",
+            position=existing_count + idx,
+            page=int(d.get("page", 1)),
+            is_sensitive=bool(d.get("is_sensitive", False)),
+            meta_info=json.dumps(meta_dict),
+        ))
+
+    timings_dict["remaining_pages"] = leftover_pages
+    if leftover_pages:
+        done_so_far = (f.page_count or 1) - len(leftover_pages)
+        timings_dict["page_limit_notice"] = f"Read {done_so_far} of {f.page_count} pages, limit reached"
+    else:
+        timings_dict["page_limit_notice"] = None
+
+    pd_cache = list(timings_dict.get("personal_details_cache_v3") or [])
+    pd_cache.extend([d for d in new_fields_dicts if d.get("is_personal")])
+    timings_dict["personal_details_cache_v3"] = pd_cache
+
+    with _sqlite_write_lock:
+        if added_models:
+            db.add_all(added_models)
+        f.stage_timings = json.dumps(timings_dict)
+        f.check_reasons = timings_dict.get("page_limit_notice")
+        safe_commit(db)
+
+    return {"ok": True, "processed_pages": batch_pages, "remaining_pages": leftover_pages}
+
+
+@router.put("/files/{file_id}/personal-details/{override_id}")
+def edit_added_personal_detail(
+    file_id: str,
+    override_id: str,
+    req: AddPersonalRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Edit a user-added personal detail."""
+    f = _get_owned_file(db, file_id, user.id)
+    ov = (
+        db.query(PersonalOverrideModel)
+        .filter(
+            PersonalOverrideModel.id == override_id,
+            PersonalOverrideModel.user_id == user.id,
+            PersonalOverrideModel.action == "add",
+        )
+        .first()
+    )
+    if not ov:
+        raise HTTPException(status_code=404, detail="Added personal detail not found")
+
+    lbl = req.label.strip()
+    val = req.value.strip()
+    if not lbl or not val:
+        raise HTTPException(status_code=400, detail="Label and value are required")
+
+    ov.label = lbl
+    ov.value = val
+    ov.file_id = f.id
+    _log_personal_correction(db, user.id, f, lbl, val, "edit")
+    with _sqlite_write_lock:
+        safe_commit(db)
+    return {"ok": True, "override_id": ov.id}
+
+
+@router.delete("/files/{file_id}/personal-details/{override_id}")
+def delete_added_personal_detail(
+    file_id: str,
+    override_id: str,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a user-added personal detail."""
+    f = _get_owned_file(db, file_id, user.id)
+    ov = (
+        db.query(PersonalOverrideModel)
+        .filter(
+            PersonalOverrideModel.id == override_id,
+            PersonalOverrideModel.user_id == user.id,
+            PersonalOverrideModel.action == "add",
+        )
+        .first()
+    )
+    if not ov:
+        raise HTTPException(status_code=404, detail="Added personal detail not found")
+
+    lbl, val = ov.label, ov.value
+    db.delete(ov)
+    _log_personal_correction(db, user.id, f, lbl, val, "delete")
+    with _sqlite_write_lock:
+        safe_commit(db)
+    return {"ok": True}
+
+
+@router.get("/personal-corrections/export")
+def export_personal_corrections(
+    format: str = Query("json"),
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Export personal-information correction logs (file, label, value, action, timestamp)."""
+    logs = (
+        db.query(PersonalCorrectionLogModel)
+        .filter(PersonalCorrectionLogModel.user_id == user.id)
+        .order_by(PersonalCorrectionLogModel.created_at.desc())
+        .all()
+    )
+    rows = [
+        {
+            "file": lg.file_name,
+            "file_id": lg.file_id,
+            "label": lg.label,
+            "value": lg.value,
+            "action": lg.action,
+            "timestamp": lg.created_at.isoformat() if lg.created_at else None,
+        }
+        for lg in logs
+    ]
+    if format.lower() == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["file", "label", "value", "action", "timestamp"])
+        for r in rows:
+            writer.writerow([r["file"], r["label"], r["value"], r["action"], r["timestamp"] or ""])
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=personal_corrections.csv"},
+        )
+    return {"corrections": rows}
 
 
 @router.get("/files/{file_id}")
@@ -1865,16 +2782,31 @@ def bulk_verify_clean(
 
 
 @router.get("/files/{file_id}/page/{page_num}")
+@router.get("/files/{file_id}/pages/{page_num}")
 def get_file_page_image(
     file_id: str,
     page_num: int = 1,
+    view: str = "cleaned",
     db: Session = Depends(get_db),
 ):
     f = db.query(FileModel).filter(FileModel.id == file_id).first()
     if not f:
         raise HTTPException(status_code=404, detail="File record not found")
 
-    # 1. Directly serve from Postgres preview_data without touching disk
+    # If original view requested, return un-preprocessed raw page from disk
+    if view == "original" and f.stored_path and os.path.exists(f.stored_path):
+        ext = os.path.splitext(f.stored_path)[1].lower()
+        if ext in [".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp"]:
+            try:
+                import cv2
+                raw_img = cv2.imread(f.stored_path)
+                if raw_img is not None:
+                    _, raw_buf = cv2.imencode(".png", raw_img)
+                    return Response(content=raw_buf.tobytes(), media_type="image/png")
+            except Exception:
+                pass
+
+    # Cleaned preview (default): serve from Postgres preview_data
     if page_num == 1 and f.preview_data:
         try:
             import base64
@@ -1886,6 +2818,15 @@ def get_file_page_image(
     # 2. Render from disk if stored path exists
     if f.stored_path and os.path.exists(f.stored_path):
         try:
+            ext = os.path.splitext(f.stored_path)[1].lower()
+            if ext in (".tif", ".tiff"):
+                from PIL import Image, ImageSequence
+                with Image.open(f.stored_path) as pil_img:
+                    frames = list(ImageSequence.Iterator(pil_img))
+                    target_idx = max(0, min(len(frames) - 1, page_num - 1))
+                    buf = io.BytesIO()
+                    frames[target_idx].convert("RGB").save(buf, format="PNG")
+                    return Response(content=buf.getvalue(), media_type="image/png")
             png_bytes = render_page_to_png_bytes(f.stored_path, page_num=page_num, dpi=150)
             if page_num == 1 and not f.preview_data:
                 import base64

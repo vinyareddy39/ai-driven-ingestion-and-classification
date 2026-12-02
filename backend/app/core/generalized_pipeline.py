@@ -123,15 +123,30 @@ class GeneralizedDocumentPipeline:
         curr_conf = 0.0
 
         for p_num in range(1, extraction.page_count + 1):
+            p_text = extraction.pages_text.get(p_num, "")
             p_info = page_classifications[p_num]
             p_type = p_info["type"]
             p_conf = p_info["type_confidence"]
+
+            type_differs = (
+                curr_type is not None
+                and p_type != curr_type
+                and p_type not in ("unknown", "General document")
+                and curr_type not in ("unknown", "General document")
+                and p_conf >= 0.70
+                and curr_conf >= 0.70
+            )
+            restarted_num = False
+            if curr_type is not None and p_num > 1:
+                tl = p_text.lower()
+                if re.search(r"\bpage\s+1\s+(?:of|\/)\b", tl):
+                    restarted_num = True
 
             if curr_type is None:
                 curr_type = p_type
                 curr_start = p_num
                 curr_conf = p_conf
-            elif p_type != curr_type and p_type != "unknown" and curr_type != "unknown":
+            elif type_differs or restarted_num:
                 # Distinct document boundary detected
                 logical_documents.append({
                     "document_index": doc_idx,
@@ -208,11 +223,44 @@ class GeneralizedDocumentPipeline:
                     f"Field '{f.get('label') or 'detail'}' confidence ({f.get('confidence', 0):.2f}) is below threshold ({review_threshold:.2f})."
                 )
 
+        type_uncertain = False
+        type_explanation = classification.get("type_explanation") or classification.get("reason") or "General document."
+
+        # Check for gibberish / unreadable page
+        is_hard_to_read = any("This page is hard to read" in str(pc.get("condition", "")) for pc in extraction.page_conditions)
+        if is_hard_to_read:
+            doc_type = "Could not read"
+            type_explanation = "This page is hard to read"
+            review_reasons = ["This page is hard to read"]
+            checked_fields = []
+            extraction.fields = []
+            type_uncertain = True
+
+        # Requirement 8: When the type is not clear (match under 60%), show "Not sure of the type",
+        # show the two nearest choices, and send the file to review. Do not guess a single type on a low match.
+        elif type_conf < 0.60:
+            c1 = top_candidates[0]["type"] if len(top_candidates) > 0 else "General document"
+            c2 = top_candidates[1]["type"] if len(top_candidates) > 1 else "Document"
+            if c1 == c2 and len(top_candidates) > 2:
+                c2 = top_candidates[2]["type"]
+            if c1 not in ("General document", "Unknown", "unknown", ""):
+                doc_type = c1
+            else:
+                first_heading = next(
+                    (ln.strip() for ln in (extraction.full_text or "").splitlines() if 3 <= len(ln.strip()) <= 48 and not re.match(r"^[\d\W]+$", ln.strip())),
+                    "General document",
+                )
+                doc_type = first_heading.title() if len(first_heading.split()) <= 5 else "General document"
+            type_explanation = f"Low confidence match ({round(type_conf * 100)}%). Nearest choices: {c1}, {c2}."
+            review_reasons.append(f"Document type is uncertain. Nearest choices: {c1}, {c2}.")
+            type_uncertain = True
+
         # Completeness & Certainty Check: confidence must match completeness
-        min_type_conf = float(self.loader.taxonomy_metadata.get("minimum_confidence", 0.45))
-        type_uncertain = type_conf < min_type_conf or classification.get("needs_review", False)
-        if type_uncertain and "Document type is uncertain. Please verify classification." not in review_reasons:
-            review_reasons.append("Document type is uncertain. Please verify classification.")
+        min_type_conf = float(self.loader.taxonomy_metadata.get("minimum_confidence", 0.60))
+        if (type_conf < min_type_conf or classification.get("needs_review", False)) and not is_hard_to_read and type_conf >= 0.60:
+            type_uncertain = True
+            if "Document type is uncertain. Please verify classification." not in review_reasons:
+                review_reasons.append("Document type is uncertain. Please verify classification.")
 
         # Check for uncaptured totals / amounts in financial or transactional documents
         text_lower = (extraction.full_text or "").lower()
@@ -231,7 +279,6 @@ class GeneralizedDocumentPipeline:
             has_uncaptured_items = True
             review_reasons.append("Main details or table items were not captured.")
 
-        type_explanation = classification.get("type_explanation") or classification.get("reason") or "General document."
         if doc_type == "unknown":
             doc_type = "General document"
 

@@ -48,6 +48,13 @@ export interface FieldItem {
   masked_value?: string;
   is_unlabelled?: boolean;
   is_edited?: boolean;
+  is_personal?: boolean;
+  added_by_user?: boolean;
+  added_by_app?: boolean;
+  override_id?: string | null;
+  review?: boolean;
+  check_reason?: string | null;
+  ocr_alternative?: string | null;
 }
 
 export interface RegionItem {
@@ -85,6 +92,12 @@ export interface FileItem {
   id: string;
   name: string;
   relative_path?: string;
+  page_count?: number;
+  personal_count?: number;
+  failed_pages?: number[];
+  remaining_pages?: number[];
+  page_limit_notice?: string | null;
+  taking_longer?: boolean;
   type: string;
   cond: string;
   dup?: string;
@@ -111,7 +124,52 @@ export interface BatchItem {
   failed_count: number;
   progress_pct: number;
   corrections_count: number;
+  personal_file_count?: number;
   files: FileItem[];
+}
+
+export interface PersonalDetailItem {
+  id?: string;
+  override_id?: string | null;
+  label?: string;
+  type: string;
+  value: string;
+  masked_value: string;
+  is_sensitive: boolean;
+  category?: string;
+  personal_category?: string;
+  person_group?: string | null;
+  page: number;
+  confidence: number;
+  review?: boolean;
+  check_reason?: string | null;
+  ocr_alternative?: string | null;
+  added_by_user?: boolean;
+  added_by_app?: boolean;
+  is_personal?: boolean;
+}
+
+export interface FilePersonalDetails {
+  file_id: string;
+  file_name: string;
+  doc_type: string;
+  items: PersonalDetailItem[];
+  none_found: boolean;
+}
+
+export interface BatchPersonalDetailsResponse {
+  batch_id: string;
+  files_with_personal_count?: number;
+  files: FilePersonalDetails[];
+}
+
+async function parseJsonSafe(res: Response, fallbackMsg: string): Promise<any> {
+  const ct = res.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) {
+    const text = await res.text().catch(() => '');
+    throw new Error(res.status >= 500 ? `Server unavailable (${res.status}). Please retry in a moment.` : (text || fallbackMsg));
+  }
+  return await res.json();
 }
 
 export const api = {
@@ -121,7 +179,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name, email, password: pw }),
     });
-    const data = await res.json();
+    const data = await parseJsonSafe(res, 'Registration failed');
     if (!res.ok) throw new Error(data.detail || 'Registration failed');
     return data;
   },
@@ -132,7 +190,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password: pw }),
     });
-    const data = await res.json();
+    const data = await parseJsonSafe(res, 'Login failed');
     if (!res.ok) throw new Error(data.detail || 'Login failed');
     if (data.token) localStorage.setItem('token', data.token);
     return data;
@@ -238,18 +296,18 @@ export const api = {
 
   async listBatches(): Promise<any[]> {
     const res = await fetch(`${API_BASE}/batches`, { headers: getAuthHeader() });
-    if (!res.ok) throw new Error('Failed to load past batches');
+    if (res.status === 404) return [];
+    if (!res.ok) throw new Error(`Failed to load past batches (${res.status})`);
     return res.json();
   },
 
   async getBatch(id: string): Promise<BatchItem> {
     const res = await fetch(`${API_BASE}/batches/${id}`, { headers: getAuthHeader() });
-    if (res.status === 404) {
-      const err: any = new Error('Batch not found (404)');
-      err.status = 404;
+    if (!res.ok) {
+      const err: any = new Error(res.status === 404 ? 'Batch not found (404)' : `Failed to fetch batch (${res.status})`);
+      err.status = res.status;
       throw err;
     }
-    if (!res.ok) throw new Error(`Failed to fetch batch (${res.status})`);
     return res.json();
   },
 
@@ -258,6 +316,7 @@ export const api = {
       method: 'DELETE',
       headers: getAuthHeader(),
     });
+    if (res.status === 404) return { deleted: true };
     if (!res.ok) throw new Error('Failed to delete batch');
     return res.json();
   },
@@ -357,9 +416,9 @@ export const api = {
     return data;
   },
 
-  getPageImageUrl(fileId: string, pageNum: number = 1): string {
+  getPageImageUrl(fileId: string, pageNum: number = 1, view: string = 'cleaned'): string {
     const token = localStorage.getItem('token') || '';
-    return `${API_BASE}/files/${fileId}/page/${pageNum}?token=${encodeURIComponent(token)}`;
+    return `${API_BASE}/files/${fileId}/page/${pageNum}?view=${encodeURIComponent(view)}&token=${encodeURIComponent(token)}`;
   },
 
   getDownloadUrl(batchId: string): string {
@@ -448,6 +507,71 @@ export const api = {
     });
     if (!res.ok) throw new Error('Failed to export account data');
     return await res.blob();
+  },
+
+  async getBatchPersonalDetails(batchId: string): Promise<BatchPersonalDetailsResponse> {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/personal-details`, {
+      headers: getAuthHeader(),
+    });
+    if (!res.ok) throw new Error('Failed to load personal details');
+    return await res.json();
+  },
+
+  async markPersonalDetail(fileId: string, label: string, value: string, isPersonal: boolean, category = 'Other') {
+    const res = await fetch(`${API_BASE}/files/${fileId}/personal-details/mark`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label, value, is_personal: isPersonal, category }),
+    });
+    if (!res.ok) throw new Error('Failed to update personal detail');
+    return await res.json();
+  },
+
+  async addPersonalDetail(fileId: string, label: string, value: string, category = 'Other') {
+    const res = await fetch(`${API_BASE}/files/${fileId}/personal-details/add`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label, value, category }),
+    });
+    if (!res.ok) throw new Error('Failed to add personal detail');
+    return await res.json();
+  },
+
+  async editPersonalDetail(fileId: string, overrideId: string, label: string, value: string, category = 'Other') {
+    const res = await fetch(`${API_BASE}/files/${fileId}/personal-details/${overrideId}`, {
+      method: 'PUT',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label, value, category }),
+    });
+    if (!res.ok) throw new Error('Failed to edit personal detail');
+    return await res.json();
+  },
+
+  async deletePersonalDetail(fileId: string, overrideId: string) {
+    const res = await fetch(`${API_BASE}/files/${fileId}/personal-details/${overrideId}`, {
+      method: 'DELETE',
+      headers: getAuthHeader(),
+    });
+    if (!res.ok) throw new Error('Failed to delete personal detail');
+    return await res.json();
+  },
+
+  async retryFailedPages(fileId: string) {
+    const res = await fetch(`${API_BASE}/files/${fileId}/retry-pages`, {
+      method: 'POST',
+      headers: getAuthHeader(),
+    });
+    if (!res.ok) throw new Error('Failed to retry failed pages');
+    return await res.json();
+  },
+
+  async readRemainingPages(fileId: string) {
+    const res = await fetch(`${API_BASE}/files/${fileId}/read-remaining`, {
+      method: 'POST',
+      headers: getAuthHeader(),
+    });
+    if (!res.ok) throw new Error('Failed to read remaining pages');
+    return await res.json();
   },
 };
 

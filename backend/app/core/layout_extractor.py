@@ -137,7 +137,16 @@ class LayoutAwareExtractor:
             return self._extract_from_pdf(file_path)
         elif ext in [".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp"]:
             return self._extract_from_image(file_path)
+        elif ext in [".docx", ".doc"]:
+            return self._extract_from_docx(file_path)
         else:
+            try:
+                with open(file_path, "rb") as bf:
+                    hdr = bf.read(4)
+                if hdr == b"PK\x03\x04":
+                    return self._extract_from_docx(file_path)
+            except Exception:
+                pass
             return self._extract_from_text_file(file_path)
 
     # -------------------------------------------------------------------------
@@ -265,6 +274,51 @@ class LayoutAwareExtractor:
         if not os.path.exists(img_path) or os.path.getsize(img_path) == 0:
             raise EmptyFileException("This file is empty.")
 
+        # Handle multi-page TIFFs page by page
+        ext = os.path.splitext(img_path)[1].lower()
+        if ext in (".tif", ".tiff"):
+            try:
+                from PIL import Image, ImageSequence
+                with Image.open(img_path) as pil_img:
+                    n_frames = getattr(pil_img, "n_frames", 1)
+                    if n_frames > 1:
+                        all_blocks = []
+                        page_conditions = []
+                        page_dims = {}
+                        all_regions = []
+                        first_preview = None
+                        trocr = self._get_trocr_engine()
+                        for f_idx, frame in enumerate(ImageSequence.Iterator(pil_img), start=1):
+                            rgb = frame.convert("RGB")
+                            arr_bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+                            prep_img, quality = preprocess_image(arr_bgr)
+                            page_conditions.append({
+                                "page": f_idx,
+                                "condition": quality["condition"],
+                                "orientation_degrees": quality["orientation_degrees"],
+                                "skew_angle": quality["skew_angle"],
+                                "denoised": quality["denoised"],
+                                "blur_score": quality["blur_score"],
+                                "noise_level": quality["noise_level"],
+                                "confidence_penalty": quality["confidence_penalty"],
+                            })
+                            _, png_buf = cv2.imencode(".png", prep_img)
+                            if first_preview is None:
+                                first_preview = png_buf.tobytes()
+                            ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=f"{os.path.basename(img_path)}#p{f_idx}")
+                            page_dims[f_idx] = (float(prep_img.shape[1]), float(prep_img.shape[0]))
+                            p_blocks = self._parse_ocr_into_blocks(ocr_res, f_idx, prep_img.shape[0], quality["confidence_penalty"])
+                            all_blocks.extend(p_blocks)
+                            all_regions.extend(self.structure_analyzer.analyze_page_structures(
+                                page_num=f_idx, blocks=p_blocks, pw=float(prep_img.shape[1]), ph=float(prep_img.shape[0]),
+                                doc_page=None, page_img=prep_img,
+                            ))
+                        out = self._build_extraction_output(all_blocks, False, n_frames, page_conditions, page_dims, all_regions)
+                        out.preview_bytes = first_preview
+                        return out
+            except Exception as te:
+                logger.debug(f"Multi-page TIFF check fallback to single-frame: {te}")
+
         img_bgr = cv2.imread(img_path)
         if img_bgr is None:
             try:
@@ -294,8 +348,40 @@ class LayoutAwareExtractor:
         trocr = self._get_trocr_engine()
         ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=os.path.basename(img_path))
         penalty = quality["confidence_penalty"]
-        page_blocks = self._parse_ocr_into_blocks(ocr_res, 1, prep_img.shape[0], penalty)
         page_dims = {1: (float(prep_img.shape[1]), float(prep_img.shape[0]))}
+
+        # Check if the OCR read is mostly gibberish
+        all_words = getattr(ocr_res, "bounding_boxes", []) or []
+        if all_words:
+            valid_word_count = 0
+            junk_count = 0
+            for w in all_words:
+                txt = getattr(w, "text", "").strip()
+                if not txt:
+                    continue
+                alnum_chars = sum(1 for ch in txt if ch.isalnum())
+                if alnum_chars >= 2 and len(txt) >= 2:
+                    has_vowel_or_num = any(ch in "aeiouy0123456789" for ch in txt.lower())
+                    if has_vowel_or_num and getattr(w, "confidence", 1.0) >= 0.30:
+                        valid_word_count += 1
+                    else:
+                        junk_count += 1
+                else:
+                    junk_count += 1
+
+            total_tokens = valid_word_count + junk_count
+            if total_tokens >= 8 and (valid_word_count / max(1, total_tokens)) < 0.25:
+                logger.warning(f"Gibberish detected on image: valid={valid_word_count}, junk={junk_count}")
+                page_condition["condition"] = "This page is hard to read"
+                out = self._build_extraction_output([], False, 1, [page_condition], page_dims, [])
+                out.preview_bytes = png_buf.tobytes()
+                out.fields = []
+                out.table_rows = []
+                out.tables = []
+                out.full_text = ""
+                return out
+
+        page_blocks = self._parse_ocr_into_blocks(ocr_res, 1, prep_img.shape[0], penalty)
         img_regions = self.structure_analyzer.analyze_page_structures(
             page_num=1,
             blocks=page_blocks,
@@ -308,12 +394,133 @@ class LayoutAwareExtractor:
         out.preview_bytes = png_buf.tobytes()
         return out
 
+    def _extract_from_docx(self, docx_path: str) -> ExtractionOutput:
+        """Parse Word-processor (.docx) file with a real document reader: paragraphs, tables, headers.
+        Never read raw binary or archive paths as text."""
+        if not os.path.exists(docx_path) or os.path.getsize(docx_path) == 0:
+            raise EmptyFileException("This file is empty.")
+
+        try:
+            import docx
+            doc = docx.Document(docx_path)
+        except Exception as e:
+            logger.warning(f"Could not open docx file {docx_path}: {e}")
+            raise DamagedFileException(f"Could not open this file: {e}")
+
+        page_blocks: List[LayoutBlock] = []
+        y_cursor = 40.0
+        reading_idx = 1
+        page_num = 1
+        pw, ph = 600.0, 850.0
+
+        for p in doc.paragraphs:
+            txt = p.text.strip()
+            if not txt:
+                y_cursor += 12.0
+                continue
+            
+            style_name = p.style.name.lower() if p.style else ""
+            is_heading = "heading" in style_name or "title" in style_name
+            font_size = 14.0 if is_heading else 10.0
+            role = "headline" if is_heading else ("form_row" if ":" in txt else "paragraph")
+            
+            span = LayoutSpan(
+                text=txt,
+                bbox=(40.0, y_cursor, 560.0, y_cursor + (font_size * 1.3)),
+                font_size=font_size,
+                is_bold=is_heading or any(r.bold for r in p.runs),
+                is_italic=any(r.italic for r in p.runs),
+                font_name="Calibri",
+                confidence=self.embedded_conf,
+                page=page_num,
+            )
+            layout_line = LayoutLine([span], txt, span.bbox, font_size, self.embedded_conf, page_num, y_cursor + (font_size * 0.65))
+            page_blocks.append(LayoutBlock(
+                lines=[layout_line],
+                text=txt,
+                bbox=span.bbox,
+                font_size=font_size,
+                style="bold" if is_heading else "regular",
+                reading_order=reading_idx,
+                block_role=role,
+                page=page_num,
+                confidence=self.embedded_conf,
+            ))
+            reading_idx += 1
+            y_cursor += (font_size * 1.5) + 6.0
+
+        for tbl in doc.tables:
+            y_cursor += 15.0
+            for r_idx, row in enumerate(tbl.rows):
+                row_cells_txt = [c.text.strip() for c in row.cells]
+                row_str = " | ".join(row_cells_txt)
+                if not any(row_cells_txt):
+                    continue
+                is_hdr = (r_idx == 0)
+                font_size = 10.0
+                span = LayoutSpan(
+                    text=row_str,
+                    bbox=(40.0, y_cursor, 560.0, y_cursor + 16.0),
+                    font_size=font_size,
+                    is_bold=is_hdr,
+                    is_italic=False,
+                    font_name="Calibri",
+                    confidence=self.embedded_conf,
+                    page=page_num,
+                )
+                layout_line = LayoutLine([span], row_str, span.bbox, font_size, self.embedded_conf, page_num, y_cursor + 8.0)
+                page_blocks.append(LayoutBlock(
+                    lines=[layout_line],
+                    text=row_str,
+                    bbox=span.bbox,
+                    font_size=font_size,
+                    style="bold" if is_hdr else "regular",
+                    reading_order=reading_idx,
+                    block_role="table",
+                    page=page_num,
+                    confidence=self.embedded_conf,
+                ))
+                reading_idx += 1
+                y_cursor += 20.0
+
+        total_h = max(ph, y_cursor + 60.0)
+        page_dims = {page_num: (pw, total_h)}
+        page_condition = {
+            "page": page_num,
+            "condition": "clean (word document)",
+            "orientation_degrees": 0,
+            "skew_angle": 0.0,
+            "denoised": False,
+            "blur_score": 100.0,
+            "noise_level": 0,
+            "confidence_penalty": 0.0,
+        }
+        regs = self.structure_analyzer.analyze_page_structures(
+            page_num=page_num,
+            blocks=page_blocks,
+            pw=pw,
+            ph=total_h,
+        )
+        out = self._build_extraction_output(page_blocks, True, 1, [page_condition], page_dims, regs)
+        try:
+            from app.workers.vision_pipeline import render_docx_to_png_bytes
+            out.preview_bytes = render_docx_to_png_bytes(docx_path)
+        except Exception as pe:
+            logger.warning(f"Could not render docx preview: {pe}")
+        return out
+
     def _extract_from_text_file(self, txt_path: str) -> ExtractionOutput:
         try:
-            with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
+            with open(txt_path, "rb") as f:
+                raw_bytes = f.read()
         except Exception:
-            content = ""
+            raw_bytes = b""
+
+        if b"\x00" in raw_bytes[:1024] or raw_bytes.startswith(b"PK\x03\x04"):
+            logger.warning(f"Binary container detected in text reader: {txt_path}")
+            raise DamagedFileException("Could not open this file")
+
+        content = raw_bytes.decode("utf-8", errors="ignore")
 
         page_blocks: List[LayoutBlock] = []
         for idx, line in enumerate(content.splitlines()):
@@ -1091,29 +1298,67 @@ class LayoutAwareExtractor:
 
         return tables, table_lines_text, compat_table_rows
 
-    def _extract_same_line_pair(self, line: LayoutLine, pw: float, ph: float) -> Optional[Tuple[str, str, float, List[float], str]]:
-        """Pair a line only when it genuinely has a label and value: a colon or two aligned columns."""
+    def _extract_same_line_pairs(self, line: LayoutLine, pw: float, ph: float) -> List[Tuple[str, str, float, List[float], str]]:
+        """Pair a line when it genuinely has one or more label: value pairs on the same line,
+        or two aligned columns. Handles multiple pairs per line and blank fill-in lines."""
         text = line.text.strip()
         if not text:
-            return None
+            return []
 
         lowest_conf = min(s.confidence for s in line.spans) if line.spans else getattr(line, 'confidence', 0.95)
+        bbox = self._normalize_bbox(line.bbox, pw, ph)
 
-        # 1. Colon separator: "Label: Value"
+        # 1. Multiple or single colon pairs on one line: e.g. "Label1: Val1   Label2: Val2" or "Name: ____  Date: 2026-11-20"
         # Never split on plain spaces, dashes, or list numbers!
-        colon_match = re.search(r":\s+", text)
-        if colon_match:
-            before = text[:colon_match.start()].strip()
-            after = text[colon_match.end():].strip()
-            # Ignore if before looks like URL or time (e.g. 10:30)
-            is_url = before.lower().endswith(("http", "https"))
-            is_time = bool(re.search(r"\b\d{1,2}$", before) and re.search(r"^\d{2}\b", after))
-            if not is_url and not is_time and before and after:
-                lbl_words = before.split()
-                # A label is 1 to 8 words
-                if 1 <= len(lbl_words) <= 8:
-                    bbox = self._normalize_bbox(line.bbox, pw, ph)
-                    return (before, after, lowest_conf, bbox, text)
+        matches = list(re.finditer(r'(?:^|[\s|,;]+)(?P<label>[A-Za-z0-9#\s/&.\'()-]{1,40}):\s*', text))
+        valid_matches = []
+        for idx, m in enumerate(matches):
+            lbl_cand = m.group('label').strip().strip('|,; ')
+            # Filter URLs
+            if lbl_cand.lower() in ['http', 'https']:
+                continue
+            # Filter times like 10:30
+            if re.search(r'\b\d{1,2}$', lbl_cand):
+                val_start = m.end()
+                if re.match(r'^\d{2}\b', text[val_start:]):
+                    continue
+            valid_matches.append((m, lbl_cand))
+
+        if valid_matches:
+            results = []
+            for idx, (m, lbl) in enumerate(valid_matches):
+                val_start = m.end()
+                if idx + 1 < len(valid_matches):
+                    val_end = valid_matches[idx + 1][0].start()
+                    val_raw = text[val_start:val_end].strip()
+                else:
+                    val_raw = text[val_start:].strip()
+
+                val_clean = val_raw.strip('|,; ')
+                # If value is composed entirely of underscores, dots, or dashes, it is a blank fill-in line!
+                # Report a blank line as empty rather than merging it into the next value.
+                if re.match(r'^[_.\-—–\s]+$', val_clean) or not val_clean:
+                    val_final = ""
+                else:
+                    val_final = val_clean
+
+                # Check for signature keywords:
+                # "A signature line that is blank must be reported as 'Signature missing'."
+                lbl_low = lbl.lower()
+                is_sig = any(k in lbl_low for k in ["signature", "signed by", "sign here", "signatory", "authorized signature"])
+                if is_sig:
+                    if not val_final:
+                        val_final = "Signature missing"
+
+                lbl = lbl.rstrip(":").strip()
+                if lbl and (val_final != "" or is_sig or len(valid_matches) > 1):
+                    clean_lbl = lbl.strip(" :.-")
+                    clean_val = val_final.strip(" :.-") if val_final != "Signature missing" else val_final
+                    if clean_lbl:
+                        results.append((clean_lbl, clean_val, lowest_conf, bbox, text))
+
+            if results:
+                return results
 
         # 2. Spans separated by genuine wide horizontal column gap (>= 35.0 pt)
         if len(line.spans) >= 2:
@@ -1129,10 +1374,12 @@ class LayoutAwareExtractor:
                 left_txt = " ".join(s.text for s in line.spans[:split_idx + 1]).strip().rstrip(":")
                 right_txt = " ".join(s.text for s in line.spans[split_idx + 1:]).strip()
                 if left_txt and right_txt and 1 <= len(left_txt.split()) <= 5:
-                    bbox = self._normalize_bbox(line.bbox, pw, ph)
-                    return (left_txt, right_txt, lowest_conf, bbox, text)
+                    clean_l = left_txt.strip(" :.-")
+                    clean_r = right_txt.strip(" :.-")
+                    if clean_l and clean_r:
+                        return [(clean_l, clean_r, lowest_conf, bbox, text)]
 
-        return None
+        return []
 
     def _build_extraction_output(
         self,
@@ -1386,28 +1633,37 @@ class LayoutAwareExtractor:
                     continue
 
                 # Check C: Genuine Label-Value Pair (Colon or Aligned Table Columns)
-                pair = self._extract_same_line_pair(line, pw, ph)
-                if pair:
-                    p_lbl, p_val, p_conf, p_bbox, p_grounding = pair
-                    fields.append(self._create_detail_dict(
-                        label=p_lbl,
-                        value=p_val,
-                        value_confidence=p_conf,
-                        label_confidence=0.98,
-                        page=line.page,
-                        bbox=p_bbox,
-                        source="document",
-                        reason="Label and value pair on same line",
-                        structure_type="label_value_pair",
-                        structure_group="fields",
-                        structure_confidence=0.98,
-                        section=current_section,
-                        reading_order=order_counter,
-                        hint="",
-                        grounding_text=p_grounding,
-                    ))
+                pairs = self._extract_same_line_pairs(line, pw, ph)
+                if pairs:
+                    for p_lbl, p_val, p_conf, p_bbox, p_grounding in pairs:
+                        is_sig = any(k in p_lbl.lower() for k in ["signature", "signed by", "sign here", "signatory"])
+                        is_inferred = is_sig and p_val != "Signature missing"
+                        reason_txt = "Label and value pair on same line"
+                        if is_sig and p_val == "Signature missing":
+                            reason_txt = "Signature line is blank on document"
+                        elif is_inferred:
+                            reason_txt = "Inferred from printed name; no ink or digital signature verified"
+
+                        fields.append(self._create_detail_dict(
+                            label=p_lbl,
+                            value=p_val,
+                            value_confidence=p_conf,
+                            label_confidence=0.98,
+                            page=line.page,
+                            bbox=p_bbox,
+                            source="document",
+                            reason=reason_txt,
+                            structure_type="label_value_pair",
+                            structure_group="fields",
+                            structure_confidence=0.98,
+                            section=current_section,
+                            reading_order=order_counter,
+                            hint="",
+                            grounding_text=p_grounding,
+                            is_inferred=is_inferred,
+                        ))
+                        order_counter += 1
                     extracted_groundings.add(line_clean)
-                    order_counter += 1
                     continue
 
                 # Check D: Sign-off / Closing lines (Requirement 3: Never company name)
@@ -1654,12 +1910,27 @@ class LayoutAwareExtractor:
                     sig_kind = r.metadata.get("kind", "signature").title()
                     signer = r.metadata.get("printed_signer")
                     s_date = r.metadata.get("signature_date")
-                    if signer and s_date:
-                        sig_val = f"{sig_kind} present (Signed by: {signer}, Date: {s_date})"
+                    status = r.metadata.get("status", "unknown")
+                    is_digital = r.metadata.get("is_digital", False)
+                    has_stroke = r.metadata.get("has_stroke", False)
+
+                    if status == "missing" or (not signer and not is_digital and not has_stroke):
+                        sig_val = "Signature missing"
+                        is_inf = False
+                        reas = f"{sig_kind} line is blank on document"
+                    elif is_digital or has_stroke:
+                        sig_val = f"{sig_kind} verified" + (f" ({signer})" if signer else "")
+                        is_inf = False
+                        reas = f"{sig_kind} verified via signature data"
                     elif signer:
-                        sig_val = f"{sig_kind} present (Signed by: {signer})"
+                        sig_val = signer
+                        is_inf = True
+                        reas = f"Inferred from printed name; no ink or digital signature verified"
                     else:
-                        sig_val = f"{sig_kind} present"
+                        sig_val = "Signature missing"
+                        is_inf = False
+                        reas = f"{sig_kind} line is blank on document"
+
                     fields.append(self._create_detail_dict(
                         label=sig_kind,
                         value=sig_val,
@@ -1668,7 +1939,7 @@ class LayoutAwareExtractor:
                         page=p_num,
                         bbox=r.bbox,
                         source="document",
-                        reason=f"{sig_kind} verified on document",
+                        reason=reas,
                         structure_type="signature_stamp",
                         structure_group="signatures_and_stamps",
                         structure_confidence=0.95,
@@ -1677,6 +1948,7 @@ class LayoutAwareExtractor:
                         reading_order=order_counter,
                         hint="",
                         grounding_text=r.text,
+                        is_inferred=is_inf,
                     ))
                     order_counter += 1
 
@@ -1839,6 +2111,7 @@ class LayoutAwareExtractor:
         region_id: Optional[str] = None,
         section: str = "",
         reading_order: int = 0,
+        is_inferred: bool = False,
     ) -> Dict[str, Any]:
         has_label = bool(label and label.strip())
         v_conf = round(float(value_confidence), 4)
@@ -1891,6 +2164,7 @@ class LayoutAwareExtractor:
             },
             "is_promoted": True,
             "in_more_details": False,
+            "is_inferred": is_inferred,
         }
 
     # -------------------------------------------------------------------------
