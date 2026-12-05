@@ -18,7 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY backend/requirements.txt .
+ARG REQUIREMENTS_FILE=backend/requirements-render.txt
+COPY ${REQUIREMENTS_FILE} requirements.txt
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 # Download spaCy model for PII Presidio
