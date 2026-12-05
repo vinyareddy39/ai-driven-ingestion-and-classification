@@ -437,4 +437,8 @@ class GeneralizedDocumentPipeline:
             "title_block": extraction.title_block.get("text") if extraction.title_block else None,
             "dates": [d["date"] for d in extraction.dates],
             "preview_bytes": extraction.preview_bytes,
+            "ocr_provider": getattr(extraction, "ocr_provider", "pymupdf_digital"),
+            "fallback_triggered": bool(getattr(extraction, "fallback_triggered", False)),
+            "provider_outputs": getattr(extraction, "provider_outputs", {}),
+            "ocr_result": getattr(extraction, "ocr_result", None),
         }

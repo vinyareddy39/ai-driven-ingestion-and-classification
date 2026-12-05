@@ -353,7 +353,18 @@ def _parse_single_pass_json(raw_text: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _external_ai_allowed() -> bool:
+    try:
+        from app.core.settings import get_app_settings
+
+        return bool(getattr(get_app_settings(), "ENABLE_EXTERNAL_AI", False))
+    except Exception:
+        return os.getenv("ENABLE_EXTERNAL_AI", "false").strip().lower() in ("1", "true", "yes")
+
+
 def _call_groq_json(doc_prompt: str) -> Optional[Dict[str, Any]]:
+    if not _external_ai_allowed():
+        return None
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
         return None
@@ -394,6 +405,8 @@ def _call_groq_json(doc_prompt: str) -> Optional[Dict[str, Any]]:
 
 
 def _call_gemini_json(doc_prompt: str, page_images: List[Tuple[int, str, str]]) -> Optional[Dict[str, Any]]:
+    if not _external_ai_allowed():
+        return None
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
@@ -878,7 +891,8 @@ def _extract_single_page_unit(
     """Process one page with 1 automatic retry."""
     doc_prompt = _build_document_prompt({pnum: clean_page_text})
     total_len = len((orig_page_text or "").strip())
-    page_images = _render_page_images_b64(stored_path, page_nums=[pnum]) if (stored_path and total_len < 120) else []
+    ext_ai = _external_ai_allowed()
+    page_images = _render_page_images_b64(stored_path, page_nums=[pnum]) if (ext_ai and stored_path and total_len < 120) else []
 
     last_err = None
     for attempt in range(2):
@@ -891,7 +905,7 @@ def _extract_single_page_unit(
             else:
                 raw = _call_groq_json(doc_prompt)
                 if raw is None:
-                    if not page_images and stored_path:
+                    if ext_ai and not page_images and stored_path:
                         page_images = _render_page_images_b64(stored_path, page_nums=[pnum])
                     raw = _call_gemini_json(doc_prompt, page_images)
             if raw is not None:
@@ -915,6 +929,8 @@ def _extract_single_page_unit(
                 }
         except Exception as e:
             last_err = str(e)
+    if not ext_ai and last_err is None:
+        return {"ok": True, "page": pnum, "document_type": None, "fields": [], "tables": []}
     return {"ok": False, "page": pnum, "error": last_err or "Page extraction failed", "fields": [], "tables": []}
 
 
@@ -1166,6 +1182,8 @@ def _call_gemini_verify_values(
     page_images: List[Tuple[int, str, str]],
 ) -> Optional[List[Dict[str, Any]]]:
     """Re-read personal values directly from page images using Vision (not OCR text)."""
+    if not _external_ai_allowed():
+        return None
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or not personal_items or not page_images:
         return None

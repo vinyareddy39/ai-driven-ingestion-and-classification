@@ -36,6 +36,40 @@ from app.core.comprehensive_extractor import (
 logger = logging.getLogger(__name__)
 
 
+def split_tall_image_into_pages(img_bgr: np.ndarray) -> List[np.ndarray]:
+    """Split a tall vertically stacked multi-page image into page-sized slices along whitespace gutters."""
+    if img_bgr is None or img_bgr.size == 0:
+        return []
+    h, w = img_bgr.shape[:2]
+    if w <= 0 or h < int(w * 2.2) or h < 2200:
+        return [img_bgr]
+
+    target_page_h = max(900, int(round(w * 1.414)))
+    if h <= int(target_page_h * 1.35):
+        return [img_bgr]
+
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if len(img_bgr.shape) == 3 else img_bgr
+    cuts = [0]
+    cur_y = 0
+    margin = max(60, int(target_page_h * 0.15))
+    while cur_y + int(target_page_h * 1.35) < h:
+        ideal_y = cur_y + target_page_h
+        y_lo = max(cur_y + 300, ideal_y - margin)
+        y_hi = min(h - 300, ideal_y + margin)
+        if y_hi > y_lo:
+            row_means = gray[y_lo:y_hi, :].mean(axis=1)
+            best_offset = int(np.argmax(row_means))
+            cut_y = y_lo + best_offset
+        else:
+            cut_y = ideal_y
+        cuts.append(cut_y)
+        cur_y = cut_y
+    cuts.append(h)
+
+    slices = [img_bgr[cuts[i]:cuts[i + 1], :] for i in range(len(cuts) - 1) if cuts[i + 1] - cuts[i] >= 100]
+    return slices if len(slices) > 1 else [img_bgr]
+
+
 @dataclass
 class LayoutSpan:
     text: str
@@ -95,6 +129,10 @@ class ExtractionOutput:
     key_details: List[Dict[str, Any]] = field(default_factory=list)
     more_details: List[Dict[str, Any]] = field(default_factory=list)
     preview_bytes: Optional[bytes] = None
+    ocr_provider: str = "pymupdf_digital"
+    fallback_triggered: bool = False
+    provider_outputs: Dict[str, Any] = field(default_factory=dict)
+    ocr_result: Optional[Any] = None
 
 
 DATE_REGEX = re.compile(
@@ -125,6 +163,9 @@ class LayoutAwareExtractor:
         self.structure_analyzer = PageStructureAnalyzer(self.loader)
         self._ocr_engine = None
 
+    _file_cache: Dict[str, ExtractionOutput] = {}
+    _file_cache_lock = __import__("threading").Lock()
+
     def _get_trocr_engine(self):
         if self._ocr_engine is None:
             from app.adapters.ocr import get_ocr_engine
@@ -132,35 +173,61 @@ class LayoutAwareExtractor:
         return self._ocr_engine
 
     def extract_from_file(self, file_path: str) -> ExtractionOutput:
+        import hashlib
+
+        file_sha: Optional[str] = None
+        try:
+            if os.path.exists(file_path) and 0 < os.path.getsize(file_path) <= 10 * 1024 * 1024:
+                h = hashlib.sha256()
+                with open(file_path, "rb") as hf:
+                    for chunk in iter(lambda: hf.read(1024 * 1024), b""):
+                        h.update(chunk)
+                file_sha = h.hexdigest()
+                with self._file_cache_lock:
+                    cached = self._file_cache.get(file_sha)
+                    if cached is not None:
+                        return cached
+        except Exception:
+            file_sha = None
+
         ext = os.path.splitext(file_path)[1].lower()
         if ext == ".pdf":
-            return self._extract_from_pdf(file_path)
+            out = self._extract_from_pdf(file_path)
         elif ext in [".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp"]:
-            return self._extract_from_image(file_path)
+            out = self._extract_from_image(file_path)
         elif ext in [".docx", ".doc"]:
-            return self._extract_from_docx(file_path)
+            out = self._extract_from_docx(file_path)
+        elif ext in [".xlsx", ".xlsm"]:
+            out = self._extract_from_xlsx(file_path)
+        elif ext == ".csv":
+            out = self._extract_from_csv(file_path)
         else:
             try:
                 with open(file_path, "rb") as bf:
                     hdr = bf.read(4)
                 if hdr == b"PK\x03\x04":
-                    return self._extract_from_docx(file_path)
+                    out = self._extract_from_docx(file_path)
+                else:
+                    out = self._extract_from_text_file(file_path)
             except Exception:
-                pass
-            return self._extract_from_text_file(file_path)
+                out = self._extract_from_text_file(file_path)
+
+        if file_sha and out.full_text.strip():
+            with self._file_cache_lock:
+                if len(self._file_cache) >= 128:
+                    self._file_cache.pop(next(iter(self._file_cache)))
+                self._file_cache[file_sha] = out
+        return out
 
     # -------------------------------------------------------------------------
     # 1. Universal Document Reading
     # -------------------------------------------------------------------------
     def _extract_from_pdf(self, pdf_path: str) -> ExtractionOutput:
-        with open(pdf_path, "rb") as f:
-            pdf_bytes = f.read()
-
-        if len(pdf_bytes) == 0:
+        if not os.path.exists(pdf_path) or os.path.getsize(pdf_path) == 0:
             raise EmptyFileException("This file is empty.")
 
         try:
-            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+            doc = fitz.open(pdf_path)
         except Exception as e:
             raise DamagedFileException(f"Corrupt or damaged PDF: {e}")
 
@@ -172,6 +239,9 @@ class LayoutAwareExtractor:
         page_conditions: List[Dict[str, Any]] = []
         page_dims: Dict[int, Tuple[float, float]] = {}
         is_digital_overall = True
+        pdf_providers: List[str] = []
+        pdf_fallback = False
+        pdf_provider_outputs: Dict[str, Any] = {}
 
         for page_idx in range(page_count):
             page = doc[page_idx]
@@ -221,8 +291,31 @@ class LayoutAwareExtractor:
                 })
 
                 _, png_buf = cv2.imencode(".png", prep_img)
-                trocr = self._get_trocr_engine()
-                ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=f"page_{page_num}.png")
+                ocr_res = None
+                try:
+                    from app.core.ocr.paddle_provider import PaddleOCRProvider
+
+                    paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({page_num: prep_img})
+                    if paddle_res.full_text.strip():
+                        ocr_res = paddle_res
+                except Exception as p_err:
+                    logger.debug(f"PaddleOCR skipped on PDF page {page_num}: {p_err}")
+
+                if ocr_res is None:
+                    trocr = self._get_trocr_engine()
+                    ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=f"page_{page_num}.png")
+
+                try:
+                    from app.core.ocr.ocr_router import get_ocr_router
+
+                    routed = get_ocr_router().enhance_if_needed(ocr_res, {page_num: prep_img})
+                    ocr_res = routed["selected"]
+                    if routed["fallback_triggered"]:
+                        pdf_fallback = True
+                    pdf_providers.append(routed["ocr_provider"])
+                    pdf_provider_outputs.update(routed["provider_outputs"])
+                except Exception as router_err:
+                    logger.warning(f"OCR router skipped on PDF page {page_num}: {router_err}")
                 penalty = quality["confidence_penalty"]
                 page_blocks = self._parse_ocr_into_blocks(ocr_res, page_num, prep_img.shape[0], penalty)
                 all_blocks.extend(page_blocks)
@@ -268,56 +361,103 @@ class LayoutAwareExtractor:
             all_regions.extend(p_regs)
 
         doc.close()
-        return self._build_extraction_output(all_blocks, is_digital_overall, page_count, page_conditions, page_dims, all_regions)
+        out = self._build_extraction_output(all_blocks, is_digital_overall, page_count, page_conditions, page_dims, all_regions)
+        out.ocr_provider = pdf_providers[-1] if (not is_digital_overall and pdf_providers) else "pymupdf_digital"
+        out.fallback_triggered = bool(pdf_fallback)
+        out.provider_outputs = pdf_provider_outputs
+        return out
+
+    def _extract_pages_from_bgr_list(self, pages_bgr: List[np.ndarray], file_label: str) -> ExtractionOutput:
+        """Preprocess and OCR a list of page BGR images (from multi-frame images or tall stacked pages)."""
+        all_blocks: List[LayoutBlock] = []
+        page_conditions: List[Dict[str, Any]] = []
+        page_dims: Dict[int, Tuple[float, float]] = {}
+        all_regions: List[PageRegion] = []
+        first_preview: Optional[bytes] = None
+        providers_seen: List[str] = []
+        any_fallback = False
+        provider_outputs_map: Dict[str, Any] = {}
+
+        for f_idx, arr_bgr in enumerate(pages_bgr, start=1):
+            prep_img, quality = preprocess_image(arr_bgr)
+            page_conditions.append({
+                "page": f_idx,
+                "condition": quality["condition"],
+                "orientation_degrees": quality["orientation_degrees"],
+                "skew_angle": quality["skew_angle"],
+                "denoised": quality["denoised"],
+                "blur_score": quality["blur_score"],
+                "noise_level": quality["noise_level"],
+                "confidence_penalty": quality["confidence_penalty"],
+            })
+            _, png_buf = cv2.imencode(".png", prep_img)
+            if first_preview is None:
+                first_preview = png_buf.tobytes()
+
+            ocr_res = None
+            try:
+                from app.core.ocr.paddle_provider import PaddleOCRProvider
+
+                paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({f_idx: prep_img})
+                if paddle_res.full_text.strip():
+                    ocr_res = paddle_res
+            except Exception as p_err:
+                logger.debug(f"PaddleOCR skipped on {file_label} page {f_idx}: {p_err}")
+
+            if ocr_res is None:
+                trocr = self._get_trocr_engine()
+                ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=f"{file_label}#p{f_idx}")
+
+            try:
+                from app.core.ocr.ocr_router import get_ocr_router
+
+                routed = get_ocr_router().enhance_if_needed(ocr_res, {f_idx: prep_img})
+                ocr_res = routed["selected"]
+                if routed["fallback_triggered"]:
+                    any_fallback = True
+                providers_seen.append(routed["ocr_provider"])
+                provider_outputs_map.update(routed["provider_outputs"])
+            except Exception as router_err:
+                logger.warning(f"OCR router skipped on {file_label} page {f_idx}: {router_err}")
+
+            page_dims[f_idx] = (float(prep_img.shape[1]), float(prep_img.shape[0]))
+            p_blocks = self._parse_ocr_into_blocks(ocr_res, f_idx, prep_img.shape[0], quality["confidence_penalty"])
+            all_blocks.extend(p_blocks)
+            all_regions.extend(self.structure_analyzer.analyze_page_structures(
+                page_num=f_idx,
+                blocks=p_blocks,
+                pw=float(prep_img.shape[1]),
+                ph=float(prep_img.shape[0]),
+                doc_page=None,
+                page_img=prep_img,
+            ))
+
+        out = self._build_extraction_output(all_blocks, False, len(pages_bgr), page_conditions, page_dims, all_regions)
+        out.preview_bytes = first_preview
+        out.ocr_provider = providers_seen[-1] if providers_seen else "paddleocr:en"
+        out.fallback_triggered = any_fallback
+        out.provider_outputs = provider_outputs_map
+        return out
 
     def _extract_from_image(self, img_path: str) -> ExtractionOutput:
         if not os.path.exists(img_path) or os.path.getsize(img_path) == 0:
             raise EmptyFileException("This file is empty.")
 
-        # Handle multi-page TIFFs page by page
+        # Handle multi-frame images (TIFF, animated PNG/APNG, GIF, WebP) page by page
         ext = os.path.splitext(img_path)[1].lower()
-        if ext in (".tif", ".tiff"):
+        if ext in (".tif", ".tiff", ".png", ".apng", ".gif", ".webp"):
             try:
                 from PIL import Image, ImageSequence
                 with Image.open(img_path) as pil_img:
                     n_frames = getattr(pil_img, "n_frames", 1)
                     if n_frames > 1:
-                        all_blocks = []
-                        page_conditions = []
-                        page_dims = {}
-                        all_regions = []
-                        first_preview = None
-                        trocr = self._get_trocr_engine()
-                        for f_idx, frame in enumerate(ImageSequence.Iterator(pil_img), start=1):
-                            rgb = frame.convert("RGB")
-                            arr_bgr = cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
-                            prep_img, quality = preprocess_image(arr_bgr)
-                            page_conditions.append({
-                                "page": f_idx,
-                                "condition": quality["condition"],
-                                "orientation_degrees": quality["orientation_degrees"],
-                                "skew_angle": quality["skew_angle"],
-                                "denoised": quality["denoised"],
-                                "blur_score": quality["blur_score"],
-                                "noise_level": quality["noise_level"],
-                                "confidence_penalty": quality["confidence_penalty"],
-                            })
-                            _, png_buf = cv2.imencode(".png", prep_img)
-                            if first_preview is None:
-                                first_preview = png_buf.tobytes()
-                            ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=f"{os.path.basename(img_path)}#p{f_idx}")
-                            page_dims[f_idx] = (float(prep_img.shape[1]), float(prep_img.shape[0]))
-                            p_blocks = self._parse_ocr_into_blocks(ocr_res, f_idx, prep_img.shape[0], quality["confidence_penalty"])
-                            all_blocks.extend(p_blocks)
-                            all_regions.extend(self.structure_analyzer.analyze_page_structures(
-                                page_num=f_idx, blocks=p_blocks, pw=float(prep_img.shape[1]), ph=float(prep_img.shape[0]),
-                                doc_page=None, page_img=prep_img,
-                            ))
-                        out = self._build_extraction_output(all_blocks, False, n_frames, page_conditions, page_dims, all_regions)
-                        out.preview_bytes = first_preview
-                        return out
+                        frames_bgr = [
+                            cv2.cvtColor(np.array(frame.convert("RGB")), cv2.COLOR_RGB2BGR)
+                            for frame in ImageSequence.Iterator(pil_img)
+                        ]
+                        return self._extract_pages_from_bgr_list(frames_bgr, os.path.basename(img_path))
             except Exception as te:
-                logger.debug(f"Multi-page TIFF check fallback to single-frame: {te}")
+                logger.debug(f"Multi-frame image check fallback to single-frame: {te}")
 
         img_bgr = cv2.imread(img_path)
         if img_bgr is None:
@@ -332,6 +472,10 @@ class LayoutAwareExtractor:
         if img_bgr is None:
             raise DamagedFileException("Unable to decode image file.")
 
+        tall_slices = split_tall_image_into_pages(img_bgr)
+        if len(tall_slices) > 1:
+            return self._extract_pages_from_bgr_list(tall_slices, os.path.basename(img_path))
+
         prep_img, quality = preprocess_image(img_bgr)
         page_condition = {
             "page": 1,
@@ -345,8 +489,33 @@ class LayoutAwareExtractor:
         }
 
         _, png_buf = cv2.imencode(".png", prep_img)
-        trocr = self._get_trocr_engine()
-        ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=os.path.basename(img_path))
+        ocr_res = None
+        try:
+            from app.core.ocr.paddle_provider import PaddleOCRProvider
+
+            paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({1: prep_img})
+            if paddle_res.full_text.strip():
+                ocr_res = paddle_res
+        except Exception as p_err:
+            logger.debug(f"PaddleOCR skipped on image: {p_err}")
+
+        if ocr_res is None:
+            trocr = self._get_trocr_engine()
+            ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=os.path.basename(img_path))
+
+        ocr_provider_used = getattr(ocr_res, "engine_name", "paddleocr:en") or "paddleocr:en"
+        fallback_used = False
+        provider_outputs_map: Dict[str, Any] = {}
+        try:
+            from app.core.ocr.ocr_router import get_ocr_router
+
+            routed = get_ocr_router().enhance_if_needed(ocr_res, {1: prep_img})
+            ocr_res = routed["selected"]
+            ocr_provider_used = routed["ocr_provider"]
+            fallback_used = bool(routed["fallback_triggered"])
+            provider_outputs_map = routed["provider_outputs"]
+        except Exception as router_err:
+            logger.warning(f"OCR router skipped on image: {router_err}")
         penalty = quality["confidence_penalty"]
         page_dims = {1: (float(prep_img.shape[1]), float(prep_img.shape[0]))}
 
@@ -392,6 +561,10 @@ class LayoutAwareExtractor:
         )
         out = self._build_extraction_output(page_blocks, False, 1, [page_condition], page_dims, img_regions)
         out.preview_bytes = png_buf.tobytes()
+        out.ocr_provider = ocr_provider_used
+        out.fallback_triggered = fallback_used
+        out.provider_outputs = provider_outputs_map
+        out.ocr_result = ocr_res
         return out
 
     def _extract_from_docx(self, docx_path: str) -> ExtractionOutput:
@@ -508,6 +681,111 @@ class LayoutAwareExtractor:
         except Exception as pe:
             logger.warning(f"Could not render docx preview: {pe}")
         return out
+
+    def _rows_to_extraction_output(self, rows: List[List[str]], condition_label: str) -> ExtractionOutput:
+        """Convert tabular rows (from XLSX or CSV) into structured LayoutBlocks."""
+        page_blocks: List[LayoutBlock] = []
+        pw, ph = 600.0, 800.0
+        y_cursor = 40.0
+        reading_idx = 1
+
+        if not rows:
+            raise EmptyFileException("No readable rows found in tabular document")
+
+        headers = [str(c).strip() for c in rows[0]] if rows else []
+        has_headers = any(headers) and len(rows) > 1
+
+        for r_idx, row in enumerate(rows):
+            cells = [str(c).strip() for c in row]
+            if not any(cells):
+                continue
+            if r_idx == 0 or not has_headers:
+                text_lines = [" | ".join(c for c in cells if c)]
+            else:
+                pairs = [
+                    f"{headers[i]}: {cells[i]}"
+                    for i in range(min(len(headers), len(cells)))
+                    if headers[i] and cells[i]
+                ]
+                text_lines = pairs if pairs else [" | ".join(c for c in cells if c)]
+
+            for line_txt in text_lines:
+                if not line_txt.strip():
+                    continue
+                span = LayoutSpan(
+                    text=line_txt,
+                    bbox=(40.0, y_cursor, pw - 40.0, y_cursor + 16.0),
+                    font_size=10.5 if r_idx == 0 else 10.0,
+                    is_bold=(r_idx == 0),
+                    is_italic=False,
+                    font_name="Calibri",
+                    confidence=self.embedded_conf,
+                    page=1,
+                )
+                layout_line = LayoutLine([span], line_txt, span.bbox, span.font_size, self.embedded_conf, 1, y_cursor + 8.0)
+                role = "table" if r_idx == 0 else "form_row"
+                page_blocks.append(LayoutBlock(
+                    lines=[layout_line],
+                    text=line_txt,
+                    bbox=span.bbox,
+                    font_size=span.font_size,
+                    style="bold" if r_idx == 0 else "regular",
+                    reading_order=reading_idx,
+                    block_role=role,
+                    page=1,
+                    confidence=self.embedded_conf,
+                ))
+                reading_idx += 1
+                y_cursor += 20.0
+
+        total_h = max(ph, y_cursor + 60.0)
+        page_dims = {1: (pw, total_h)}
+        page_condition = {
+            "page": 1,
+            "condition": condition_label,
+            "orientation_degrees": 0,
+            "skew_angle": 0.0,
+            "denoised": False,
+            "blur_score": 100.0,
+            "noise_level": 0,
+            "confidence_penalty": 0.0,
+        }
+        regs = self.structure_analyzer.analyze_page_structures(
+            page_num=1,
+            blocks=page_blocks,
+            pw=pw,
+            ph=total_h,
+        )
+        return self._build_extraction_output(page_blocks, True, 1, [page_condition], page_dims, regs)
+
+    def _extract_from_xlsx(self, xlsx_path: str) -> ExtractionOutput:
+        try:
+            import openpyxl
+            wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+        except Exception as e:
+            logger.warning(f"Could not open xlsx file {xlsx_path}: {e}")
+            raise DamagedFileException("Could not open this spreadsheet")
+
+        all_rows: List[List[str]] = []
+        try:
+            for sheet in wb.worksheets:
+                for row in sheet.iter_rows(values_only=True):
+                    vals = [str(v).strip() if v is not None else "" for v in row]
+                    if any(vals):
+                        all_rows.append(vals)
+        finally:
+            wb.close()
+        return self._rows_to_extraction_output(all_rows, "clean (spreadsheet)")
+
+    def _extract_from_csv(self, csv_path: str) -> ExtractionOutput:
+        import csv
+        try:
+            with open(csv_path, "r", encoding="utf-8", errors="ignore", newline="") as f:
+                rows = [row for row in csv.reader(f) if any(str(c).strip() for c in row)]
+        except Exception as e:
+            logger.warning(f"Could not open csv file {csv_path}: {e}")
+            raise DamagedFileException("Could not open this CSV file")
+        return self._rows_to_extraction_output(rows, "clean (csv)")
 
     def _extract_from_text_file(self, txt_path: str) -> ExtractionOutput:
         try:

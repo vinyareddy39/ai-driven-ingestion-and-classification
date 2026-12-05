@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { api, pingBackendWithColdStartRetry, BatchItem, BatchPersonalDetailsResponse, FieldItem, FileItem, TableItem, User } from './api/client';
+import { api, pingBackendWithColdStartRetry, BatchCategoriesResponse, BatchItem, BatchPersonalDetailsResponse, FieldItem, FileItem, TableItem, User } from './api/client';
 import {
   bindBatchFilesToLocalFiles,
   clearLocalPreviewCaches,
@@ -102,6 +102,11 @@ export default function App() {
   const [personalActionBusy, setPersonalActionBusy] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [collapsedPersonalGroups, setCollapsedPersonalGroups] = useState<Record<string, boolean>>({});
+  const [personalViewMode, setPersonalViewMode] = useState<'files' | 'individuals'>('files');
+  const [showCategoriesPanel, setShowCategoriesPanel] = useState(false);
+  const [categoriesLoading, setCategoriesLoading] = useState(false);
+  const [categoriesData, setCategoriesData] = useState<BatchCategoriesResponse | null>(null);
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [previewPage, setPreviewPage] = useState<number>(1);
   const [pageFilter, setPageFilter] = useState<number | 'all'>('all');
   const [previewObjectUrl, setPreviewObjectUrl] = useState<string | null>(null);
@@ -149,12 +154,9 @@ export default function App() {
 
         const localFile = getLocalFile(activeFileId, activeFile.name, batch?.id);
         console.timeEnd(`preview:blob-ready:${tag}`);
-        if (!localFile) {
-          throw new Error('Local file blob not available in this browser session');
-        }
 
         const renderPromise = (async () => {
-          if (isImageFile(localFile)) {
+          if (localFile && isImageFile(localFile) && (activeFile.page_count || 1) <= 1) {
             const { fullUrl, thumbUrl } = await getOrCreateImagePreview(activeFileId, localFile);
             if (controller.signal.aborted) return;
             if (thumbUrl) {
@@ -163,7 +165,7 @@ export default function App() {
             }
             setPreviewObjectUrl(fullUrl);
             console.timeEnd(`preview:decoded-or-rendered:${tag}`);
-          } else if (isPdfFile(localFile)) {
+          } else if (localFile && isPdfFile(localFile)) {
             const pdfUrl = await renderPdfPageToUrl(
               activeFileId,
               localFile,
@@ -177,7 +179,22 @@ export default function App() {
             setPreviewObjectUrl(pdfUrl);
             console.timeEnd(`preview:decoded-or-rendered:${tag}`);
           } else {
-            throw new Error(`Unsupported file type for preview: ${localFile.name}`);
+            const token = localStorage.getItem('token');
+            const resp = await fetch(`/api/files/${activeFileId}/page/${previewPage}`, {
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+              signal: controller.signal,
+            });
+            if (!resp.ok) {
+              throw new Error(
+                localFile
+                  ? `Unsupported file type for preview: ${localFile.name}`
+                  : 'Local file blob not available in this browser session'
+              );
+            }
+            const blob = await resp.blob();
+            if (controller.signal.aborted) return;
+            setPreviewObjectUrl(URL.createObjectURL(blob));
+            console.timeEnd(`preview:decoded-or-rendered:${tag}`);
           }
         })();
 
@@ -554,8 +571,18 @@ export default function App() {
     setShowPreview(false);
   };
 
+  const MAX_BATCH_MB = 500;
+  const MAX_BATCH_BYTES = MAX_BATCH_MB * 1024 * 1024;
+  const totalStagedBytes = stagedFiles.reduce((acc, s) => acc + (s.file?.size || 0), 0);
+  const remainingBatchBytes = Math.max(0, MAX_BATCH_BYTES - totalStagedBytes);
+  const exceedsBatchLimit = totalStagedBytes > MAX_BATCH_BYTES;
+
   const handleStartReading = async () => {
     if (stagedFiles.length === 0) return;
+    if (exceedsBatchLimit) {
+      alert(`Combined batch size (${(totalStagedBytes / (1024 * 1024)).toFixed(1)} MB) exceeds the ${MAX_BATCH_MB} MB limit. Remove some files to continue.`);
+      return;
+    }
     setIsUploading(true);
     setUploadProgress({ current: 0, total: stagedFiles.length });
 
@@ -566,8 +593,8 @@ export default function App() {
       setCurrentBatchId(batchId);
       registerLocalFilesForBatch(batchId, stagedFiles.map((s) => s.file));
 
-      // Upload in chunks of 5 with retry
-      const CHUNK_SIZE = 5;
+      // Upload in chunks of 10; backend starts processing each chunk immediately upon arrival
+      const CHUNK_SIZE = 10;
       let uploadedCount = 0;
 
       for (let i = 0; i < stagedFiles.length; i += CHUNK_SIZE) {
@@ -578,6 +605,12 @@ export default function App() {
         await api.appendBatchFiles(batchId, chunkFiles, chunkPaths);
         uploadedCount += chunk.length;
         setUploadProgress({ current: uploadedCount, total: stagedFiles.length });
+        if (i === 0) {
+          const partialBatch = await api.getBatch(batchId);
+          bindBatchFilesToLocalFiles(batchId, partialBatch.files);
+          setBatch(partialBatch);
+          setView('proc');
+        }
       }
 
       await api.startBatch(batchId);
@@ -1443,6 +1476,30 @@ export default function App() {
                     {stagedFiles.length} file{stagedFiles.length === 1 ? '' : 's'} found in {foldersCount} folder{foldersCount === 1 ? '' : 's'}
                     {skippedFiles.length > 0 ? `, ${skippedFiles.length} skipped (not supported)` : ''}
                   </h2>
+                  <div
+                    style={{
+                      marginBottom: '0.85rem',
+                      padding: '8px 12px',
+                      borderRadius: '6px',
+                      fontSize: '12px',
+                      background: exceedsBatchLimit ? 'var(--bad-bg, #fee2e2)' : 'var(--panel)',
+                      color: exceedsBatchLimit ? 'var(--bad-fg, #b91c1c)' : 'var(--muted)',
+                      border: '1px solid var(--line)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '12px',
+                    }}
+                  >
+                    <span>
+                      <strong>Combined batch size:</strong> {(totalStagedBytes / (1024 * 1024)).toFixed(2)} MB / {MAX_BATCH_MB} MB
+                    </span>
+                    <span>
+                      {exceedsBatchLimit
+                        ? `Over limit by ${((totalStagedBytes - MAX_BATCH_BYTES) / (1024 * 1024)).toFixed(2)} MB — remove files before uploading`
+                        : `${(remainingBatchBytes / (1024 * 1024)).toFixed(2)} MB remaining`}
+                    </span>
+                  </div>
                   {skippedFiles.length > 0 && (
                     <div
                       className="note"
@@ -1569,7 +1626,7 @@ export default function App() {
                       id="start-reading-btn"
                       className="pri"
                       onClick={handleStartReading}
-                      disabled={isUploading || stagedFiles.length === 0}
+                      disabled={isUploading || stagedFiles.length === 0 || exceedsBatchLimit}
                       style={{ fontWeight: 600, padding: '8px 20px' }}
                     >
                       {isUploading
@@ -1699,15 +1756,27 @@ export default function App() {
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', flexWrap: 'wrap', gap: '0.5rem' }}>
               <h1>Reading your files</h1>
-              <button
-                id="clr"
-                className="sec"
-                type="button"
-                onClick={handleClearBatch}
-                style={{ padding: '0.4rem 0.85rem', fontSize: '0.85rem' }}
-              >
-                Clear this batch
-              </button>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                {batch.done_count > 0 && (
+                  <button
+                    type="button"
+                    className="pri"
+                    onClick={() => setView('results')}
+                    style={{ padding: '0.4rem 0.85rem', fontSize: '0.85rem' }}
+                  >
+                    View Ready Results ({batch.done_count})
+                  </button>
+                )}
+                <button
+                  id="clr"
+                  className="sec"
+                  type="button"
+                  onClick={handleClearBatch}
+                  style={{ padding: '0.4rem 0.85rem', fontSize: '0.85rem' }}
+                >
+                  Clear this batch
+                </button>
+              </div>
             </div>
             <p className="sub">
               Reading {batch.done_count} of {batch.files.length} finished
@@ -1720,7 +1789,7 @@ export default function App() {
             </div>
 
             <div className="rows">
-              {batch.files.map((f) => {
+              {batch.files.map((f, fIdx) => {
                 const pillClass =
                   f.stage === 'Done'
                     ? 'ok'
@@ -1733,6 +1802,11 @@ export default function App() {
                   <div className="row" key={f.id}>
                     <span className="nm">
                       {f.name}
+                      {f.stage === 'Done' && f.type && (
+                        <span className="pill" style={{ marginLeft: '8px', fontSize: '11px' }}>
+                          {f.type} · {f.fields?.length || 0} details
+                        </span>
+                      )}
                       {f.dup && f.dup !== f.name && f.stage !== 'Waiting' && (
                         <div className="note">
                           Same content as {f.dup}. Read again anyway.
@@ -1747,7 +1821,21 @@ export default function App() {
                         </div>
                       )}
                     </span>
-                    <span className={`pill ${pillClass}`}>{f.stage}</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      {f.stage === 'Done' && (
+                        <button
+                          type="button"
+                          style={{ padding: '2px 10px', fontSize: '12px', minHeight: '26px' }}
+                          onClick={() => {
+                            setActiveFileIndex(fIdx);
+                            setView('view');
+                          }}
+                        >
+                          Open
+                        </button>
+                      )}
+                      <span className={`pill ${pillClass}`}>{f.stage}</span>
+                    </div>
                   </div>
                 );
               })}
@@ -1894,6 +1982,150 @@ export default function App() {
               )}
             </p>
 
+            {showCategoriesPanel && (
+              <div className="card" style={{ marginBottom: '14px', padding: '14px 16px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
+                  <strong style={{ fontSize: '14px' }}>Auto-Discovered Categories</strong>
+                  {categoriesData && (
+                    <span className="pill" style={{ fontSize: '11px' }}>
+                      {categoriesData.categories.length} categories · {categoriesData.embedding_model}
+                    </span>
+                  )}
+                  <span className="sp"></span>
+                  {selectedCategoryId && (
+                    <button type="button" onClick={() => setSelectedCategoryId(null)}>
+                      Show All
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={categoriesLoading}
+                    onClick={async () => {
+                      setCategoriesLoading(true);
+                      try {
+                        setCategoriesData(await api.getBatchCategories(batch.id, true));
+                      } finally {
+                        setCategoriesLoading(false);
+                      }
+                    }}
+                  >
+                    {categoriesLoading ? 'Clustering...' : 'Re-cluster'}
+                  </button>
+                </div>
+
+                {categoriesLoading && <div className="sub">Clustering documents semantically...</div>}
+                {!categoriesLoading && categoriesData && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: '10px' }}>
+                    {categoriesData.categories.map((cat) => {
+                      const isSelected = selectedCategoryId === cat.id;
+                      return (
+                        <div
+                          key={cat.id}
+                          style={{
+                            border: isSelected ? '2px solid var(--accent, #4f46e5)' : '1px solid var(--line)',
+                            borderRadius: '8px',
+                            padding: '10px 12px',
+                            background: 'var(--bg)',
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                            <strong style={{ fontSize: '13px', cursor: 'pointer' }} onClick={() => setSelectedCategoryId(isSelected ? null : cat.id)}>
+                              {cat.name}
+                            </strong>
+                            <span className="pill" style={{ fontSize: '11px' }}>{cat.file_ids.length}</span>
+                          </div>
+                          <div style={{ fontSize: '11px', color: 'var(--muted)', margin: '6px 0 8px' }}>{cat.description}</div>
+                          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                            <button
+                              type="button"
+                              style={{ padding: '2px 8px', fontSize: '11px', minHeight: '24px' }}
+                              onClick={() => setSelectedCategoryId(isSelected ? null : cat.id)}
+                            >
+                              {isSelected ? 'Viewing' : 'Open Docs'}
+                            </button>
+                            <button
+                              type="button"
+                              style={{ padding: '2px 8px', fontSize: '11px', minHeight: '24px' }}
+                              onClick={async () => {
+                                const newName = window.prompt('Rename category:', cat.name);
+                                if (newName && newName.trim()) {
+                                  setCategoriesData(await api.renameBatchCategory(batch.id, cat.id, newName.trim()));
+                                }
+                              }}
+                            >
+                              Rename
+                            </button>
+                            {categoriesData.categories.length > 1 && (
+                              <button
+                                type="button"
+                                style={{ padding: '2px 8px', fontSize: '11px', minHeight: '24px' }}
+                                onClick={async () => {
+                                  const others = categoriesData.categories.filter((c) => c.id !== cat.id);
+                                  const targetName = window.prompt(
+                                    `Merge "${cat.name}" into which category? Available:\n${others.map((o) => `- ${o.name}`).join('\n')}`,
+                                    others[0]?.name || ''
+                                  );
+                                  const target = others.find((o) => o.name.toLowerCase() === (targetName || '').trim().toLowerCase());
+                                  if (target) {
+                                    setCategoriesData(await api.mergeBatchCategories(batch.id, cat.id, target.id));
+                                  }
+                                }}
+                              >
+                                Merge
+                              </button>
+                            )}
+                            {cat.file_ids.length > 1 && (
+                              <button
+                                type="button"
+                                style={{ padding: '2px 8px', fontSize: '11px', minHeight: '24px' }}
+                                onClick={async () => {
+                                  const newName = window.prompt(`Split first document from "${cat.name}" into new category name:`, `${cat.name} (Split)`);
+                                  if (newName && newName.trim()) {
+                                    setCategoriesData(await api.splitBatchCategory(batch.id, cat.id, [cat.file_ids[0]], newName.trim()));
+                                  }
+                                }}
+                              >
+                                Split
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {selectedCategoryId && categoriesData && (() => {
+                  const selCat = categoriesData.categories.find((c) => c.id === selectedCategoryId);
+                  if (!selCat) return null;
+                  const docs = batch.files.filter((bf) => selCat.file_ids.includes(bf.id));
+                  return (
+                    <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px solid var(--line)' }}>
+                      <strong style={{ fontSize: '12px' }}>Documents in "{selCat.name}":</strong>
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', marginTop: '6px' }}>
+                        {docs.map((doc) => (
+                          <button
+                            key={doc.id}
+                            type="button"
+                            style={{ padding: '3px 9px', fontSize: '12px', minHeight: '26px' }}
+                            onClick={() => {
+                              const idx = batch.files.findIndex((x) => x.id === doc.id);
+                              if (idx >= 0) {
+                                setActiveFileIndex(idx);
+                                setView('view');
+                              }
+                            }}
+                          >
+                            {doc.name}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+
             {/* Personal Information Panel */}
             {showPersonalModal && (
               <div
@@ -1953,6 +2185,26 @@ export default function App() {
                     </div>
                     <span className="sp"></span>
                     {personalData && (
+                      <div style={{ display: 'inline-flex', gap: '4px', marginRight: '8px' }}>
+                        <button
+                          type="button"
+                          className={personalViewMode === 'files' ? 'pri' : ''}
+                          style={{ padding: '4px 10px', minHeight: '28px', fontSize: '12px' }}
+                          onClick={() => setPersonalViewMode('files')}
+                        >
+                          By Document
+                        </button>
+                        <button
+                          type="button"
+                          className={personalViewMode === 'individuals' ? 'pri' : ''}
+                          style={{ padding: '4px 10px', minHeight: '28px', fontSize: '12px' }}
+                          onClick={() => setPersonalViewMode('individuals')}
+                        >
+                          By Individual ({personalData.person_profiles?.length || 0})
+                        </button>
+                      </div>
+                    )}
+                    {personalData && (
                       <button
                         type="button"
                         className="pri"
@@ -2007,7 +2259,66 @@ export default function App() {
                   <div style={{ padding: '14px 18px', overflowY: 'auto', flex: 1 }}>
                     {personalLoading && <div className="sub">Loading personal information...</div>}
                     {personalError && <div className="err">{personalError}</div>}
-                    {!personalLoading && personalData && (() => {
+                    {!personalLoading && personalData && personalViewMode === 'individuals' && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                        {(personalData.person_profiles || []).length === 0 ? (
+                          <div className="sub">No associated individual profiles detected in this batch.</div>
+                        ) : (
+                          (personalData.person_profiles || []).map((prof) => (
+                            <div
+                              key={prof.profile_id}
+                              style={{
+                                border: '1px solid var(--line)',
+                                borderRadius: '8px',
+                                padding: '12px 14px',
+                                background: 'var(--bg)',
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '6px' }}>
+                                <strong style={{ fontSize: '14px' }}>{prof.display_name}</strong>
+                                <span className="pill">{prof.item_count} details</span>
+                                <span className="pill">{prof.documents.length} doc{prof.documents.length === 1 ? '' : 's'}</span>
+                                {prof.needs_review && (
+                                  <span className="pill" style={{ background: '#fef3c7', color: '#92400e' }}>
+                                    Needs Review: {prof.review_reason}
+                                  </span>
+                                )}
+                              </div>
+                              <div style={{ fontSize: '11px', color: 'var(--muted)', marginBottom: '8px' }}>
+                                Documents: {prof.documents.map((d) => d.file_name).join(', ')}
+                              </div>
+                              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '6px' }}>
+                                {prof.items.map((it, idx) => (
+                                  <div key={`${prof.profile_id}_${idx}`} style={{ fontSize: '12px', padding: '6px 8px', borderRadius: '6px', background: 'var(--panel)', border: '1px solid var(--line)' }}>
+                                    <div style={{ color: 'var(--muted)', fontSize: '11px' }}>
+                                      {it.personal_category || it.category || 'Identity'} · {it.label || it.type} (p.{it.page})
+                                    </div>
+                                    <div style={{ fontWeight: 600 }}>
+                                      {it.is_sensitive && !revealedPersonalKeys[`prof_${prof.profile_id}_${idx}`] ? it.masked_value : it.value}
+                                      {it.is_sensitive && (
+                                        <button
+                                          type="button"
+                                          style={{ marginLeft: '6px', padding: '1px 6px', fontSize: '10px', minHeight: '20px' }}
+                                          onClick={() =>
+                                            setRevealedPersonalKeys((prev) => ({
+                                              ...prev,
+                                              [`prof_${prof.profile_id}_${idx}`]: !prev[`prof_${prof.profile_id}_${idx}`],
+                                            }))
+                                          }
+                                        >
+                                          {revealedPersonalKeys[`prof_${prof.profile_id}_${idx}`] ? 'Hide' : 'Reveal'}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                    {!personalLoading && personalData && personalViewMode === 'files' && (() => {
                       const CAT_ORDER = ['Identity', 'IDs', 'Contact', 'Address', 'Financial', 'Health', 'Relationships', 'Credentials'];
                       const filesWithPersonal = personalData.files.filter((fl) => fl.items.length > 0);
                       const filesWithoutPersonal = personalData.files.filter((fl) => fl.items.length === 0);
@@ -2920,8 +3231,18 @@ export default function App() {
                         >
                           Reset
                         </button>
-                        <span style={{ marginLeft: 'auto', fontSize: '11px', color: 'var(--muted)' }} title={f.name}>
-                          {f.name}
+                        <span style={{ marginLeft: 'auto', fontSize: '11px', color: 'var(--muted)', display: 'inline-flex', alignItems: 'center', gap: '6px' }} title={f.name}>
+                          {f.ocr_provider && (
+                            <span style={{ padding: '1px 6px', borderRadius: '999px', background: 'rgba(99, 102, 241, 0.10)', color: 'var(--text)', fontSize: '10px', fontWeight: 600 }}>
+                              {f.ocr_provider}
+                            </span>
+                          )}
+                          {f.fallback_triggered && (
+                            <span style={{ padding: '1px 6px', borderRadius: '999px', background: 'rgba(245, 158, 11, 0.16)', color: '#b45309', fontSize: '10px', fontWeight: 600 }}>
+                              Fallback
+                            </span>
+                          )}
+                          <span>{f.name}</span>
                         </span>
                       </div>
                       <div
@@ -3064,45 +3385,6 @@ export default function App() {
                               Page text
                             </button>
                           </div>
-
-                          {activeTab === 'details' && (
-                            <button
-                              type="button"
-                              className="btn"
-                              style={{ padding: '3px 8px', fontSize: '12px' }}
-                              onClick={() => setDetailsViewMode((m) => m === 'row' ? 'table' : 'row')}
-                              title="Switch between standard row view and compact 2-column table view"
-                            >
-                              {detailsViewMode === 'row' ? '⊞ Table view' : '☰ Row view'}
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            className="btn"
-                            style={{ padding: '3px 8px', fontSize: '12px' }}
-                            onClick={() => {
-                              const jsonOutput = {
-                                document_kind: f.type || 'General document',
-                                type: f.type || 'General document',
-                                type_explanation: (f as any).type_explanation || '',
-                                fields: draftFields.map((d, dIdx) => ({
-                                  section: d.section || 'Overview',
-                                  label: d.label,
-                                  value: d.value,
-                                  structure_type: d.structure_type || 'label_value_pair',
-                                  order: d.reading_order || d.order || (dIdx + 1),
-                                  confidence: d.conf ?? 1.0,
-                                  page: d.page ?? 1,
-                                })),
-                              };
-                              navigator.clipboard.writeText(JSON.stringify(jsonOutput, null, 2));
-                              setSavedToast('JSON Copied!');
-                              setTimeout(() => setSavedToast(''), 3000);
-                            }}
-                          >
-                            📋 Copy JSON
-                          </button>
                         </div>
                       </div>
 
@@ -3142,393 +3424,9 @@ export default function App() {
                       ) : (
                         <div>
                           {(() => {
-                            const renderFieldRow = (x: FieldItem, i: number, isMore: boolean = false) => {
-                              const confPct = Math.round((x.conf ?? 1.0) * 100);
-                              const isNotFound = !x.value || !x.value.trim();
-                              const isHead = x.structure_type === 'section_heading' || x.structure_type === 'heading';
-                              const isListItem = x.structure_type === 'list_item';
-                              const isPara = x.structure_type === 'paragraph';
-                              const isUnsure = !isHead && !isListItem && !isPara && ((x.conf ?? 1.0) < 0.85 || (x.val_conf ?? 1.0) < 0.85 || !x.label || (x.lbl_conf ?? 1.0) < 0.85 || x.hint === 'needs label');
-                              const isRowEdited = Boolean(
-                                x.is_edited ||
-                                x.src === 'edited' ||
-                                (x.orig !== undefined && x.value !== x.orig) ||
-                                (x.orig_label !== undefined && x.label !== x.orig_label)
-                              );
-                              // Rule D: Never "needs label" for a heading, list item, or paragraph
-                              const needsLabel = !isHead && !isListItem && !isPara && !x.label && (x.hint === 'needs label' || (x.lbl_conf ?? 1.0) < 0.85);
-
-                              let valueBorderStyle: React.CSSProperties = {};
-                              if (isNotFound) {
-                                valueBorderStyle = { border: '1px dashed #ef4444', background: 'rgba(239, 68, 68, 0.05)' };
-                              } else if (isUnsure) {
-                                valueBorderStyle = { border: '1px solid #f59e0b', boxShadow: '0 0 0 1px #f59e0b', background: 'rgba(245, 158, 11, 0.03)' };
-                              }
-
-                              const isRowExpanded = Boolean(expandedRowMeta[i]);
-                              const isSensitive = Boolean(x.is_sensitive);
-                              const isUnmasked = true; // Rule 5: NO MASKING ANYWHERE - show every value in full
-                              const displayValue = x.value;
-
-                              // Structure B1: Section Heading
-                              if (isHead) {
-                                return (
-                                  <div
-                                    className={`fr-row fr-heading-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
-                                    key={i}
-                                    onClick={() => handleDetailClick(i, x.bbox)}
-                                    style={{
-                                      marginTop: i > 0 ? '18px' : '4px',
-                                      marginBottom: '8px',
-                                      borderLeft: '4px solid #0d9488',
-                                      background: 'rgba(13, 148, 136, 0.06)',
-                                      padding: '8px 12px',
-                                      borderRadius: '4px',
-                                    }}
-                                  >
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%', gap: '8px' }}>
-                                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1 }}>
-                                        <span style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', fontWeight: 700, color: '#0d9488', background: 'rgba(13, 148, 136, 0.15)', padding: '2px 6px', borderRadius: '3px' }}>
-                                          Section
-                                        </span>
-                                        <input
-                                          type="text"
-                                          className="fr-value-area"
-                                          style={{ fontWeight: 700, fontSize: '15px', color: 'var(--fg)', background: 'transparent', border: 'none', flex: 1, padding: '2px 4px' }}
-                                          value={displayValue}
-                                          onChange={(e) => updateDraft(i, 'value', e.target.value)}
-                                          placeholder="Section Heading"
-                                          aria-label={`Section Heading ${i + 1}`}
-                                        />
-                                      </div>
-                                      <div className="fr-col-actions">
-                                        <button
-                                          type="button"
-                                          className="btn-not-field"
-                                          onClick={(e) => { e.stopPropagation(); removeDraftRow(i); }}
-                                          title="Remove heading"
-                                        >
-                                          ✕
-                                        </button>
-                                      </div>
-                                    </div>
-                                    <div className="fr-meta-under" style={{ marginTop: '3px' }}>
-                                      <span>Page {x.page || 1}</span>
-                                      {x.section && <span>• Section: {x.section}</span>}
-                                    </div>
-                                  </div>
-                                );
-                              }
-
-                              // Structure B2: List Item (Numbered or Bulleted)
-                              if (isListItem) {
-                                return (
-                                  <div
-                                    className={`fr-row fr-list-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
-                                    key={i}
-                                    onClick={() => handleDetailClick(i, x.bbox)}
-                                    style={{ paddingLeft: '10px', marginBottom: '4px' }}
-                                  >
-                                    <div className="fr-row-main" style={{ display: 'flex', alignItems: 'flex-start', width: '100%' }}>
-                                      <textarea
-                                        className="fr-value-area"
-                                        rows={Math.max(1, Math.ceil((displayValue || '').length / 65))}
-                                        value={displayValue}
-                                        onChange={(e) => updateDraft(i, 'value', e.target.value)}
-                                        placeholder="List item text"
-                                        aria-label={`List item ${i + 1}`}
-                                        style={{
-                                          ...valueBorderStyle,
-                                          width: '100%',
-                                          fontSize: '13px',
-                                          lineHeight: '1.45',
-                                        }}
-                                      />
-                                      <div className="fr-col-actions" style={{ marginLeft: '8px' }}>
-                                        <button
-                                          type="button"
-                                          className="btn-not-field"
-                                          onClick={(e) => { e.stopPropagation(); removeDraftRow(i); }}
-                                          title="Remove item"
-                                        >
-                                          ✕
-                                        </button>
-                                      </div>
-                                    </div>
-                                    <div className="fr-meta-under">
-                                      <span>Page {x.page || 1}</span>
-                                      <span>•</span>
-                                      <span>List Item</span>
-                                      {x.section && <span>• {x.section}</span>}
-                                    </div>
-                                  </div>
-                                );
-                              }
-
-                              // Structure B3: Paragraph text
-                              if (isPara) {
-                                return (
-                                  <div
-                                    className={`fr-row fr-para-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
-                                    key={i}
-                                    onClick={() => handleDetailClick(i, x.bbox)}
-                                    style={{ marginBottom: '6px' }}
-                                  >
-                                    <div className="fr-row-main" style={{ width: '100%' }}>
-                                      <textarea
-                                        className="fr-value-area"
-                                        rows={Math.max(1, Math.ceil((displayValue || '').length / 65))}
-                                        value={displayValue}
-                                        onChange={(e) => updateDraft(i, 'value', e.target.value)}
-                                        placeholder="Paragraph text"
-                                        aria-label={`Paragraph text ${i + 1}`}
-                                        style={{
-                                          ...valueBorderStyle,
-                                          width: '100%',
-                                          fontSize: '13px',
-                                          lineHeight: '1.5',
-                                        }}
-                                      />
-                                      <div className="fr-col-actions" style={{ marginLeft: '8px' }}>
-                                        <button
-                                          type="button"
-                                          className="btn-not-field"
-                                          onClick={(e) => { e.stopPropagation(); removeDraftRow(i); }}
-                                          title="Remove paragraph"
-                                        >
-                                          ✕
-                                        </button>
-                                      </div>
-                                    </div>
-                                    <div className="fr-meta-under">
-                                      <span>Page {x.page || 1}</span>
-                                      <span>•</span>
-                                      <span>Text</span>
-                                      {x.section && <span>• {x.section}</span>}
-                                    </div>
-                                  </div>
-                                );
-                              }
-
-                              // Structure B4: Label-Value Pair & List Pair (Same line, two aligned columns)
-                              return (
-                                <div
-                                  className={`fr-row ${activeDetailIdx === i ? 'active-detail' : ''}`}
-                                  key={i}
-                                  title={`Page ${x.page || 1} · Conf ${confPct}%${x.section ? ` · ${x.section}` : ''}`}
-                                  onClick={() => handleDetailClick(i, x.bbox)}
-                                >
-                                  {/* Part 1: Label on left (~33%), Value on right, aligned columns on same line */}
-                                  <div className="fr-row-main">
-                                    {/* Left Column: Fixed-width column for label (about a third), muted text */}
-                                    <div className="fr-col-label">
-                                      <input
-                                        type="text"
-                                        className="fr-label-input"
-                                        list="doc-label-suggestions"
-                                        value={x.label}
-                                        onChange={(e) => updateDraft(i, 'label', e.target.value)}
-                                        placeholder={needsLabel ? 'needs label' : 'Add label'}
-                                        aria-label={`Label for row ${i + 1}`}
-                                      />
-                                    </div>
-
-                                    {/* Right Column: Value fills the rest of row, editable, wraps */}
-                                    <div className="fr-col-value">
-                                      <textarea
-                                        className="fr-value-area"
-                                        rows={1}
-                                        value={displayValue}
-                                        readOnly={isSensitive && !isUnmasked}
-                                        onChange={(e) => {
-                                          e.target.style.height = 'auto';
-                                          e.target.style.height = `${e.target.scrollHeight}px`;
-                                          updateDraft(i, 'value', e.target.value);
-                                        }}
-                                        placeholder="Value"
-                                        aria-label={`Value for ${x.label || 'detail'}`}
-                                        style={{
-                                          ...valueBorderStyle,
-                                          fontFamily: isSensitive && !isUnmasked ? 'monospace' : 'inherit',
-                                        }}
-                                      />
-
-                                      {/* Controls: Check badge (clickable to highlight preview), Personal badge, Reveal/Hide, Mark personal, Delete */}
-                                      <div className="fr-col-actions">
-                                        {(((x.conf ?? 1.0) < 0.85) || Boolean((x as any).review)) && (
-                                          <button
-                                            type="button"
-                                            className="pill warn"
-                                            style={{ fontSize: '10px', padding: '2px 7px', cursor: 'pointer', border: 'none' }}
-                                            title={(x as any).check_reason || (x as any).ocr_alternative || `Low confidence (${confPct}%)`}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              handleDetailClick(i, x.bbox);
-                                            }}
-                                          >
-                                            Check: {(x as any).check_reason || (x as any).ocr_alternative || `Low confidence (${confPct}%)`}
-                                          </button>
-                                        )}
-                                        {x.is_personal && (
-                                          <span className="pill ok" style={{ fontSize: '10px', padding: '1px 6px' }}>
-                                            Personal
-                                          </span>
-                                        )}
-                                        {isSensitive && (
-                                          <button
-                                            type="button"
-                                            className="btn"
-                                            style={{ fontSize: '11px', padding: '3px 7px' }}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              setUnmaskedFieldIndices(prev => ({ ...prev, [i]: !prev[i] }));
-                                            }}
-                                            title={isUnmasked ? 'Mask sensitive data' : 'Unmask sensitive data'}
-                                          >
-                                            {isUnmasked ? 'Hide' : 'Reveal'}
-                                          </button>
-                                        )}
-
-                                        <button
-                                          type="button"
-                                          className="btn"
-                                          style={{ fontSize: '11px', padding: '3px 7px' }}
-                                          onClick={async (e) => {
-                                            e.stopPropagation();
-                                            const nextPersonal = !x.is_personal;
-                                            updateDraft(i, 'is_personal', nextPersonal);
-                                            try {
-                                              await api.markPersonalDetail(f.id, x.label, x.value, nextPersonal);
-                                              if (batch?.id) await refreshPersonalAndBatch(batch.id);
-                                            } catch {}
-                                          }}
-                                        >
-                                          {x.is_personal ? 'Unmark personal' : 'Mark personal'}
-                                        </button>
-
-                                        <button
-                                          type="button"
-                                          className="btn-not-field"
-                                          style={{ fontSize: '11px', padding: '3px 7px', width: 'auto' }}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            removeDraftRow(i);
-                                          }}
-                                          title="Delete detail"
-                                          aria-label={`Delete detail: ${x.label || 'row'}`}
-                                        >
-                                          Delete
-                                        </button>
-                                      </div>
-                                    </div>
-                                  </div>
-
-                                  {/* Detailed classification meta if user expands */}
-                                  {isRowExpanded && (
-                                    <div
-                                      style={{
-                                        marginLeft: 'calc(32% + 12px)',
-                                        marginTop: '4px',
-                                        padding: '4px 8px',
-                                        background: 'rgba(0, 0, 0, 0.03)',
-                                        borderRadius: '4px',
-                                        display: 'flex',
-                                        gap: '8px',
-                                        alignItems: 'center',
-                                        flexWrap: 'wrap',
-                                        fontSize: '11px',
-                                        color: 'var(--muted)',
-                                      }}
-                                    >
-                                      <span className="fr-meta-type-tag">
-                                        {STRUCTURE_TYPES.find(st => st.value === x.structure_type)?.label || x.structure_type || 'Label-Value'}
-                                      </span>
-                                      <span>Source: {x.src === 'ocr' ? 'OCR' : (x.src || 'OCR')}</span>
-                                      {x.grounding_span && (
-                                        <span>📍 Grounded</span>
-                                      )}
-                                      <select
-                                        value={x.structure_type || 'label_value_pair'}
-                                        onChange={(e) => {
-                                          e.stopPropagation();
-                                          handleReclassifyRegion(f.id, x.region_id || `region_${i}`, e.target.value, i);
-                                        }}
-                                        style={{
-                                          fontSize: '10px',
-                                          padding: '1px 4px',
-                                          borderRadius: '3px',
-                                          border: '1px solid var(--border)',
-                                          background: 'var(--panel)',
-                                          color: 'var(--fg)',
-                                          marginLeft: 'auto'
-                                        }}
-                                        title="Change structure type"
-                                      >
-                                        {STRUCTURE_TYPES.map((st) => (
-                                          <option key={st.value} value={st.value}>{st.label}</option>
-                                        ))}
-                                      </select>
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            };
-
-                            const handleCopyJson = () => {
-                              const jsonOutput = {
-                                document_kind: f.type || 'Unknown',
-                                type: f.type || 'Unknown',
-                                type_confidence: (f as any).type_confidence ?? 0.92,
-                                top_candidates: (f as any).top_candidates || [{ type: f.type || 'Unknown', score: 0.92 }],
-                                summary: f.document_summary || null,
-                                tags: f.tags || [],
-                                page_conditions: (f as any).page_conditions || [{ page: 1, condition: f.cond || 'clean' }],
-                                logical_documents: (f as any).logical_documents || [{ document_index: 1, start_page: 1, end_page: 1, type: f.type || 'Unknown', confidence: 0.92 }],
-                                fields: draftFields.map((d) => ({
-                                  label: d.label,
-                                  value: d.value,
-                                  confidence: d.conf ?? 1.0,
-                                  val_conf: d.val_conf,
-                                  lbl_conf: d.lbl_conf,
-                                  page: d.page ?? 1,
-                                  source: d.src,
-                                  grounding_span: d.grounding_span,
-                                })),
-                                table_rows: (f as any).table_rows || [],
-                                sensitive_findings: (f as any).sensitive_findings || [],
-                                detectors_run: 11,
-                                routing: {
-                                  destination: (f as any).destination || (f.type ? `${f.type.toUpperCase()}_PROCESSING_SYSTEM` : 'MANUAL_TRIAGE_QUEUE'),
-                                  is_restricted: (f as any).is_restricted || false,
-                                },
-                                needs_review: draftFields.some((x) => (x.conf ?? 1.0) < 0.85) || f.type === 'Unknown' || f.type === 'unknown',
-                                review_reasons: (f as any).review_reasons || [],
-                                pipeline_version: (f as any).pipeline_version || '2.3.0',
-                                registry_version: (f as any).registry_version || '2.3.0',
-                              };
-
-                              navigator.clipboard.writeText(JSON.stringify(jsonOutput, null, 2));
-                              setSavedToast('JSON Copied!');
-                              setTimeout(() => setSavedToast(''), 3000);
-                            };
-
-                            const sensitiveFindings = (f as any).sensitive_findings || [];
-                            const detectorsRunCount = 11;
-                            const findingsCount = sensitiveFindings.length;
-
-                            // Separate details by region group
-                            const pageMatches = (item: FieldItem) => pageFilter === 'all' || (item.page || 1) === pageFilter;
-                            const fieldsGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => (!item.structure_group || item.structure_group === 'fields') && pageMatches(item));
-                            const listsGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'lists');
-                            const checkboxesGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'checkboxes');
-                            const signaturesGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'signatures_and_stamps');
-                            const imagesGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'images_and_charts');
-                            const codesGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'codes');
-                            const tableTotalsGroup = draftFields.map((item, idx) => ({ item, idx })).filter(({ item }) => item.structure_group === 'tables');
-
-                            // Separate key details (at most 8) and more details inside fieldsGroup
-                            const keyDetailsWithIdx = fieldsGroup.filter(({ item }) => !item.in_more_details || item.is_promoted);
-                            const moreDetailsWithIdx = fieldsGroup.filter(({ item }) => item.in_more_details && !item.is_promoted);
+                            const visibleFields = draftFields
+                              .map((fld, idx) => ({ fld, idx }))
+                              .filter(({ fld }) => pageFilter === 'all' || (fld.page || 1) === pageFilter);
 
                             return (
                               <div>
@@ -3548,222 +3446,9 @@ export default function App() {
                                   </div>
                                 )}
 
-                                {/* Tables Section: Render table only if document really has one */}
-                                {(() => {
-                                  if (!draftTables || draftTables.length === 0) return null;
-
-                                  const validTables = draftTables.filter((tbl) =>
-                                    tbl &&
-                                    tbl.headers &&
-                                    tbl.headers.length > 0 &&
-                                    tbl.rows &&
-                                    tbl.rows.some((row) =>
-                                      Object.values(row).some((v) => v && String(v).trim().length > 0)
-                                    )
-                                  );
-
-                                  if (validTables.length === 0) return null;
-
-                                  return (
-                                    <div style={{ marginBottom: '20px' }}>
-                                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-                                        <h3 style={{ margin: 0, fontSize: '15px' }}>Structured Tables ({validTables.length})</h3>
-                                      </div>
-                                      {validTables.map((tbl, tIdx) => {
-                                        const isSummaryRow = (row: Record<string, string>) => {
-                                          const text = Object.values(row).join(' ').toLowerCase();
-                                          return /subtotal|sub-total|total tax|tax\b|vat\b|sales tax|grand total|^total\b|balance due|amount due/i.test(text);
-                                        };
-                                        const lineItems = tbl.rows.filter((r) => !isSummaryRow(r) && Object.values(r).some((v) => v && String(v).trim().length > 0));
-                                        const tableSummaryRows = tbl.rows.filter((r) => isSummaryRow(r));
-
-                                        // Extract summary totals: Subtotal, Tax, Total
-                                        const summaryTotals: Array<{ label: string; value: string }> = [];
-                                        tableSummaryRows.forEach((row) => {
-                                          const keys = Object.keys(row);
-                                          const labelKey = keys.find((k) => /desc|item|particular|name|type|label/i.test(k)) || keys[0];
-                                          const valKey = keys.find((k) => /amount|total|price|val/i.test(k)) || keys[keys.length - 1];
-                                          if (row[labelKey] || row[valKey]) {
-                                            summaryTotals.push({ label: row[labelKey] || 'Total', value: row[valKey] || '' });
-                                          }
-                                        });
-                                        tableTotalsGroup.forEach(({ item }) => {
-                                          if (!summaryTotals.some((st) => st.label.toLowerCase() === item.label.toLowerCase())) {
-                                            summaryTotals.push({ label: item.label || 'Total', value: item.value || '' });
-                                          }
-                                        });
-
-                                        // Count unsure cells
-                                        let unsureCellCount = 0;
-                                        lineItems.forEach((row) => {
-                                          tbl.headers.forEach((h) => {
-                                            const val = row[h];
-                                            if (!val || !val.trim() || val === '?' || val === '[unclear]') {
-                                              unsureCellCount++;
-                                            }
-                                          });
-                                        });
-
-                                        return (
-                                          <div key={tIdx} style={{ marginBottom: '20px', border: '1px solid var(--line)', borderRadius: '6px', padding: '14px', background: 'var(--panel)' }}>
-                                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px', flexWrap: 'wrap', gap: '6px' }}>
-                                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                                {/* Title: Table 1, page 1 - and row and column count */}
-                                                <span style={{ fontWeight: 600, fontSize: '14px', color: 'var(--fg)' }}>
-                                                  Table {tIdx + 1}, page {tbl.page || 1} ({lineItems.length} rows, {tbl.headers.length} columns)
-                                                </span>
-                                                {unsureCellCount > 0 && (
-                                                  <span className="pill warn" style={{ fontSize: '11px', padding: '2px 6px' }}>
-                                                    ⚠️ {unsureCellCount} unsure cell{unsureCellCount > 1 ? 's' : ''}
-                                                  </span>
-                                                )}
-                                              </div>
-                                              <div style={{ display: 'flex', gap: '6px' }}>
-                                                <button type="button" className="btn" style={{ fontSize: '11px', padding: '2px 8px' }} onClick={() => addTableColumn(tIdx)}>+ Column</button>
-                                                <button type="button" className="btn" style={{ fontSize: '11px', padding: '2px 8px' }} onClick={() => addTableRow(tIdx)}>+ Row</button>
-                                              </div>
-                                            </div>
-
-                                            {/* Arithmetic check status badges */}
-                                            {tbl.arithmetic_checks && tbl.arithmetic_checks.length > 0 && (
-                                              <div style={{ marginBottom: '8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                                                {tbl.arithmetic_checks.map((chk, cIdx) => (
-                                                  <div
-                                                    key={cIdx}
-                                                    style={{
-                                                      fontSize: '11px',
-                                                      padding: '3px 6px',
-                                                      borderRadius: '4px',
-                                                      background: chk.status === 'verified' ? '#f0fdf4' : '#fef2f2',
-                                                      color: chk.status === 'verified' ? '#166534' : '#991b1b',
-                                                      border: `1px solid ${chk.status === 'verified' ? '#bbf7d0' : '#fecaca'}`,
-                                                    }}
-                                                  >
-                                                    <span>{chk.status === 'verified' ? '✓ ' : '⚠️ '}</span>
-                                                    <span><strong>{chk.type.toUpperCase()}:</strong> {chk.message}</span>
-                                                  </div>
-                                                ))}
-                                              </div>
-                                            )}
-
-                                            {/* If cell filling failed, show notice with words found instead of an empty grid */}
-                                            {(tbl as any).filling_status === 'failed' && (
-                                              <div style={{ padding: '10px 14px', background: 'rgba(239, 68, 68, 0.08)', border: '1px solid #fca5a5', color: '#b91c1c', borderRadius: '6px', marginBottom: '10px', fontSize: '13px' }}>
-                                                ⚠️ {(tbl as any).message || 'Table could not be filled from detected regions.'}
-                                              </div>
-                                            )}
-
-                                            {/* Part 2: Wide tables scroll sideways inside their own box with the first column kept in view. Long tables scroll inside box with header kept in view. All rows shown. */}
-                                            <div className="table-grid-wrapper">
-                                              <table className="table-grid">
-                                                <thead>
-                                                  <tr>
-                                                    <th style={{ width: '40px', textAlign: 'center' }}>#</th>
-                                                    {tbl.headers.map((h, hIdx) => {
-                                                      const isNumericHeader = /amount|total|price|qty|quantity|rate|balance|due|subtotal|tax|vat/i.test(h);
-                                                      return (
-                                                        <th key={hIdx} style={{ textAlign: isNumericHeader ? 'right' : 'left', verticalAlign: 'top', minWidth: isNumericHeader ? '95px' : '150px' }}>
-                                                          <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: isNumericHeader ? 'flex-end' : 'flex-start', gap: '4px' }}>
-                                                            <textarea
-                                                              className="table-header-textarea"
-                                                              rows={Math.max(1, Math.ceil(h.length / 14))}
-                                                              value={h}
-                                                              onChange={(e) => updateTableHeader(tIdx, hIdx, e.target.value)}
-                                                              style={{ textAlign: isNumericHeader ? 'right' : 'left' }}
-                                                              aria-label={`Header for column ${hIdx + 1}`}
-                                                            />
-                                                            <button
-                                                              type="button"
-                                                              onClick={() => removeTableColumn(tIdx, hIdx)}
-                                                              title="Delete column"
-                                                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--muted)', fontSize: '11px', marginTop: '2px' }}
-                                                            >
-                                                              ✕
-                                                            </button>
-                                                          </div>
-                                                        </th>
-                                                      );
-                                                    })}
-                                                    <th style={{ width: '32px', textAlign: 'center' }}></th>
-                                                  </tr>
-                                                </thead>
-                                                <tbody>
-                                                  {lineItems.map((row, rIdx) => (
-                                                    <tr key={rIdx}>
-                                                      <td style={{ textAlign: 'center', color: 'var(--muted)', fontSize: '11px', fontWeight: 500, verticalAlign: 'top', paddingTop: '8px' }}>{rIdx + 1}</td>
-                                                      {tbl.headers.map((h, hIdx) => {
-                                                        const cellVal = row[h] || '';
-                                                        const isCellUnsure = cellVal === '?' || cellVal === '[unclear]';
-                                                        const isNumericCol = /amount|total|price|qty|quantity|rate|balance|due|subtotal|tax|vat/i.test(h) || /^[\$€£]?\s*-?\d+([,\.]\d+)?%?$/.test(cellVal.trim());
-                                                        return (
-                                                          <td key={hIdx} style={{ verticalAlign: 'top', minWidth: isNumericCol ? '95px' : '150px' }}>
-                                                            <textarea
-                                                              rows={1}
-                                                              className={`table-cell-input ${isNumericCol ? 'table-cell-number' : ''}`}
-                                                              value={cellVal}
-                                                              onChange={(e) => {
-                                                                e.target.style.height = 'auto';
-                                                                e.target.style.height = `${e.target.scrollHeight}px`;
-                                                                updateTableCell(tIdx, rIdx, h, e.target.value);
-                                                              }}
-                                                              placeholder=""
-                                                              style={{
-                                                                border: isCellUnsure ? '1px solid #f59e0b' : undefined,
-                                                                background: isCellUnsure ? 'rgba(245, 158, 11, 0.08)' : undefined,
-                                                              }}
-                                                              aria-label={`Row ${rIdx + 1} ${h}`}
-                                                            />
-                                                          </td>
-                                                        );
-                                                      })}
-                                                      <td style={{ textAlign: 'center', verticalAlign: 'top', paddingTop: '6px' }}>
-                                                        <button
-                                                          type="button"
-                                                          onClick={() => removeTableRow(tIdx, rIdx)}
-                                                          title="Delete row"
-                                                          style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#ef4444', fontSize: '12px' }}
-                                                        >
-                                                          ✕
-                                                        </button>
-                                                      </td>
-                                                    </tr>
-                                                  ))}
-                                                </tbody>
-                                              </table>
-                                            </div>
-
-                                            {/* Summary block under table: Subtotal, Tax, Total shown once */}
-                                            {summaryTotals.length > 0 && (
-                                              <div style={{ marginTop: '14px', display: 'flex', justifyContent: 'flex-end' }}>
-                                                <div style={{ minWidth: '240px', maxWidth: '320px', padding: '10px 14px', background: 'rgba(255, 255, 255, 0.03)', border: '1px solid var(--border)', borderRadius: '6px' }}>
-                                                  <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--muted)', textTransform: 'uppercase', marginBottom: '6px' }}>Summary Totals</div>
-                                                  {summaryTotals.map((tot, sIdx) => (
-                                                    <div key={sIdx} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', fontSize: '13px', borderTop: sIdx > 0 ? '1px dashed var(--border)' : 'none' }}>
-                                                      <span style={{ color: 'var(--muted)', fontWeight: 500 }}>{tot.label}:</span>
-                                                      <span style={{ fontWeight: 600, fontFamily: 'monospace' }}>{tot.value}</span>
-                                                    </div>
-                                                  ))}
-                                                </div>
-                                              </div>
-                                            )}
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  );
-                                })()}
-
-                                <datalist id="doc-label-suggestions">
-                                  {labelSuggestions.map((sug, sIdx) => (
-                                    <option key={sIdx} value={sug} />
-                                  ))}
-                                </datalist>
-
-                                {draftFields.length === 0 && (
+                                {visibleFields.length === 0 ? (
                                   <p className="sub">No details extracted.</p>
-                                )}
-
-                                {detailsViewMode === 'table' ? (
+                                ) : (
                                   <div style={{ overflowX: 'auto', border: '1px solid var(--border)', borderRadius: '6px', marginBottom: '16px' }}>
                                     <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
                                       <thead>
@@ -3773,37 +3458,26 @@ export default function App() {
                                         </tr>
                                       </thead>
                                       <tbody>
-                                        {draftFields.map((fld, idx) => {
-                                          const dispVal = fld.value;
-                                          return (
-                                            <tr
-                                              key={idx}
-                                              style={{
-                                                borderBottom: '1px solid var(--border)',
-                                                background: activeDetailIdx === idx ? 'rgba(2, 132, 199, 0.08)' : 'transparent',
-                                                cursor: 'pointer',
-                                              }}
-                                              onClick={() => handleDetailClick(idx, fld.bbox)}
-                                            >
-                                              <td style={{ padding: '6px 10px', fontWeight: 500, color: 'var(--muted)', verticalAlign: 'top' }}>
-                                                {fld.label || <span style={{ color: '#f59e0b', fontStyle: 'italic' }}>needs label</span>}
-                                              </td>
-                                              <td style={{ padding: '6px 10px', verticalAlign: 'top' }}>
-                                                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                                                  <span>{dispVal}</span>
-                                                </div>
-                                              </td>
-                                            </tr>
-                                          );
-                                        })}
+                                        {visibleFields.map(({ fld, idx }) => (
+                                          <tr
+                                            key={idx}
+                                            style={{
+                                              borderBottom: '1px solid var(--border)',
+                                              background: activeDetailIdx === idx ? 'rgba(2, 132, 199, 0.08)' : 'transparent',
+                                              cursor: 'pointer',
+                                            }}
+                                            onClick={() => handleDetailClick(idx, fld.bbox)}
+                                          >
+                                            <td style={{ padding: '6px 10px', fontWeight: 500, color: 'var(--muted)', verticalAlign: 'top' }}>
+                                              {fld.label || <span style={{ color: '#f59e0b', fontStyle: 'italic' }}>needs label</span>}
+                                            </td>
+                                            <td style={{ padding: '6px 10px', verticalAlign: 'top' }}>
+                                              <span>{fld.value}</span>
+                                            </td>
+                                          </tr>
+                                        ))}
                                       </tbody>
                                     </table>
-                                  </div>
-                                ) : (
-                                  <div>
-                                    {draftFields.map((item, idx) =>
-                                      renderFieldRow(item, idx, false)
-                                    )}
                                   </div>
                                 )}
                               </div>

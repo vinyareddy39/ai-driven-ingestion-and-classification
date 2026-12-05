@@ -16,6 +16,21 @@ export interface User {
   email: string;
 }
 
+export interface EvidenceRecord {
+  value?: string;
+  category?: string;
+  document_id?: string;
+  page?: number;
+  source_text?: string;
+  bbox?: number[] | null;
+  ocr_provider?: string;
+  ocr_confidence?: number;
+  extraction_confidence?: number;
+  validation_status?: string;
+  validator?: string;
+  verification_status?: string;
+}
+
 export interface FieldItem {
   id?: string;
   label: string;
@@ -55,6 +70,8 @@ export interface FieldItem {
   review?: boolean;
   check_reason?: string | null;
   ocr_alternative?: string | null;
+  evidence?: EvidenceRecord | null;
+  validation_status?: string | null;
 }
 
 export interface RegionItem {
@@ -113,6 +130,8 @@ export interface FileItem {
   fields: FieldItem[];
   tables?: TableItem[];
   regions?: RegionItem[];
+  ocr_provider?: string;
+  fallback_triggered?: boolean;
 }
 
 export interface BatchItem {
@@ -157,10 +176,37 @@ export interface FilePersonalDetails {
   none_found: boolean;
 }
 
+export interface PersonProfile {
+  profile_id: string;
+  display_name: string;
+  documents: Array<{ file_id: string; file_name: string }>;
+  items: Array<PersonalDetailItem & { source_file_id?: string; source_file_name?: string }>;
+  item_count: number;
+  needs_review?: boolean;
+  review_reason?: string;
+}
+
 export interface BatchPersonalDetailsResponse {
   batch_id: string;
   files_with_personal_count?: number;
   files: FilePersonalDetails[];
+  person_profiles?: PersonProfile[];
+}
+
+export interface DiscoveredCategory {
+  id: string;
+  name: string;
+  description: string;
+  file_ids: string[];
+  is_uncertain?: boolean;
+  user_modified?: boolean;
+}
+
+export interface BatchCategoriesResponse {
+  batch_id: string;
+  embedding_model: string;
+  categories: DiscoveredCategory[];
+  file_to_category: Record<string, string>;
 }
 
 async function parseJsonSafe(res: Response, fallbackMsg: string): Promise<any> {
@@ -572,6 +618,40 @@ export const api = {
     });
     if (!res.ok) throw new Error('Failed to read remaining pages');
     return await res.json();
+  },
+
+  async getBatchCategories(batchId: string, forceRecompute = false): Promise<BatchCategoriesResponse> {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/categories?force_recompute=${forceRecompute ? 'true' : 'false'}`, {
+      headers: getAuthHeader(),
+    });
+    return await parseJsonSafe(res, 'Failed to load discovered categories');
+  },
+
+  async renameBatchCategory(batchId: string, categoryId: string, newName: string, newDescription?: string): Promise<BatchCategoriesResponse> {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/categories/rename`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category_id: categoryId, new_name: newName, new_description: newDescription }),
+    });
+    return await parseJsonSafe(res, 'Failed to rename category');
+  },
+
+  async mergeBatchCategories(batchId: string, sourceCategoryId: string, targetCategoryId: string): Promise<BatchCategoriesResponse> {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/categories/merge`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_category_id: sourceCategoryId, target_category_id: targetCategoryId }),
+    });
+    return await parseJsonSafe(res, 'Failed to merge categories');
+  },
+
+  async splitBatchCategory(batchId: string, categoryId: string, fileIds: string[], newName: string): Promise<BatchCategoriesResponse> {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/categories/split`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category_id: categoryId, file_ids: fileIds, new_name: newName }),
+    });
+    return await parseJsonSafe(res, 'Failed to split category');
   },
 };
 

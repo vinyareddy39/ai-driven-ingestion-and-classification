@@ -1,0 +1,110 @@
+"""Hybrid PII extraction combining GLiNER NER, pattern detection, deduplication, and evidence tracing."""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any, Dict, List, Optional
+
+from app.core.interfaces import OCRResult
+from app.core.extraction.entity_relationships import deduplicate_entities, group_entities_by_person_and_role
+from app.core.extraction.evidence_mapper import attach_traceable_evidence
+from app.core.extraction.gliner_provider import GLiNERProvider
+
+logger = logging.getLogger("core.extraction.pii")
+
+_UNLABELED_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+_UNLABELED_PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{4}|\b\d{5}[\s\-]?\d{5}\b)")
+_UNLABELED_AADHAAR_RE = re.compile(r"\b[2-9]\d{3}[\s\-]?\d{4}[\s\-]?\d{4}\b")
+_UNLABELED_PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
+_UNLABELED_SSN_RE = re.compile(r"\b(?!000|666|9\d{2})\d{3}-\d{2}-\d{4}\b")
+
+
+def _extract_unlabeled_pattern_pii(text: str) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    if not text:
+        return found
+    for m in _UNLABELED_EMAIL_RE.finditer(text):
+        found.append({"label": "Email", "value": m.group(0), "personal_category": "Contact", "confidence": 0.92, "source": "pattern_unlabeled"})
+    for m in _UNLABELED_PAN_RE.finditer(text):
+        found.append({"label": "PAN Number", "value": m.group(0), "personal_category": "IDs", "confidence": 0.90, "source": "pattern_unlabeled"})
+    for m in _UNLABELED_SSN_RE.finditer(text):
+        found.append({"label": "SSN", "value": m.group(0), "personal_category": "IDs", "confidence": 0.90, "source": "pattern_unlabeled"})
+    for m in _UNLABELED_AADHAAR_RE.finditer(text):
+        found.append({"label": "Aadhaar Number", "value": m.group(0), "personal_category": "IDs", "confidence": 0.85, "source": "pattern_unlabeled"})
+    for m in _UNLABELED_PHONE_RE.finditer(text):
+        digits = re.sub(r"\D", "", m.group(0))
+        if 10 <= len(digits) <= 13:
+            found.append({"label": "Phone Number", "value": m.group(0).strip(), "personal_category": "Contact", "confidence": 0.82, "source": "pattern_unlabeled"})
+    return found
+
+
+class HybridPIIExtractor:
+    def extract_and_enrich(
+        self,
+        existing_fields: List[Dict[str, Any]],
+        full_text: str,
+        ocr_result: Optional[OCRResult],
+        document_id: str,
+        ocr_provider: str = "tesseract",
+        ocr_confidence: float = 0.0,
+    ) -> Dict[str, Any]:
+        combined: List[Dict[str, Any]] = [dict(f) for f in (existing_fields or [])]
+
+        try:
+            gliner = GLiNERProvider.get_singleton()
+            gliner_ents = gliner.predict_entities(full_text)
+            logger.info(f"HybridPIIExtractor GLiNER executed={gliner.is_loaded()} model={gliner.model_id} entities={len(gliner_ents)}")
+            for ent in gliner_ents:
+                combined.append(
+                    {
+                        "label": ent["label"],
+                        "value": ent["value"],
+                        "section": "GLiNER NER",
+                        "is_personal": True,
+                        "personal_category": ent["personal_category"],
+                        "confidence": ent["confidence"],
+                        "page": 1,
+                        "source": "gliner",
+                    }
+                )
+        except Exception as exc:
+            logger.warning(f"GLiNER PII step failed cleanly: {exc}", exc_info=True)
+
+        for pat in _extract_unlabeled_pattern_pii(full_text):
+            combined.append(
+                {
+                    "label": pat["label"],
+                    "value": pat["value"],
+                    "section": "Detected PII",
+                    "is_personal": True,
+                    "personal_category": pat["personal_category"],
+                    "confidence": pat["confidence"],
+                    "page": 1,
+                    "source": pat["source"],
+                }
+            )
+
+        personal = [f for f in combined if f.get("is_personal")]
+        non_personal = [f for f in combined if not f.get("is_personal")]
+
+        deduped_personal = deduplicate_entities(personal)
+        enriched_personal = attach_traceable_evidence(
+            deduped_personal,
+            ocr_result=ocr_result,
+            document_id=document_id,
+            ocr_provider=ocr_provider,
+            ocr_confidence=ocr_confidence,
+        )
+        groups = group_entities_by_person_and_role(enriched_personal)
+        return {"fields": non_personal + enriched_personal, "personal_fields": enriched_personal, "entity_groups": groups}
+
+
+_extractor_singleton: Optional[HybridPIIExtractor] = None
+
+
+def get_pii_extractor() -> HybridPIIExtractor:
+    global _extractor_singleton
+    if _extractor_singleton is None:
+        _extractor_singleton = HybridPIIExtractor()
+    return _extractor_singleton

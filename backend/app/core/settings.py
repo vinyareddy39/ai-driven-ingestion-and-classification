@@ -6,11 +6,16 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+_BACKEND_ENV_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", ".env")
+)
+
+
 class AppSettings(BaseSettings):
     """Unified application settings loaded from environment variables and .env file."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", _BACKEND_ENV_PATH),
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -115,7 +120,10 @@ class AppSettings(BaseSettings):
     )
 
     # Upload & Operational Limits
-    MAX_UPLOAD_MB: int = Field(default=200, description="Maximum single file upload limit in megabytes")
+    MAX_UPLOAD_MB: int = Field(default=500, description="Maximum single file upload limit in megabytes")
+    MAX_BATCH_MB: int = Field(default=500, description="Maximum combined batch upload size in megabytes")
+    UPLOAD_CHUNK_SIZE_BYTES: int = Field(default=4 * 1024 * 1024, description="Streaming upload chunk size in bytes")
+    BATCH_WORKERS: int = Field(default=4, description="Controlled worker pool size for batch processing")
     ALLOWED_FILE_TYPES: str = Field(
         default="image/jpeg,image/png,image/jpg,application/pdf",
         description="Comma-separated MIME types allowed for ingestion",
@@ -136,7 +144,22 @@ class AppSettings(BaseSettings):
     OCR_USE_GPU: bool = Field(default=False, description="Whether to utilize CUDA acceleration for OCR")
     OCR_MODEL: str = Field(default="microsoft/trocr-base-printed", description="HuggingFace model id for TrOCR if enabled")
     OCR_DPI: int = Field(default=200, description="DPI resolution for PDF page rendering")
-    OCR_CACHE_ENABLED: bool = Field(default=False, description="Whether to cache OCR results by file sha256 hash")
+    OCR_CACHE_ENABLED: bool = Field(default=True, description="Whether to cache OCR results by file sha256 hash")
+    HF_OCR_ENABLED: bool = Field(default=True, description="Enable Hugging Face OCR fallback models")
+    HF_MODEL_CACHE: str = Field(default="./data/hf_cache", description="Local Hugging Face model cache directory")
+    HF_DEVICE: str = Field(default="auto", description="Inference device: auto | cpu | cuda")
+    HF_TOKEN: Optional[str] = Field(default=None, description="Optional Hugging Face Hub token (backend-only)")
+    HF_TROCR_ENABLED: bool = Field(default=True, description="Enable TrOCR fallback for low-quality scans and handwriting")
+    HF_TROCR_MODEL: str = Field(default="microsoft/trocr-base-printed", description="English printed TrOCR model ID")
+    HF_TROCR_HANDWRITTEN_MODEL: str = Field(default="microsoft/trocr-base-handwritten", description="English handwritten TrOCR model ID")
+    HF_GLINER_ENABLED: bool = Field(default=True, description="Enable GLiNER PII NER extraction")
+    HF_GLINER_MODEL: str = Field(default="urchade/gliner_multi_pii-v1", description="GLiNER PII NER model ID")
+    HF_EMBEDDING_ENABLED: bool = Field(default=True, description="Enable English Hugging Face document embeddings for clustering")
+    HF_EMBEDDING_MODEL: str = Field(default="BAAI/bge-small-en-v1.5", description="English embedding model ID")
+    OCR_FALLBACK_ENABLED: bool = Field(default=True, description="Enable quality-gated multi-engine OCR fallback")
+    OCR_PADDLE_ENABLED: bool = Field(default=True, description="Use English PaddleOCR as primary scanned/image OCR engine")
+    OCR_COMPARE_RESULTS: bool = Field(default=True, description="Compare primary and fallback OCR candidates")
+    OCR_CONFIDENCE_THRESHOLD: float = Field(default=0.78, description="Minimum OCR quality threshold before fallback")
     CONFIG_PATH: str = Field(default="./config/pipeline_config.yaml")
     SCANNER_WATCH_DIR: str = Field(default="./data/scanner_watch")
     MODEL_ARTIFACTS_DIR: str = Field(default="./data/models")

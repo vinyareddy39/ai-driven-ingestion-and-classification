@@ -78,6 +78,59 @@ SUPPORTED_EXTENSIONS = {
     ".txt", ".csv", ".docx", ".xlsx", ".eml"
 }
 
+UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB streaming chunks
+
+
+def _get_max_batch_bytes() -> int:
+    mb = int(os.getenv("MAX_BATCH_MB", "500") or "500")
+    return max(1, mb) * 1024 * 1024
+
+
+def _get_batch_existing_bytes(db: Session, batch_id: str) -> int:
+    existing_files = db.query(FileModel).filter(FileModel.batch_id == batch_id).all()
+    total = 0
+    for ef in existing_files:
+        if ef.stored_path and os.path.exists(ef.stored_path):
+            try:
+                total += os.path.getsize(ef.stored_path)
+            except OSError:
+                pass
+    return total
+
+
+def _stream_save_upload(upload: UploadFile, dest_path: str, max_allowed_bytes: int) -> tuple[int, str]:
+    """Stream an UploadFile to disk in chunks, computing SHA-256 without loading 500MB into RAM."""
+    import hashlib
+
+    hasher = hashlib.sha256()
+    written = 0
+    try:
+        upload.file.seek(0)
+    except Exception:
+        pass
+    try:
+        with open(dest_path, "wb") as f_out:
+            while True:
+                chunk = upload.file.read(UPLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_allowed_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"Combined batch size exceeds the {max(1, _get_max_batch_bytes() // (1024 * 1024))} MB limit.",
+                    )
+                hasher.update(chunk)
+                f_out.write(chunk)
+    except Exception:
+        if os.path.exists(dest_path):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+        raise
+    return written, hasher.hexdigest()
+
 _persistent_worker_loop: Optional[asyncio.AbstractEventLoop] = None
 _persistent_worker_thread: Optional[threading.Thread] = None
 _loop_init_lock = threading.Lock()
@@ -155,19 +208,39 @@ def compute_cache_key(sha256: str, user_id: Optional[str] = None) -> str:
 
 
 _sqlite_write_lock = threading.RLock()
+_dispatch_lock = threading.Lock()
+_dispatched_file_ids: set[str] = set()
+_shared_worker_pool: Optional[Any] = None
+
+
+def _dispatch_files_to_pool(file_ids: List[str]) -> None:
+    """Immediately submit newly uploaded files to a shared 4-worker pool without waiting for full batch upload."""
+    global _shared_worker_pool
+    import concurrent.futures
+
+    if not file_ids:
+        return
+    with _dispatch_lock:
+        if _shared_worker_pool is None:
+            _shared_worker_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="idp_worker")
+        for fid in file_ids:
+            if fid not in _dispatched_file_ids:
+                _dispatched_file_ids.add(fid)
+                _shared_worker_pool.submit(process_file_background, fid)
 
 
 def safe_commit(db_session, max_retries=6):
-    """Safely commit database transaction with exponential backoff on SQLite busy locks."""
-    for attempt in range(max_retries):
-        try:
-            db_session.commit()
-            return
-        except Exception as e:
-            if "locked" in str(e).lower() and attempt < max_retries - 1:
-                time.sleep(0.15 * (2 ** attempt))
-                continue
-            raise
+    """Safely commit database transaction with RLock + exponential backoff on SQLite busy locks."""
+    with _sqlite_write_lock:
+        for attempt in range(max_retries):
+            try:
+                db_session.commit()
+                return
+            except Exception as e:
+                if "locked" in str(e).lower() and attempt < max_retries - 1:
+                    time.sleep(0.10 * (2 ** attempt))
+                    continue
+                raise
 
 
 def process_file_background(file_id: str, db_url: Optional[str] = None, force_fresh: bool = False):
@@ -447,6 +520,24 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
         except Exception as _spe:
             logger.debug(f"Single-pass extraction fallback to layout_extractor: {_spe}")
 
+        try:
+            from app.core.extraction.pii_extractor import get_pii_extractor
+
+            _full_text_for_pii = pipe_res.get("full_text") or "\n".join(
+                str(v) for _, v in sorted((pipe_res.get("raw_text_by_page") or {}).items())
+            )
+            _hybrid = get_pii_extractor().extract_and_enrich(
+                existing_fields=extracted_fields,
+                full_text=_full_text_for_pii,
+                ocr_result=pipe_res.get("ocr_result"),
+                document_id=str(f.id),
+                ocr_provider=str(pipe_res.get("ocr_provider") or f.provider_name or "tesseract"),
+            )
+            if _hybrid.get("fields"):
+                extracted_fields = _hybrid["fields"]
+        except Exception as _he:
+            logger.warning(f"Hybrid PII enrichment skipped cleanly: {_he}")
+
         # Sort fields: keep top-to-bottom reading order intact
         sorted_details = extracted_fields
 
@@ -546,6 +637,8 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                     f"Low confidence ({round(float(d.get('confidence', 1.0)) * 100)}%)" if float(d.get("confidence", 1.0)) < 0.85 else None
                 ),
                 "ocr_alternative": _clean_pg_text(d.get("ocr_alternative")),
+                "evidence": d.get("evidence"),
+                "validation_status": d.get("validation_status"),
             }
             new_fields.append(FieldModel(
                 file_id=f.id,
@@ -697,12 +790,16 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                                 else None
                             ),
                             "ocr_alternative": _m.get("ocr_alternative"),
+                            "evidence": _m.get("evidence"),
+                            "validation_status": _m.get("validation_status"),
                         })
 
                 _timings_payload = {
                     "queue_wait_ms": queue_wait_ms,
                     "total_ms": total_ms,
                     "provider": "generalized_pipeline",
+                    "ocr_provider": pipe_res.get("ocr_provider") or f.provider_name or "local_ocr",
+                    "fallback_triggered": bool(pipe_res.get("fallback_triggered", False)),
                     "details_count": len(new_fields),
                     "sensitive_count": sens_count,
                     "type_confidence": pipe_res.get("type_confidence", 0.95),
@@ -776,13 +873,38 @@ def process_batch_background(batch_id: str):
     if not file_ids:
         return
 
-    # Blazing speed: 4 parallel workers across hybrid fast text / vision pipeline
+    # Pre-warm AI singletons once before dispatching workers so 4 threads don't contend on cold load
+    try:
+        from app.core.settings import get_app_settings
+        _s = get_app_settings()
+        if getattr(_s, "OCR_PADDLE_ENABLED", True):
+            from app.core.ocr.paddle_provider import PaddleOCRProvider
+            PaddleOCRProvider.get_singleton("en")._ensure_loaded()
+        if getattr(_s, "HF_GLINER_ENABLED", True):
+            from app.core.extraction.gliner_provider import GLiNERProvider
+            GLiNERProvider.get_singleton()._ensure_loaded()
+    except Exception:
+        pass
+
+    # Prioritize smaller / faster files first so initial results appear within seconds
+    db_sort = SessionLocal()
+    try:
+        rows = db_sort.query(FileModel).filter(FileModel.batch_id == batch_id).all()
+        rows.sort(key=lambda r: os.path.getsize(r.stored_path) if (r.stored_path and os.path.exists(r.stored_path)) else 0)
+        file_ids = [r.id for r in rows]
+    finally:
+        db_sort.close()
+
+    # Controlled concurrency across 4 workers
     workers = 4
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = []
         for fid in file_ids:
-            # Check cancellation before dispatching
+            with _dispatch_lock:
+                if fid in _dispatched_file_ids:
+                    continue
+                _dispatched_file_ids.add(fid)
             check_db = SessionLocal()
             try:
                 b_exists = check_db.query(BatchModel).filter(BatchModel.id == batch_id).first()
@@ -792,10 +914,9 @@ def process_batch_background(batch_id: str):
                 check_db.close()
 
             futures.append(executor.submit(process_file_background, fid))
-            # Minimal 0.2s stagger between worker thread dispatches
-            time.sleep(0.2)
 
-        concurrent.futures.wait(futures)
+        if futures:
+            concurrent.futures.wait(futures)
 
 
 @router.post("/batches", status_code=status.HTTP_201_CREATED)
@@ -836,23 +957,22 @@ def create_batch(
             }
 
         saved_files = []
-        max_upload_bytes = int(os.getenv("MAX_UPLOAD_MB", "200")) * 1024 * 1024
+        max_batch_bytes = _get_max_batch_bytes()
+        cumulative_bytes = _get_batch_existing_bytes(db, batch.id)
         for idx, upload in enumerate(files):
             filename = upload.filename or ""
             ext = os.path.splitext(filename)[1].lower()
             if ext not in SUPPORTED_EXTENSIONS:
                 continue
 
-            file_bytes = upload.file.read()
-            if len(file_bytes) > max_upload_bytes:
-                max_mb = max_upload_bytes // (1024 * 1024)
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"File '{filename}' exceeds maximum allowed upload size limit of {max_mb} MB.",
-                )
-            sha256 = compute_sha256(file_bytes)
-
+            safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", upload.filename or "doc")
             clean_original_name = re.sub(r"\.\.+", "", os.path.basename(filename or safe_filename)).lstrip("._") or "document.pdf"
+            file_id = str(uuid.uuid4())
+            stored_path = os.path.join(STORAGE_DIR, f"{file_id}_{safe_filename}")
+
+            remaining_bytes = max(0, max_batch_bytes - cumulative_bytes)
+            file_size, sha256 = _stream_save_upload(upload, stored_path, remaining_bytes)
+            cumulative_bytes += file_size
 
             earlier_in_batch = next((sf for sf in saved_files if sf.sha256 == sha256), None)
             if earlier_in_batch:
@@ -869,12 +989,6 @@ def create_batch(
                     .first()
                 )
                 dup_name = dup_file.original_name if dup_file else None
-
-            safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", upload.filename or "doc")
-            file_id = str(uuid.uuid4())
-            stored_path = os.path.join(STORAGE_DIR, f"{file_id}_{safe_filename}")
-            with open(stored_path, "wb") as f_out:
-                f_out.write(file_bytes)
 
             if idx < len(rel_list):
                 rel_path = rel_list[idx]
@@ -947,23 +1061,22 @@ def append_files_to_batch(
                 rel_dict = {}
 
         saved_files = []
-        max_upload_bytes = int(os.getenv("MAX_UPLOAD_MB", "200")) * 1024 * 1024
+        max_batch_bytes = _get_max_batch_bytes()
+        cumulative_bytes = _get_batch_existing_bytes(db, batch.id)
         for idx, upload in enumerate(files):
             filename = upload.filename or ""
             ext = os.path.splitext(filename)[1].lower()
             if ext not in SUPPORTED_EXTENSIONS:
                 continue
 
-            file_bytes = upload.file.read()
-            if len(file_bytes) > max_upload_bytes:
-                max_mb = max_upload_bytes // (1024 * 1024)
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"File '{filename}' exceeds maximum allowed upload size limit of {max_mb} MB.",
-                )
-            sha256 = compute_sha256(file_bytes)
-
+            safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", upload.filename or "doc")
             clean_original_name = re.sub(r"\.\.+", "", os.path.basename(filename or safe_filename)).lstrip("._") or "document.pdf"
+            file_id = str(uuid.uuid4())
+            stored_path = os.path.join(STORAGE_DIR, f"{file_id}_{safe_filename}")
+
+            remaining_bytes = max(0, max_batch_bytes - cumulative_bytes)
+            file_size, sha256 = _stream_save_upload(upload, stored_path, remaining_bytes)
+            cumulative_bytes += file_size
 
             earlier_in_batch = next((sf for sf in saved_files if sf.sha256 == sha256), None)
             if earlier_in_batch:
@@ -980,12 +1093,6 @@ def append_files_to_batch(
                     .first()
                 )
                 dup_name = dup_file.original_name if dup_file else None
-
-            safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", upload.filename or "doc")
-            file_id = str(uuid.uuid4())
-            stored_path = os.path.join(STORAGE_DIR, f"{file_id}_{safe_filename}")
-            with open(stored_path, "wb") as f_out:
-                f_out.write(file_bytes)
 
             if idx < len(rel_list):
                 rel_path = rel_list[idx]
@@ -1015,6 +1122,14 @@ def append_files_to_batch(
         total_count = db.query(FileModel).filter(FileModel.batch_id == batch.id).count()
         batch.name = f"Batch · {total_count} files"
         safe_commit(db)
+
+        # Start processing newly arrived chunk immediately while remaining files upload
+        if saved_files:
+            sorted_saved = sorted(
+                saved_files,
+                key=lambda r: os.path.getsize(r.stored_path) if (r.stored_path and os.path.exists(r.stored_path)) else 0,
+            )
+            _dispatch_files_to_pool([sf.id for sf in sorted_saved])
 
         return {
             "batch_id": batch.id,
@@ -1149,6 +1264,8 @@ def get_batch(
                 "in_more_details": meta.get("in_more_details", False),
                 "is_promoted": meta.get("is_promoted", True),
                 "added_by_app": bool(meta.get("added_by_app", False)),
+                "evidence": meta.get("evidence"),
+                "validation_status": meta.get("validation_status"),
                 "review": bool(meta.get("review", False) or (fld.confidence is not None and fld.confidence < 0.85)),
                 "check_reason": meta.get("check_reason") or (
                     f"Low confidence ({round(float(fld.confidence or 0.90) * 100)}%)"
@@ -1364,8 +1481,10 @@ def get_batch(
             "pipeline_version": getattr(f, "pipeline_version", "2.3.0"),
             "registry_version": getattr(f, "registry_version", "2.3.0"),
             "provider": f.provider_name or timings_dict.get("provider", "local_ocr"),
+            "ocr_provider": timings_dict.get("ocr_provider") or f.provider_name or "local_ocr",
             "model": f.model_name or timings_dict.get("model", "default"),
             "is_fallback": f.is_fallback or timings_dict.get("is_fallback", False),
+            "fallback_triggered": bool(timings_dict.get("fallback_triggered") or f.is_fallback),
             "timings": timings_dict,
             "fields": fields_data,
             "tables": json.loads(f.tables_data) if getattr(f, "tables_data", None) else [],
@@ -1478,6 +1597,10 @@ def get_batch_personal_details(
 
             _sp_fallback = extract_all_fields_single_pass(pages_text, f.stored_path or "")
             ai_items = [fld for fld in (_sp_fallback.get("fields") or []) if fld.get("is_personal")]
+            if not ai_items and pages_text:
+                from app.core.extraction.pii_extractor import get_pii_extractor
+                _fb_text = "\n".join(str(v) for _, v in sorted(pages_text.items()))
+                ai_items = get_pii_extractor().extract_and_enrich([], _fb_text, None, str(f.id)).get("personal_fields", [])
             timings_dict["personal_details_cache_v3"] = ai_items
             db.query(FileModel).filter(FileModel.id == f.id).update(
                 {"stage_timings": json.dumps(timings_dict)},
@@ -1504,6 +1627,8 @@ def get_batch_personal_details(
             "file_id": f.id,
             "file_name": f.original_name,
             "doc_type": f.doc_type or "Unknown",
+            "ocr_provider": timings_dict.get("ocr_provider") or f.provider_name or "local_ocr",
+            "fallback_triggered": bool(timings_dict.get("fallback_triggered") or f.is_fallback),
             "items": items,
             "none_found": len(items) == 0,
         })
@@ -1512,13 +1637,124 @@ def get_batch_personal_details(
         with _sqlite_write_lock:
             safe_commit(db)
 
+    from app.core.extraction.entity_relationships import associate_entities_across_batch
+
+    person_profiles = associate_entities_across_batch(grouped_files)
     files_with_personal_count = sum(1 for fl in grouped_files if not fl["none_found"])
-    logger.info(f"Served personal-details for batch {batch_id} ({len(grouped_files)} files)")
+    logger.info(f"Served personal-details for batch {batch_id} ({len(grouped_files)} files, {len(person_profiles)} profiles)")
     return {
         "batch_id": batch.id,
         "files_with_personal_count": files_with_personal_count,
         "files": grouped_files,
+        "person_profiles": person_profiles,
     }
+
+
+class RenameCategoryRequest(BaseModel):
+    category_id: str
+    new_name: str
+    new_description: Optional[str] = None
+
+
+class MergeCategoryRequest(BaseModel):
+    source_category_id: str
+    target_category_id: str
+
+
+class SplitCategoryRequest(BaseModel):
+    category_id: str
+    file_ids: List[str]
+    new_name: str
+
+
+@router.get("/batches/{batch_id}/categories")
+def get_batch_categories(
+    batch_id: str,
+    force_recompute: bool = False,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    from app.core.clustering.category_discovery import discover_batch_categories
+
+    docs_payload = []
+    for f in batch.files:
+        try:
+            timings_dict = json.loads(f.stage_timings) if f.stage_timings else {}
+        except Exception:
+            timings_dict = {}
+        try:
+            raw_text = json.loads(f.raw_text_by_page) if getattr(f, "raw_text_by_page", None) else {}
+        except Exception:
+            raw_text = {}
+        docs_payload.append({
+            "id": f.id,
+            "name": f.original_name,
+            "type": f.doc_type or "Unknown",
+            "type_confidence": timings_dict.get("type_confidence", 0.5),
+            "status": f.status,
+            "document_summary": getattr(f, "document_summary", None),
+            "raw_text_by_page": raw_text,
+            "fields": [{"label": fld.label, "value": fld.value} for fld in f.fields],
+        })
+    return discover_batch_categories(batch_id, docs_payload, force_recompute=force_recompute)
+
+
+@router.post("/batches/{batch_id}/categories/rename")
+def rename_batch_category(
+    batch_id: str,
+    payload: RenameCategoryRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    from app.core.clustering.category_discovery import rename_category
+
+    try:
+        return rename_category(batch_id, payload.category_id, payload.new_name, payload.new_description)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/batches/{batch_id}/categories/merge")
+def merge_batch_categories(
+    batch_id: str,
+    payload: MergeCategoryRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    from app.core.clustering.category_discovery import merge_categories
+
+    try:
+        return merge_categories(batch_id, payload.source_category_id, payload.target_category_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/batches/{batch_id}/categories/split")
+def split_batch_category(
+    batch_id: str,
+    payload: SplitCategoryRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    from app.core.clustering.category_discovery import split_category
+
+    try:
+        return split_category(batch_id, payload.category_id, payload.file_ids, payload.new_name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 class MarkPersonalRequest(BaseModel):
@@ -2815,18 +3051,29 @@ def get_file_page_image(
         except Exception as e:
             logger.warning(f"Error decoding preview_data for {file_id}: {e}")
 
-    # 2. Render from disk if stored path exists
+    # 2. Render from disk if stored path exists (supports multi-frame images & tall stacked images)
     if f.stored_path and os.path.exists(f.stored_path):
         try:
             ext = os.path.splitext(f.stored_path)[1].lower()
-            if ext in (".tif", ".tiff"):
+            if ext in (".tif", ".tiff", ".png", ".apng", ".gif", ".webp", ".jpg", ".jpeg", ".bmp"):
                 from PIL import Image, ImageSequence
                 with Image.open(f.stored_path) as pil_img:
-                    frames = list(ImageSequence.Iterator(pil_img))
-                    target_idx = max(0, min(len(frames) - 1, page_num - 1))
-                    buf = io.BytesIO()
-                    frames[target_idx].convert("RGB").save(buf, format="PNG")
-                    return Response(content=buf.getvalue(), media_type="image/png")
+                    n_frames = getattr(pil_img, "n_frames", 1)
+                    if n_frames > 1:
+                        frames = list(ImageSequence.Iterator(pil_img))
+                        target_idx = max(0, min(len(frames) - 1, page_num - 1))
+                        buf = io.BytesIO()
+                        frames[target_idx].convert("RGB").save(buf, format="PNG")
+                        return Response(content=buf.getvalue(), media_type="image/png")
+                import cv2
+                from app.core.layout_extractor import split_tall_image_into_pages
+                raw_img = cv2.imread(f.stored_path)
+                if raw_img is not None:
+                    slices = split_tall_image_into_pages(raw_img)
+                    if len(slices) > 1:
+                        target_idx = max(0, min(len(slices) - 1, page_num - 1))
+                        _, s_buf = cv2.imencode(".png", slices[target_idx])
+                        return Response(content=s_buf.tobytes(), media_type="image/png")
             png_bytes = render_page_to_png_bytes(f.stored_path, page_num=page_num, dpi=150)
             if page_num == 1 and not f.preview_data:
                 import base64
