@@ -278,6 +278,81 @@ export const api = {
     files: File[],
     relativePaths: string[]
   ): Promise<{ batch_id: string; added_count: number; total_count: number }> {
+    // Try direct browser -> Cloudflare R2 presigned upload when STORAGE_BACKEND=s3
+    if (files.length > 0) {
+      try {
+        const first = files[0];
+        const probeRes = await fetch(`${API_BASE}/batches/${batchId}/presign`, {
+          method: 'POST',
+          headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: first.name,
+            size_bytes: first.size,
+            content_type: first.type || 'application/octet-stream',
+          }),
+        });
+        if (probeRes.status === 413) {
+          throw new Error(await probeRes.text());
+        }
+        if (probeRes.ok) {
+          const firstPresign = await probeRes.json();
+          if (firstPresign.direct_upload) {
+            let totalCount = 0;
+            for (let i = 0; i < files.length; i++) {
+              const f = files[i];
+              const pInfo =
+                i === 0
+                  ? firstPresign
+                  : await (async () => {
+                      const r = await fetch(`${API_BASE}/batches/${batchId}/presign`, {
+                        method: 'POST',
+                        headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          filename: f.name,
+                          size_bytes: f.size,
+                          content_type: f.type || 'application/octet-stream',
+                        }),
+                      });
+                      if (!r.ok) throw new Error(await r.text());
+                      return r.json();
+                    })();
+
+              let putRetries = 3;
+              while (putRetries > 0) {
+                const putRes = await fetch(pInfo.upload_url, {
+                  method: 'PUT',
+                  headers: { 'Content-Type': pInfo.content_type || 'application/octet-stream' },
+                  body: f,
+                });
+                if (putRes.ok) break;
+                putRetries--;
+                if (putRetries === 0) throw new Error(`Direct upload failed for ${f.name} (${putRes.status})`);
+                await new Promise((r) => setTimeout(r, 1000));
+              }
+
+              const compRes = await fetch(`${API_BASE}/batches/${batchId}/files/complete`, {
+                method: 'POST',
+                headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  file_id: pInfo.file_id,
+                  object_key: pInfo.object_key,
+                  filename: f.name,
+                  relative_path: relativePaths[f.name] || f.name,
+                }),
+              });
+              if (!compRes.ok) throw new Error(await compRes.text());
+              const compData = await compRes.json();
+              totalCount = compData.total_count || totalCount + 1;
+            }
+            return { batch_id: batchId, added_count: files.length, total_count: totalCount };
+          }
+        }
+      } catch (directErr: any) {
+        if (String(directErr?.message || '').includes('500 MB')) throw directErr;
+        // Fall back to standard multipart upload when direct R2 upload is unavailable
+      }
+    }
+
     const formData = new FormData();
     files.forEach((f) => formData.append('files', f));
     formData.append('relative_paths', JSON.stringify(relativePaths));

@@ -144,13 +144,16 @@ class S3Storage(Storage):
         from botocore.config import Config
         settings = get_app_settings()
 
-        endpoint_url = settings.S3_ENDPOINT_URL or (
-            f"http://{settings.MINIO_ENDPOINT}" if hasattr(settings, "MINIO_ENDPOINT") and settings.MINIO_ENDPOINT else None
+        endpoint_url = (
+            settings.R2_ENDPOINT_URL
+            or settings.S3_ENDPOINT_URL
+            or (f"https://{settings.R2_ACCOUNT_ID}.r2.cloudflarestorage.com" if getattr(settings, "R2_ACCOUNT_ID", None) else None)
+            or (f"http://{settings.MINIO_ENDPOINT}" if hasattr(settings, "MINIO_ENDPOINT") and settings.MINIO_ENDPOINT else None)
         )
-        access_key = settings.S3_ACCESS_KEY or getattr(settings, "MINIO_ACCESS_KEY", None)
-        secret_key = settings.S3_SECRET_KEY or getattr(settings, "MINIO_SECRET_KEY", None)
-        region = settings.S3_REGION or "us-east-1"
-        self.bucket = settings.S3_BUCKET or getattr(settings, "MINIO_BUCKET", "ecm-raw-assets")
+        access_key = settings.R2_ACCESS_KEY_ID or settings.S3_ACCESS_KEY or getattr(settings, "MINIO_ACCESS_KEY", None)
+        secret_key = settings.R2_SECRET_ACCESS_KEY or settings.S3_SECRET_KEY or getattr(settings, "MINIO_SECRET_KEY", None)
+        region = "auto" if (settings.R2_ACCOUNT_ID or settings.R2_ENDPOINT_URL) else (settings.S3_REGION or "us-east-1")
+        self.bucket = settings.R2_BUCKET_NAME or settings.S3_BUCKET or getattr(settings, "MINIO_BUCKET", "ecm-raw-assets")
 
         self.client = boto3.client(
             "s3",
@@ -207,6 +210,27 @@ class S3Storage(Storage):
     def get_object_size(self, key: str) -> int:
         resp = self.client.head_object(Bucket=self.bucket, Key=key)
         return int(resp["ContentLength"])
+
+    def generate_presigned_put_url(
+        self, key: str, content_type: str = "application/octet-stream", expires_in: int = 900
+    ) -> str:
+        """Generate a short-lived presigned PUT URL for direct browser -> Cloudflare R2 upload."""
+        return self.client.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": self.bucket,
+                "Key": key,
+                "ContentType": content_type,
+            },
+            ExpiresIn=expires_in,
+            HttpMethod="PUT",
+        )
+
+    def download_to_path(self, key: str, local_path: str) -> str:
+        """Download an object from R2/S3 directly to a local file path."""
+        os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
+        self.client.download_file(Bucket=self.bucket, Key=key, Filename=str(local_path))
+        return local_path
 
     def exists(self, key: str) -> bool:
         try:

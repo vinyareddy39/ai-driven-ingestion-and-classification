@@ -1,0 +1,38 @@
+# ARM64-compatible Dockerfile (for Oracle Cloud Ampere A1 / Linux aarch64)
+FROM --platform=linux/arm64 python:3.11-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_DEVICE=cpu \
+    FLAGS_use_mkldnn=0
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    poppler-utils \
+    tesseract-ocr \
+    tesseract-ocr-eng \
+    libgomp1 \
+    libgl1 \
+    libglib2.0-0 \
+    libmagic1 \
+    libpq-dev \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY backend/requirements.txt .
+RUN pip install --upgrade pip \
+    && pip install --index-url https://download.pytorch.org/whl/cpu torch \
+    && pip install -r requirements.txt
+
+COPY backend/ .
+
+RUN useradd -m -u 1000 appuser && chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 8000
+
+# API Server default; override command to `python -m app.workers.batch_worker` for standalone worker
+CMD ["sh", "-c", "uvicorn app.api.app:app --host 0.0.0.0 --port ${PORT:-8000}"]

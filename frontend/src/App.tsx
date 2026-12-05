@@ -219,7 +219,6 @@ export default function App() {
         if (controller.signal.aborted || err?.name === 'AbortError' || err?.name === 'RenderingCancelledException') {
           return;
         }
-        console.error('Preview failed:', err);
         setPreviewObjectUrl(null);
         setPreviewError(err?.message || 'Preview failed');
       } finally {
@@ -387,9 +386,11 @@ export default function App() {
     if (view !== 'proc' || !currentBatchId) return;
 
     let isMounted = true;
+    let consecutiveFailures = 0;
     const interval = setInterval(async () => {
       try {
         const b = await api.getBatch(currentBatchId);
+        consecutiveFailures = 0;
         if (!isMounted) return;
         setBatch(b);
 
@@ -404,12 +405,21 @@ export default function App() {
           }, 800);
         }
       } catch (err: any) {
+        if (err?.status === 401 || err?.message?.includes('401')) {
+          clearInterval(interval);
+          setView('auth');
+          return;
+        }
         if (err?.status === 404 || err?.message?.includes('404')) {
           clearInterval(interval);
           setBatch(null);
           setCurrentBatchId(null);
           setView('dash');
           return;
+        }
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= 5) {
+          clearInterval(interval);
         }
       }
     }, 1000);
@@ -1100,7 +1110,7 @@ export default function App() {
       setSavedToast('Document type updated');
       setTimeout(() => setSavedToast(''), 3000);
     } catch (err: any) {
-      console.error('Failed to update document type:', err);
+      // Handled silently; UI keeps prior document type
     }
   };
 
@@ -1143,7 +1153,7 @@ export default function App() {
       try {
         await api.deleteBatch(currentBatchId);
       } catch (err) {
-        console.error('Delete error:', err);
+        // Ignore clear-batch delete errors when resetting local view
       }
     }
     clearLocalPreviewCaches();
@@ -3278,7 +3288,6 @@ export default function App() {
                               alt={`Original document ${f.name} page ${previewPage}`}
                               style={{ display: 'block', width: '100%', height: 'auto' }}
                               onError={() => {
-                                console.error('Preview image decode failed for', f.name);
                                 setPreviewError('Preview failed');
                               }}
                             />

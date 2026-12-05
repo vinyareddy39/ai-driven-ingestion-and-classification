@@ -43,6 +43,14 @@ class PaddleOCRProvider:
     def is_loaded(self) -> bool:
         return self._engine is not None
 
+    def unload(self) -> None:
+        """Release PaddleOCR engine and page cache under memory pressure."""
+        with self._load_lock:
+            self._engine = None
+            self._page_cache.clear()
+        import gc
+        gc.collect()
+
     def _ensure_loaded(self) -> bool:
         if self._engine is not None:
             return True
@@ -58,11 +66,13 @@ class PaddleOCRProvider:
                     pass
                 from paddleocr import PaddleOCR
 
-                logger.info(f"Loading PaddleOCR lang={self.lang} (English PP-OCRv5_mobile det+rec, cpu_threads=8)")
+                cfg_threads = int(getattr(get_app_settings(), "OCR_CPU_THREADS", 0) or 0)
+                cpu_threads = cfg_threads if cfg_threads > 0 else min(8, max(1, os.cpu_count() or 2))
+                logger.info(f"Loading PaddleOCR lang={self.lang} (English PP-OCRv5_mobile det+rec, cpu_threads={cpu_threads})")
                 try:
                     self._engine = PaddleOCR(
                         lang=self.lang,
-                        cpu_threads=8,
+                        cpu_threads=cpu_threads,
                         text_detection_model_name="PP-OCRv5_mobile_det",
                         text_recognition_model_name="en_PP-OCRv5_mobile_rec",
                         use_doc_orientation_classify=False,
@@ -73,7 +83,7 @@ class PaddleOCRProvider:
                 except Exception:
                     self._engine = PaddleOCR(
                         lang=self.lang,
-                        cpu_threads=8,
+                        cpu_threads=cpu_threads,
                         use_doc_orientation_classify=False,
                         use_doc_unwarping=False,
                         use_textline_orientation=False,

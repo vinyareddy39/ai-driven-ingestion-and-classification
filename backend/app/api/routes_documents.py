@@ -33,6 +33,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
+from app.core.settings import get_app_settings
 
 from app.core.jwt_auth import get_current_user, get_optional_user
 from app.models.db import (
@@ -213,16 +214,61 @@ _dispatched_file_ids: set[str] = set()
 _shared_worker_pool: Optional[Any] = None
 
 
+def _resolve_local_processing_path(stored_path: str, filename: str) -> Tuple[str, bool]:
+    """Return (local_path, is_temp_download). Downloads R2/S3 objects on demand for processing."""
+    if stored_path and (stored_path.startswith("s3://") or stored_path.startswith("r2://")):
+        import tempfile
+        from app.adapters.storage import get_storage_adapter
+
+        adapter = get_storage_adapter()
+        # Strip scheme + bucket: s3://bucket/key -> key
+        without_scheme = stored_path.split("://", 1)[1]
+        key = without_scheme.split("/", 1)[1] if "/" in without_scheme else without_scheme
+        ext = os.path.splitext(filename or key)[1] or ".bin"
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix="docproc_", suffix=ext)
+        os.close(tmp_fd)
+        adapter.download_to_path(key, tmp_path)
+        return tmp_path, True
+    return stored_path, False
+
+
 def _dispatch_files_to_pool(file_ids: List[str]) -> None:
-    """Immediately submit newly uploaded files to a shared 4-worker pool without waiting for full batch upload."""
+    """Dispatch newly uploaded files to either an external worker queue or the configured in-process pool."""
     global _shared_worker_pool
     import concurrent.futures
 
     if not file_ids:
         return
+
+    settings = get_app_settings()
+    if getattr(settings, "WORKER_MODE", "inprocess").strip().lower() == "external":
+        from app.models.db import PipelineJobModel, get_db_session
+
+        jdb = get_db_session()
+        try:
+            for fid in file_ids:
+                job_id = f"batch_{fid}"
+                existing = jdb.query(PipelineJobModel).filter(PipelineJobModel.job_id == job_id).first()
+                if not existing:
+                    jdb.add(
+                        PipelineJobModel(
+                            job_id=job_id,
+                            queue_name="batch_files",
+                            payload_json=json.dumps({"file_id": fid}),
+                            status="QUEUED",
+                        )
+                    )
+            safe_commit(jdb)
+        finally:
+            jdb.close()
+        return
+
+    max_workers = max(1, int(getattr(settings, "BATCH_WORKERS", 4) or 4))
     with _dispatch_lock:
         if _shared_worker_pool is None:
-            _shared_worker_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="idp_worker")
+            _shared_worker_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="idp_worker"
+            )
         for fid in file_ids:
             if fid not in _dispatched_file_ids:
                 _dispatched_file_ids.add(fid)
@@ -321,11 +367,23 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
         error_category = None
         last_error = None
 
+        local_proc_path, is_temp_dl = _resolve_local_processing_path(f.stored_path, f.original_name)
+        timeout_sec = max(30, int(getattr(get_app_settings(), "OCR_TASK_TIMEOUT_SEC", 120) or 120))
         for attempt in range(1, MAX_RETRIES + 1):
             try:
+                import concurrent.futures
+
                 pipeline_engine = GeneralizedDocumentPipeline()
-                pipe_res = pipeline_engine.process_file(f.stored_path)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as tpool:
+                    fut = tpool.submit(pipeline_engine.process_file, local_proc_path)
+                    pipe_res = fut.result(timeout=timeout_sec)
                 break
+            except concurrent.futures.TimeoutError:
+                last_error = f"Processing timed out after {timeout_sec}s"
+                logger.warning(f"Timeout processing {f.original_name} (attempt {attempt}/{MAX_RETRIES})")
+                if attempt == MAX_RETRIES:
+                    error_category = "timeout"
+                    break
             except PasswordProtectedException:
                 error_category = "password"
                 last_error = "This file is password protected."
@@ -826,7 +884,6 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 safe_commit(db)
 
         # Ephemeral storage cleanup: keep file for zip export if ALLOW_LOCAL_EXPORT is True
-        from app.core.config import get_app_settings
         app_settings = get_app_settings()
         if getattr(app_settings, "DELETE_UPLOAD_AFTER_PROCESSING", False) and not getattr(app_settings, "ALLOW_LOCAL_EXPORT", True):
             if os.path.exists(f.stored_path):
@@ -852,6 +909,16 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
             except Exception:
                 pass
     finally:
+        if "is_temp_dl" in locals() and is_temp_dl and "local_proc_path" in locals() and os.path.exists(local_proc_path):
+            try:
+                os.remove(local_proc_path)
+            except OSError:
+                pass
+        try:
+            from app.core.memory_monitor import release_unused_models_if_needed
+            release_unused_models_if_needed()
+        except Exception:
+            pass
         db.close()
 
 
@@ -868,23 +935,23 @@ def process_batch_background(batch_id: str):
         files = db.query(FileModel).filter(FileModel.batch_id == batch_id).all()
         file_ids = [f.id for f in files]
     finally:
+        if "is_temp_dl" in locals() and is_temp_dl and "local_proc_path" in locals() and os.path.exists(local_proc_path):
+            try:
+                os.remove(local_proc_path)
+            except OSError:
+                pass
+        try:
+            from app.core.memory_monitor import release_unused_models_if_needed
+            release_unused_models_if_needed()
+        except Exception:
+            pass
         db.close()
 
     if not file_ids:
         return
 
-    # Pre-warm AI singletons once before dispatching workers so 4 threads don't contend on cold load
-    try:
-        from app.core.settings import get_app_settings
-        _s = get_app_settings()
-        if getattr(_s, "OCR_PADDLE_ENABLED", True):
-            from app.core.ocr.paddle_provider import PaddleOCRProvider
-            PaddleOCRProvider.get_singleton("en")._ensure_loaded()
-        if getattr(_s, "HF_GLINER_ENABLED", True):
-            from app.core.extraction.gliner_provider import GLiNERProvider
-            GLiNERProvider.get_singleton()._ensure_loaded()
-    except Exception:
-        pass
+    # Models load strictly on-demand inside each stage (PaddleOCR only for scanned pages,
+    # TrOCR only on fallback, GLiNER only during PII/classification, BGE only for semantic search).
 
     # Prioritize smaller / faster files first so initial results appear within seconds
     db_sort = SessionLocal()
@@ -1142,6 +1209,115 @@ def append_files_to_batch(
         logger.error(f"Error appending files to batch {batch_id}: {e}", exc_info=True)
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to append files: {str(e)}")
+
+
+class PresignUploadRequest(BaseModel):
+    filename: str
+    size_bytes: int
+    content_type: str = "application/octet-stream"
+
+
+class CompleteDirectUploadRequest(BaseModel):
+    file_id: str
+    object_key: str
+    filename: str
+    relative_path: Optional[str] = None
+    sha256: Optional[str] = None
+
+
+@router.post("/batches/{batch_id}/presign")
+def presign_batch_file_upload(
+    batch_id: str,
+    payload: PresignUploadRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Generate a presigned Cloudflare R2 PUT URL for direct browser upload when STORAGE_BACKEND=s3."""
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    ext = os.path.splitext(payload.filename or "")[1].lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Unsupported file type: {ext or 'unknown'}")
+
+    if payload.size_bytes <= 0:
+        raise HTTPException(status_code=400, detail="File size must be greater than 0 bytes")
+
+    max_batch_bytes = _get_max_batch_bytes()
+    cumulative_bytes = _get_batch_existing_bytes(db, batch.id)
+    if cumulative_bytes + payload.size_bytes > max_batch_bytes:
+        raise HTTPException(status_code=413, detail="Combined batch size exceeds the 500 MB limit.")
+
+    settings = get_app_settings()
+    if getattr(settings, "STORAGE_BACKEND", "local").lower() not in ("s3", "minio"):
+        return {"direct_upload": False}
+
+    from app.adapters.storage import S3Storage
+
+    adapter = S3Storage()
+    file_id = str(uuid.uuid4())
+    safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", payload.filename or "doc")
+    object_key = f"batches/{user.id}/{batch.id}/{file_id}_{safe_filename}"
+    upload_url = adapter.generate_presigned_put_url(object_key, content_type=payload.content_type or "application/octet-stream")
+    return {
+        "direct_upload": True,
+        "file_id": file_id,
+        "object_key": object_key,
+        "upload_url": upload_url,
+        "content_type": payload.content_type or "application/octet-stream",
+    }
+
+
+@router.post("/batches/{batch_id}/files/complete", status_code=status.HTTP_201_CREATED)
+def complete_direct_r2_upload(
+    batch_id: str,
+    payload: CompleteDirectUploadRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Register a directly uploaded R2 object in the batch and dispatch it for processing."""
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    expected_prefix = f"batches/{user.id}/{batch.id}/"
+    if not payload.object_key.startswith(expected_prefix):
+        raise HTTPException(status_code=403, detail="Invalid object key for this batch")
+
+    from app.adapters.storage import S3Storage
+
+    adapter = S3Storage()
+    if not adapter.exists(payload.object_key):
+        raise HTTPException(status_code=400, detail="Uploaded object not found in storage")
+
+    obj_size = adapter.get_object_size(payload.object_key)
+    max_batch_bytes = _get_max_batch_bytes()
+    if _get_batch_existing_bytes(db, batch.id) + obj_size > max_batch_bytes:
+        adapter.delete(payload.object_key)
+        raise HTTPException(status_code=413, detail="Combined batch size exceeds the 500 MB limit.")
+
+    clean_name = re.sub(r"\.\.+", "", os.path.basename(payload.filename)).lstrip("._") or "document.pdf"
+    sha256_val = payload.sha256 or hashlib.sha256(f"{payload.object_key}:{obj_size}".encode("utf-8")).hexdigest()
+    file_record = FileModel(
+        id=payload.file_id,
+        batch_id=batch.id,
+        original_name=clean_name,
+        relative_path=payload.relative_path or payload.filename,
+        stored_path=f"s3://{adapter.bucket}/{payload.object_key}",
+        sha256=sha256_val,
+        status="Waiting",
+        stage="Waiting",
+    )
+    db.add(file_record)
+    safe_commit(db)
+
+    total_count = db.query(FileModel).filter(FileModel.batch_id == batch.id).count()
+    batch.name = f"Batch · {total_count} files"
+    safe_commit(db)
+
+    _dispatch_files_to_pool([file_record.id])
+    return {"batch_id": batch.id, "file_id": file_record.id, "total_count": total_count}
 
 
 @router.post("/batches/{batch_id}/start")
@@ -2371,19 +2547,28 @@ def get_workers_health(db: Session = Depends(get_db)):
         ocr_status = f"unavailable: {str(e)}"
 
     waiting_count = db.query(FileModel).filter(FileModel.stage.in_(["Waiting", "Still reading"])).count()
-    external_ai_enabled = os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
+    settings = get_app_settings()
+    external_ai_enabled = bool(getattr(settings, "ENABLE_EXTERNAL_AI", False)) or os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
+    mem_snap = {}
+    try:
+        from app.core.memory_monitor import get_memory_snapshot
+        mem_snap = get_memory_snapshot()
+    except Exception:
+        pass
     return {
         "status": "healthy" if pipeline_ok else "degraded",
         "external_ai_enabled": external_ai_enabled,
         "external_ai_warning": "WARNING: External AI is enabled. Document content, extracted text and images may be transmitted to third-party APIs (Google Gemini, Groq, Anthropic)." if external_ai_enabled else None,
         "workers": {
             "status": "running",
+            "mode": getattr(settings, "WORKER_MODE", "inprocess"),
             "active_tasks": waiting_count,
-            "max_workers": 4,
+            "max_workers": int(getattr(settings, "BATCH_WORKERS", 4) or 4),
             "pipeline_ready": pipeline_ok,
             "ocr_status": ocr_status,
             "pdf_reader": "PyMuPDF",
         },
+        "memory": mem_snap,
         "database": {
             "status": "connected",
             "type": "postgresql" if "postgres" in str(db.bind.url).lower() else "sqlite",

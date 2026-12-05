@@ -87,6 +87,11 @@ class AppSettings(BaseSettings):
     S3_ACCESS_KEY: Optional[str] = Field(default=None, description="S3 access key ID")
     S3_SECRET_KEY: Optional[str] = Field(default=None, description="S3 secret access key")
     S3_REGION: str = Field(default="us-east-1", description="S3 region name")
+    R2_ACCOUNT_ID: Optional[str] = Field(default=None, description="Cloudflare R2 account ID")
+    R2_ACCESS_KEY_ID: Optional[str] = Field(default=None, description="Cloudflare R2 access key ID")
+    R2_SECRET_ACCESS_KEY: Optional[str] = Field(default=None, description="Cloudflare R2 secret access key")
+    R2_BUCKET_NAME: Optional[str] = Field(default=None, description="Cloudflare R2 bucket name")
+    R2_ENDPOINT_URL: Optional[str] = Field(default=None, description="Cloudflare R2 S3 endpoint URL")
 
     # AI & LLM Backend
     LLM_LOCAL_BASE_URL: str = Field(
@@ -160,6 +165,10 @@ class AppSettings(BaseSettings):
     OCR_PADDLE_ENABLED: bool = Field(default=True, description="Use English PaddleOCR as primary scanned/image OCR engine")
     OCR_COMPARE_RESULTS: bool = Field(default=True, description="Compare primary and fallback OCR candidates")
     OCR_CONFIDENCE_THRESHOLD: float = Field(default=0.78, description="Minimum OCR quality threshold before fallback")
+    OCR_CPU_THREADS: int = Field(default=0, description="PaddleOCR CPU threads (0 = auto based on available cores)")
+    OCR_TASK_TIMEOUT_SEC: int = Field(default=120, description="Per-document processing timeout in seconds")
+    MEMORY_PRESSURE_UNLOAD_PCT: float = Field(default=82.0, description="System RAM percent threshold to unload idle models")
+    WORKER_MODE: str = Field(default="inprocess", description="Batch execution mode: inprocess | external")
     CONFIG_PATH: str = Field(default="./config/pipeline_config.yaml")
     SCANNER_WATCH_DIR: str = Field(default="./data/scanner_watch")
     MODEL_ARTIFACTS_DIR: str = Field(default="./data/models")
