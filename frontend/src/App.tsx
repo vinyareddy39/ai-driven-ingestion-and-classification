@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { api, pingBackendWithColdStartRetry, BatchCategoriesResponse, BatchItem, BatchPersonalDetailsResponse, FieldItem, FileItem, TableItem, User } from './api/client';
+import { api, API_BASE, pingBackendWithColdStartRetry, BatchCategoriesResponse, BatchItem, BatchPersonalDetailsResponse, FieldItem, FileItem, TableItem, User } from './api/client';
 import {
   bindBatchFilesToLocalFiles,
   clearLocalPreviewCaches,
@@ -180,7 +180,7 @@ export default function App() {
             console.timeEnd(`preview:decoded-or-rendered:${tag}`);
           } else {
             const token = localStorage.getItem('token');
-            const resp = await fetch(`/api/files/${activeFileId}/page/${previewPage}`, {
+            const resp = await fetch(`${API_BASE}/files/${activeFileId}/page/${previewPage}`, {
               headers: token ? { Authorization: `Bearer ${token}` } : {},
               signal: controller.signal,
             });
