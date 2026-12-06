@@ -369,7 +369,34 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
 
         local_proc_path, is_temp_dl = _resolve_local_processing_path(f.stored_path, f.original_name)
         timeout_sec = max(30, int(getattr(get_app_settings(), "OCR_TASK_TIMEOUT_SEC", 120) or 120))
-        for attempt in range(1, MAX_RETRIES + 1):
+        fast_vision = (
+            os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
+            and os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
+            and f.original_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"))
+        )
+        if fast_vision:
+            try:
+                from app.core.personal_details import extract_all_fields_single_pass
+                _vis_fast = extract_all_fields_single_pass({1: ""}, local_proc_path, page_nums=[1])
+                if _vis_fast.get("fields") or _vis_fast.get("tables"):
+                    pipe_res = {
+                        "failed": False,
+                        "status": "Done",
+                        "needs_review": False,
+                        "review_reasons": [],
+                        "type": _vis_fast.get("document_type") or "Document",
+                        "type_confidence": 0.85,
+                        "fields": _vis_fast.get("fields", []),
+                        "tables": _vis_fast.get("tables", []),
+                        "raw_text_by_page": {},
+                        "page_quality": "clean",
+                        "page_conditions": [{"page": 1, "condition": "vision_fast_path"}],
+                    }
+                    logger.info(f"[{f.original_name}] FAST_EXTERNAL_VISION succeeded with {len(pipe_res['fields'])} fields")
+            except Exception as _fve:
+                logger.warning(f"[{f.original_name}] FAST_EXTERNAL_VISION failed ({_fve}); falling back to local OCR")
+
+        for attempt in ([] if pipe_res is not None else range(1, MAX_RETRIES + 1)):
             try:
                 import concurrent.futures
 

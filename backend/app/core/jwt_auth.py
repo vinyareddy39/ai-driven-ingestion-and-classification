@@ -19,7 +19,7 @@ JWT_ALGORITHM = "HS256"
 
 def hash_password(password: str) -> str:
     """Hash password using standard bcrypt."""
-    salt = bcrypt.gensalt(rounds=12)
+    salt = bcrypt.gensalt(rounds=10)
     return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
 
 
