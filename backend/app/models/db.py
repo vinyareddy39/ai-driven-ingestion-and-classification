@@ -7,6 +7,7 @@ Unified Data Layer supporting both:
 """
 
 import os
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, Generator, Optional
@@ -391,7 +392,9 @@ class NotificationModel(Base):
 # Engine and Session Setup
 # ---------------------------------------------------------------------------
 _engine = None
+_engine_url: Optional[str] = None
 _SessionFactory = None
+_init_db_lock = threading.Lock()
 
 
 @event.listens_for(Engine, "connect")
@@ -433,16 +436,23 @@ def get_db_url() -> str:
 
 
 def init_db(db_url: str = None):
-    global _engine, _SessionFactory
+    global _engine, _engine_url, _SessionFactory
     target_url = db_url or get_db_url()
-    if _engine is not None:
-        try:
-            if str(_engine.url) == target_url:
-                return _engine
-        except Exception:
-            pass
+    if _engine is not None and _engine_url == target_url:
+        return _engine
 
-    db_url = target_url
+    with _init_db_lock:
+        if _engine is not None and _engine_url == target_url:
+            return _engine
+        if _engine is not None:
+            try:
+                if _engine.url.render_as_string(hide_password=False) == target_url:
+                    _engine_url = target_url
+                    return _engine
+            except Exception:
+                pass
+
+        db_url = target_url
 
     if db_url.startswith("sqlite:///"):
         path = db_url.replace("sqlite:///", "")
@@ -556,6 +566,7 @@ def init_db(db_url: str = None):
         pass
 
     _SessionFactory = scoped_session(sessionmaker(autocommit=False, autoflush=False, bind=_engine))
+    _engine_url = target_url
     return _engine
 
 

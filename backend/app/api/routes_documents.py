@@ -1140,8 +1140,11 @@ def create_batch(
         safe_commit(db)
 
         if saved_files:
-            thread = threading.Thread(target=process_batch_background, args=(batch.id,), daemon=True)
-            thread.start()
+            sorted_saved = sorted(
+                saved_files,
+                key=lambda r: os.path.getsize(r.stored_path) if (r.stored_path and os.path.exists(r.stored_path)) else 0,
+            )
+            _dispatch_files_to_pool([sf.id for sf in sorted_saved])
 
         return {
             "id": batch.id,
