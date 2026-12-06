@@ -305,8 +305,9 @@ def _render_page_images_b64(stored_path: str, page_nums: Optional[List[int]] = N
             import fitz
             doc = fitz.open(stored_path)
             target_indices = [p - 1 for p in page_nums if 1 <= p <= len(doc)] if page_nums else list(range(min(len(doc), max_pages)))
+            pdf_dpi = max(72, int(os.getenv("OCR_DPI", "100") or 100))
             for idx in target_indices:
-                pix = doc[idx].get_pixmap(dpi=150)
+                pix = doc[idx].get_pixmap(dpi=pdf_dpi)
                 results.append((idx + 1, "image/png", base64.b64encode(pix.tobytes("png")).decode("ascii")))
             doc.close()
     except Exception as e:

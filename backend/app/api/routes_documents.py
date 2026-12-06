@@ -553,12 +553,13 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 except Exception:
                     pass
 
-            with _sqlite_write_lock:
-                db.query(FileModel).filter(FileModel.id == f.id).update(
-                    {"stage": "Extracting details"},
-                    synchronize_session=False,
-                )
-                safe_commit(db)
+            if os.getenv("FAST_EXTERNAL_VISION", "false").lower() not in ("true", "1"):
+                with _sqlite_write_lock:
+                    db.query(FileModel).filter(FileModel.id == f.id).update(
+                        {"stage": "Extracting details"},
+                        synchronize_session=False,
+                    )
+                    safe_commit(db)
 
             t_ext0 = time.perf_counter()
             if pipe_res.get("fast_vision_result"):
