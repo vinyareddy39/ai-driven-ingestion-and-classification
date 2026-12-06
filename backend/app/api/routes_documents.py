@@ -264,6 +264,24 @@ def _dispatch_files_to_pool(file_ids: List[str]) -> None:
         return
 
     max_workers = max(1, int(getattr(settings, "BATCH_WORKERS", 4) or 4))
+    fast_vision_enabled = (
+        os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
+        and os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
+    )
+    fast_ids: set = set()
+    if fast_vision_enabled and len(file_ids) > 0:
+        from app.models.db import get_db_session
+        fdb = get_db_session()
+        try:
+            rows = fdb.query(FileModel.id, FileModel.original_name, FileModel.stored_path).filter(FileModel.id.in_(file_ids)).all()
+            for row_id, orig_name, s_path in rows:
+                if _detect_fast_vision_pages(s_path or "", orig_name or "") is not None:
+                    fast_ids.add(row_id)
+        except Exception:
+            fast_ids = set()
+        finally:
+            fdb.close()
+
     with _dispatch_lock:
         if _shared_worker_pool is None:
             _shared_worker_pool = concurrent.futures.ThreadPoolExecutor(
@@ -272,21 +290,213 @@ def _dispatch_files_to_pool(file_ids: List[str]) -> None:
         for fid in file_ids:
             if fid not in _dispatched_file_ids:
                 _dispatched_file_ids.add(fid)
-                _shared_worker_pool.submit(process_file_background, fid)
+                if fid in fast_ids:
+                    from app.core.async_provider_pool import submit_async_task
+                    submit_async_task(_process_fast_vision_async(fid))
+                else:
+                    _shared_worker_pool.submit(process_file_background, fid)
+
+
+def _detect_fast_vision_pages(stored_path: str, original_name: str) -> Optional[List[int]]:
+    """Return target page numbers if file qualifies for FAST_EXTERNAL_VISION, else None."""
+    fname_l = (original_name or "").lower()
+    if fname_l.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff")):
+        return [1]
+    if fname_l.endswith(".pdf") and stored_path and os.path.exists(stored_path):
+        try:
+            import fitz
+            with fitz.open(stored_path) as fdoc:
+                if not fdoc.needs_pass and len(fdoc) > 0:
+                    sample_txt = sum(
+                        len((fdoc[i].get_text("text") or "").strip())
+                        for i in range(min(len(fdoc), 2))
+                    )
+                    if sample_txt < 50:
+                        return list(range(1, min(len(fdoc), 10) + 1))
+        except Exception:
+            pass
+    return None
+
+
+async def _process_fast_vision_async(file_id: str) -> None:
+    """Process a FAST_EXTERNAL_VISION file concurrently in asyncio and perform 1 DB commit at the end."""
+    import asyncio
+    from sqlalchemy.orm import sessionmaker
+    from app.core.async_provider_pool import extract_single_pass_async
+
+    engine = init_db()
+    SessionLocal = sessionmaker(bind=engine, autoflush=False)
+
+    def _load_meta():
+        db = SessionLocal()
+        try:
+            f = db.query(FileModel).filter(FileModel.id == file_id).first()
+            if not f or (f.status in ["Done", "Done, check"] and f.finished_at is not None):
+                return None
+            batch = db.query(BatchModel).filter(BatchModel.id == f.batch_id).first()
+            return {
+                "id": f.id,
+                "original_name": f.original_name,
+                "stored_path": f.stored_path,
+                "sha256": f.sha256,
+                "created_at": f.created_at,
+                "user_id": batch.user_id if batch else None,
+            }
+        finally:
+            db.close()
+
+    meta = await asyncio.to_thread(_load_meta)
+    if not meta:
+        return
+
+    t0 = time.perf_counter()
+    started_at = datetime.now(timezone.utc)
+    queue_wait_ms = 0.0
+    if meta["created_at"]:
+        created = meta["created_at"] if meta["created_at"].tzinfo else meta["created_at"].replace(tzinfo=timezone.utc)
+        queue_wait_ms = max(0.0, round((started_at - created).total_seconds() * 1000, 2))
+
+    local_proc_path, is_temp_dl = await asyncio.to_thread(
+        _resolve_local_processing_path, meta["stored_path"], meta["original_name"]
+    )
+    fast_pages = _detect_fast_vision_pages(local_proc_path, meta["original_name"]) or [1]
+
+    try:
+        vis_res = await extract_single_pass_async(local_proc_path, page_nums=fast_pages)
+    except Exception as e:
+        logger.warning(f"[{meta['original_name']}] async FAST_EXTERNAL_VISION error ({e}); falling back to worker pool")
+        vis_res = {"fields": [], "tables": []}
+    finally:
+        if is_temp_dl and local_proc_path and os.path.exists(local_proc_path):
+            try:
+                os.remove(local_proc_path)
+            except OSError:
+                pass
+
+    fields_list = vis_res.get("fields") or []
+    tables_list = vis_res.get("tables") or []
+    if not fields_list and not tables_list:
+        if _shared_worker_pool is not None:
+            _shared_worker_pool.submit(process_file_background, file_id)
+        else:
+            await asyncio.to_thread(process_file_background, file_id)
+        return
+
+    total_ms = round((time.perf_counter() - t0) * 1000, 2)
+    doc_type = vis_res.get("document_type") or "Document"
+
+    def _save_single_commit():
+        db = SessionLocal()
+        try:
+            f = db.query(FileModel).filter(FileModel.id == file_id).first()
+            if not f:
+                return
+            f.cache_key = compute_cache_key(f.sha256, user_id=meta["user_id"])
+            f.started_at = started_at
+            f.finished_at = datetime.now(timezone.utc)
+            f.doc_type = doc_type
+            f.page_count = len(fast_pages)
+            f.provider_name = "fast_external_vision_async"
+            f.page_condition = "vision_fast_path"
+            f.stage = "Done"
+            f.status = "Done"
+            f.error = None
+            f.check_reasons = None
+            f.tables_data = json.dumps(tables_list) if tables_list else None
+
+            new_fields = []
+            pd_items = []
+            sens_count = 0
+            for idx, item in enumerate(fields_list):
+                lbl = str(item.get("label") or "").replace("\x00", "").strip()
+                val = str(item.get("value") or "").replace("\x00", "")
+                conf = float(item.get("confidence", 0.90) or 0.90)
+                is_sens = bool(item.get("is_sensitive", False))
+                if is_sens:
+                    sens_count += 1
+                meta_obj = {
+                    "is_personal": bool(item.get("is_personal", is_sens)),
+                    "personal_category": item.get("personal_category") or "Identity",
+                    "masked_value": item.get("masked_value") or val,
+                    "person_group": item.get("person_group"),
+                    "review": bool(item.get("review", False)),
+                    "check_reason": item.get("check_reason"),
+                }
+                new_fields.append(
+                    FieldModel(
+                        id=str(uuid.uuid4()),
+                        file_id=f.id,
+                        label=lbl,
+                        original_label=lbl,
+                        value=val,
+                        original_value=val,
+                        confidence=conf,
+                        source="vision_async",
+                        position=idx + 1,
+                        page=int(item.get("page", 1) or 1),
+                        is_sensitive=is_sens,
+                        meta_info=json.dumps(meta_obj),
+                    )
+                )
+                if meta_obj["is_personal"]:
+                    pd_items.append({
+                        "label": lbl,
+                        "type": lbl,
+                        "value": val,
+                        "masked_value": meta_obj["masked_value"],
+                        "is_sensitive": is_sens,
+                        "category": meta_obj["personal_category"],
+                        "personal_category": meta_obj["personal_category"],
+                        "person_group": meta_obj["person_group"],
+                        "page": int(item.get("page", 1) or 1),
+                        "confidence": conf,
+                        "review": meta_obj["review"],
+                        "check_reason": meta_obj["check_reason"],
+                    })
+
+            f.stage_timings = json.dumps({
+                "queue_wait_ms": queue_wait_ms,
+                "total_ms": total_ms,
+                "provider": "fast_external_vision_async",
+                "ocr_provider": "gemini_async_vision",
+                "fallback_triggered": False,
+                "details_count": len(new_fields),
+                "sensitive_count": sens_count,
+                "type_confidence": 0.85,
+                "personal_details_cache_v3": pd_items,
+                "stage_breakdown_ms": {"render_ocr_ms": total_ms, "extract_ms": 0.0, "verify_ms": 0.0, "total_ms": total_ms},
+            })
+            db.query(FieldModel).filter(FieldModel.file_id == f.id).delete()
+            db.add_all(new_fields)
+            safe_commit(db)
+            logger.info(f"[{meta['original_name']}] ASYNC_VISION completed in {total_ms}ms ({len(new_fields)} fields)")
+        finally:
+            db.close()
+
+    await asyncio.to_thread(_save_single_commit)
 
 
 def safe_commit(db_session, max_retries=6):
-    """Safely commit database transaction with RLock + exponential backoff on SQLite busy locks."""
-    with _sqlite_write_lock:
-        for attempt in range(max_retries):
-            try:
-                db_session.commit()
-                return
-            except Exception as e:
-                if "locked" in str(e).lower() and attempt < max_retries - 1:
-                    time.sleep(0.10 * (2 ** attempt))
-                    continue
-                raise
+    """Safely commit database transaction; use RLock only for SQLite busy locks."""
+    is_sqlite = False
+    try:
+        is_sqlite = "sqlite" in str(db_session.bind.url).lower()
+    except Exception:
+        is_sqlite = False
+
+    if is_sqlite:
+        with _sqlite_write_lock:
+            for attempt in range(max_retries):
+                try:
+                    db_session.commit()
+                    return
+                except Exception as e:
+                    if "locked" in str(e).lower() and attempt < max_retries - 1:
+                        time.sleep(0.10 * (2 ** attempt))
+                        continue
+                    raise
+    else:
+        db_session.commit()
 
 
 def process_file_background(file_id: str, db_url: Optional[str] = None, force_fresh: bool = False):

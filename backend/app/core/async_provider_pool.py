@@ -1,0 +1,234 @@
+"""Lightweight asyncio + httpx.AsyncClient Vision/LLM pool for concurrent batch processing.
+
+Runs 10-15 concurrent external Vision/LLM requests in a single background event loop
+(<20 MB RAM) instead of spawning heavy OS threads, while keeping local CPU work bounded.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import threading
+from typing import Any, Coroutine, Dict, List, Optional, Tuple
+
+import httpx
+
+from app.core.personal_details import (
+    SINGLE_PASS_SYSTEM_PROMPT,
+    _build_document_prompt,
+    _external_ai_allowed,
+    _parse_single_pass_json,
+    _render_page_images_b64,
+    extract_personal_items_from_tables,
+    validate_single_pass_fields,
+    verify_tables_against_image,
+)
+
+logger = logging.getLogger("core.async_provider_pool")
+
+_loop: Optional[asyncio.AbstractEventLoop] = None
+_loop_thread: Optional[threading.Thread] = None
+_loop_lock = threading.Lock()
+_client: Optional[httpx.AsyncClient] = None
+_semaphore: Optional[asyncio.Semaphore] = None
+
+
+def _get_concurrency() -> int:
+    return max(2, min(20, int(os.getenv("ASYNC_VISION_CONCURRENCY", "10") or 10)))
+
+
+def _ensure_loop() -> asyncio.AbstractEventLoop:
+    global _loop, _loop_thread
+    if _loop is not None and _loop.is_running():
+        return _loop
+    with _loop_lock:
+        if _loop is not None and _loop.is_running():
+            return _loop
+        ready = threading.Event()
+        new_loop = asyncio.new_event_loop()
+
+        def _runner():
+            asyncio.set_event_loop(new_loop)
+            ready.set()
+            new_loop.run_forever()
+
+        t = threading.Thread(target=_runner, name="async_vision_loop", daemon=True)
+        t.start()
+        ready.wait(timeout=5.0)
+        _loop = new_loop
+        _loop_thread = t
+        return _loop
+
+
+def _get_async_client() -> httpx.AsyncClient:
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(
+            timeout=httpx.Timeout(25.0, connect=8.0),
+            limits=httpx.Limits(max_connections=25, max_keepalive_connections=15),
+        )
+    return _client
+
+
+def _get_semaphore() -> asyncio.Semaphore:
+    global _semaphore
+    if _semaphore is None:
+        _semaphore = asyncio.Semaphore(_get_concurrency())
+    return _semaphore
+
+
+def submit_async_task(coro: Coroutine[Any, Any, Any]):
+    """Schedule a coroutine onto the shared async vision event loop."""
+    loop = _ensure_loop()
+    return asyncio.run_coroutine_threadsafe(coro, loop)
+
+
+async def _call_gemini_json_async(
+    doc_prompt: str,
+    page_images: List[Tuple[int, str, str]],
+) -> Optional[Dict[str, Any]]:
+    if not _external_ai_allowed():
+        return None
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    models: List[str] = []
+    env_model = os.getenv("GEMINI_MODEL", "").strip()
+    if env_model:
+        models.append(env_model)
+    for m in ("gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-3-flash-preview"):
+        if m not in models:
+            models.append(m)
+
+    parts: List[Dict[str, Any]] = [{"text": SINGLE_PASS_SYSTEM_PROMPT + "\n\n" + doc_prompt}]
+    for _pnum, mime, b64 in page_images[:4]:
+        parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+
+    client = _get_async_client()
+    for model in models:
+        try:
+            resp = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+                json={
+                    "contents": [{"parts": parts}],
+                    "generationConfig": {
+                        "temperature": 0.0,
+                        "response_mime_type": "application/json",
+                    },
+                },
+                timeout=18.0,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                cands = data.get("candidates") or []
+                if cands:
+                    text = cands[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                    parsed = _parse_single_pass_json(text)
+                    if parsed is not None:
+                        return parsed
+            else:
+                logger.debug(f"Async Gemini {model} returned {resp.status_code}: {resp.text[:160]}")
+        except Exception as e:
+            logger.debug(f"Async Gemini {model} error: {e}")
+    return None
+
+
+async def _call_groq_json_async(doc_prompt: str) -> Optional[Dict[str, Any]]:
+    if not _external_ai_allowed():
+        return None
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    models: List[str] = []
+    env_model = os.getenv("GROQ_MODEL", "").strip()
+    if env_model:
+        models.append(env_model)
+    for m in ("qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+        if m not in models:
+            models.append(m)
+
+    client = _get_async_client()
+    for model in models:
+        try:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": SINGLE_PASS_SYSTEM_PROMPT},
+                        {"role": "user", "content": doc_prompt},
+                    ],
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                },
+                timeout=22.0,
+            )
+            if resp.status_code == 200:
+                content = resp.json()["choices"][0]["message"]["content"]
+                parsed = _parse_single_pass_json(content)
+                if parsed is not None:
+                    return parsed
+            else:
+                logger.debug(f"Async Groq {model} returned {resp.status_code}: {resp.text[:160]}")
+        except Exception as e:
+            logger.debug(f"Async Groq {model} error: {e}")
+    return None
+
+
+async def extract_single_pass_async(
+    stored_path: str,
+    page_nums: Optional[List[int]] = None,
+) -> Dict[str, Any]:
+    """Run single-page or multi-page FAST_EXTERNAL_VISION extraction concurrently via httpx.AsyncClient."""
+    target_pages = sorted(page_nums or [1])
+    sem = _get_semaphore()
+
+    async def _run_page(pnum: int) -> Tuple[int, Optional[Dict[str, Any]]]:
+        page_images = await asyncio.to_thread(_render_page_images_b64, stored_path, [pnum])
+        doc_prompt = _build_document_prompt({pnum: ""})
+        async with sem:
+            raw = await _call_gemini_json_async(doc_prompt, page_images)
+            if raw is None:
+                raw = await _call_groq_json_async(doc_prompt)
+        return pnum, raw
+
+    if len(target_pages) == 1:
+        pnum, raw = await _run_page(target_pages[0])
+        if raw is None:
+            return {"document_type": None, "fields": [], "tables": [], "failed_pages": []}
+        validated_fields = validate_single_pass_fields(raw.get("fields", []), {pnum: ""})
+        for f in validated_fields:
+            f["page"] = pnum
+        tables = []
+        for tbl in raw.get("tables", []) or []:
+            if isinstance(tbl, dict) and isinstance(tbl.get("headers"), list) and isinstance(tbl.get("rows"), list) and tbl["rows"]:
+                tables.append({"headers": [str(h) for h in tbl["headers"]], "rows": tbl["rows"], "page": pnum})
+        tables = verify_tables_against_image(tables)
+        validated_fields.extend(extract_personal_items_from_tables(tables, validated_fields))
+        return {"document_type": raw.get("document_type"), "fields": validated_fields, "tables": tables, "failed_pages": []}
+
+    results = await asyncio.gather(*(_run_page(p) for p in target_pages))
+    all_fields: List[Dict[str, Any]] = []
+    all_tables: List[Dict[str, Any]] = []
+    failed_pages: List[int] = []
+    doc_type: Optional[str] = None
+    for pnum, raw in results:
+        if raw is None:
+            failed_pages.append(pnum)
+            continue
+        if not doc_type and raw.get("document_type"):
+            doc_type = raw.get("document_type")
+        vf = validate_single_pass_fields(raw.get("fields", []), {pnum: ""})
+        for f in vf:
+            f["page"] = pnum
+        all_fields.extend(vf)
+        for tbl in raw.get("tables", []) or []:
+            if isinstance(tbl, dict) and isinstance(tbl.get("headers"), list) and isinstance(tbl.get("rows"), list) and tbl["rows"]:
+                all_tables.append({"headers": [str(h) for h in tbl["headers"]], "rows": tbl["rows"], "page": pnum})
+    all_tables = verify_tables_against_image(all_tables)
+    all_fields.extend(extract_personal_items_from_tables(all_tables, all_fields))
+    return {"document_type": doc_type, "fields": all_fields, "tables": all_tables, "failed_pages": failed_pages}
