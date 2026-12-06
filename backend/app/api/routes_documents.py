@@ -362,7 +362,7 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
 
         # 1. Multi-Format Universal Document Reading & Generalized Pipeline Processing
         t_read = time.perf_counter()
-        MAX_RETRIES = 3
+        MAX_RETRIES = 1 if os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1") else 3
         pipe_res = None
         error_category = None
         last_error = None
@@ -581,18 +581,19 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 f.doc_type = _sp_dt
             verify_ms = 0.0
             if _sp_res.get("fields"):
-                with _sqlite_write_lock:
-                    db.query(FileModel).filter(FileModel.id == f.id).update(
-                        {"stage": "Verifying values"},
-                        synchronize_session=False,
-                    )
-                    safe_commit(db)
                 t_ver0 = time.perf_counter()
-                _sp_res["fields"] = verify_personal_values_against_image(
-                    _sp_res["fields"],
-                    stored_path=f.stored_path or "",
-                    page_condition=f.page_condition or "",
-                )
+                if os.getenv("FAST_EXTERNAL_VISION", "false").lower() not in ("true", "1"):
+                    with _sqlite_write_lock:
+                        db.query(FileModel).filter(FileModel.id == f.id).update(
+                            {"stage": "Verifying values"},
+                            synchronize_session=False,
+                        )
+                        safe_commit(db)
+                    _sp_res["fields"] = verify_personal_values_against_image(
+                        _sp_res["fields"],
+                        stored_path=f.stored_path or "",
+                        page_condition=f.page_condition or "",
+                    )
                 verify_ms = round((time.perf_counter() - t_ver0) * 1000, 2)
                 # Preserve bounding boxes from layout_extractor when values match
                 _bbox_by_val = {
