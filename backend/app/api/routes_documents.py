@@ -391,6 +391,7 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                         "raw_text_by_page": {},
                         "page_quality": "clean",
                         "page_conditions": [{"page": 1, "condition": "vision_fast_path"}],
+                        "fast_vision_result": _vis_fast,
                     }
                     logger.info(f"[{f.original_name}] FAST_EXTERNAL_VISION succeeded with {len(pipe_res['fields'])} fields")
             except Exception as _fve:
@@ -560,12 +561,15 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 safe_commit(db)
 
             t_ext0 = time.perf_counter()
-            _sp_res = extract_all_fields_single_pass(
-                _pages_int,
-                f.stored_path or "",
-                page_nums=target_pnums,
-                progress_cb=_on_page_progress,
-            )
+            if pipe_res.get("fast_vision_result"):
+                _sp_res = pipe_res["fast_vision_result"]
+            else:
+                _sp_res = extract_all_fields_single_pass(
+                    _pages_int,
+                    f.stored_path or "",
+                    page_nums=target_pnums,
+                    progress_cb=_on_page_progress,
+                )
             extract_ms = round((time.perf_counter() - t_ext0) * 1000, 2)
             doc_type_mismatch_reason: Optional[str] = None
             failed_pages_list = list(_sp_res.get("failed_pages") or [])
