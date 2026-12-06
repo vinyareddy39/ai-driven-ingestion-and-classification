@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://ai-driven-ingestion-and-classification.onrender.com/api/$1"
+      "destination": "https://ecm-project.duckdns.org/api/$1"
     }
   ]
 }
