@@ -369,15 +369,39 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
 
         local_proc_path, is_temp_dl = _resolve_local_processing_path(f.stored_path, f.original_name)
         timeout_sec = max(30, int(getattr(get_app_settings(), "OCR_TASK_TIMEOUT_SEC", 120) or 120))
-        fast_vision = (
+        fast_vision = False
+        fast_pages = [1]
+        if (
             os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
             and os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
-            and f.original_name.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"))
-        )
+        ):
+            _fname_l = f.original_name.lower()
+            if _fname_l.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff")):
+                fast_vision = True
+                fast_pages = [1]
+            elif _fname_l.endswith(".pdf"):
+                try:
+                    import fitz
+                    with fitz.open(local_proc_path) as _fdoc:
+                        if not _fdoc.needs_pass and len(_fdoc) > 0:
+                            _sample_txt = sum(
+                                len((_fdoc[i].get_text("text") or "").strip())
+                                for i in range(min(len(_fdoc), 2))
+                            )
+                            if _sample_txt < 50:
+                                fast_vision = True
+                                fast_pages = list(range(1, min(len(_fdoc), 10) + 1))
+                except Exception:
+                    pass
+
         if fast_vision:
             try:
                 from app.core.personal_details import extract_all_fields_single_pass
-                _vis_fast = extract_all_fields_single_pass({1: ""}, local_proc_path, page_nums=[1])
+                _vis_fast = extract_all_fields_single_pass(
+                    {p: "" for p in fast_pages},
+                    local_proc_path,
+                    page_nums=fast_pages,
+                )
                 if _vis_fast.get("fields") or _vis_fast.get("tables"):
                     pipe_res = {
                         "failed": False,
@@ -390,10 +414,10 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                         "tables": _vis_fast.get("tables", []),
                         "raw_text_by_page": {},
                         "page_quality": "clean",
-                        "page_conditions": [{"page": 1, "condition": "vision_fast_path"}],
+                        "page_conditions": [{"page": p, "condition": "vision_fast_path"} for p in fast_pages],
                         "fast_vision_result": _vis_fast,
                     }
-                    logger.info(f"[{f.original_name}] FAST_EXTERNAL_VISION succeeded with {len(pipe_res['fields'])} fields")
+                    logger.info(f"[{f.original_name}] FAST_EXTERNAL_VISION succeeded ({len(fast_pages)}p, {len(pipe_res['fields'])} fields)")
             except Exception as _fve:
                 logger.warning(f"[{f.original_name}] FAST_EXTERNAL_VISION failed ({_fve}); falling back to local OCR")
 
