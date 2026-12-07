@@ -1610,18 +1610,34 @@ def list_batches(
     user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from sqlalchemy import case, func
+
     batches = (
         db.query(BatchModel)
         .filter(BatchModel.user_id == user.id)
         .order_by(BatchModel.created_at.desc())
         .all()
     )
+    if not batches:
+        return []
+
+    batch_ids = [b.id for b in batches]
+    stats_rows = (
+        db.query(
+            FileModel.batch_id,
+            func.count(FileModel.id),
+            func.sum(case((FileModel.stage == "Done", 1), else_=0)),
+            func.sum(case((FileModel.stage == "Failed", 1), else_=0)),
+        )
+        .filter(FileModel.batch_id.in_(batch_ids))
+        .group_by(FileModel.batch_id)
+        .all()
+    )
+    stats_map = {bid: (int(tot or 0), int(dn or 0), int(fl or 0)) for bid, tot, dn, fl in stats_rows}
 
     result = []
     for b in batches:
-        total = len(b.files)
-        done = sum(1 for f in b.files if f.stage == "Done")
-        failed = sum(1 for f in b.files if f.stage == "Failed")
+        total, done, failed = stats_map.get(b.id, (0, 0, 0))
         result.append({
             "id": b.id,
             "name": b.name,
@@ -1651,9 +1667,16 @@ def get_batch(
         db.query(CorrectionModel).filter(CorrectionModel.user_id == user.id).count()
     )
 
-    total_files = len(batch.files)
-    done_files = sum(1 for f in batch.files if f.stage == "Done")
-    failed_files = sum(1 for f in batch.files if f.stage == "Failed")
+    files_list = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    file_ids = [f.id for f in files_list]
+    fields_by_file: Dict[str, List[FieldModel]] = {}
+    if file_ids:
+        for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
+            fields_by_file.setdefault(fld.file_id, []).append(fld)
+
+    total_files = len(files_list)
+    done_files = sum(1 for f in files_list if f.stage == "Done")
+    failed_files = sum(1 for f in files_list if f.stage == "Failed")
 
     # Part 5, Point 3: The percentage must equal finished files divided by total files.
     pct = round((done_files / total_files * 100)) if total_files > 0 else 0
@@ -1664,9 +1687,9 @@ def get_batch(
     batch_429s = 0
     personal_file_count = 0
 
-    for f in batch.files:
+    for f in files_list:
         fields_data = []
-        for fld in f.fields:
+        for fld in fields_by_file.get(f.id, []):
             meta = {}
             if getattr(fld, "meta_info", None):
                 try:
@@ -3555,15 +3578,19 @@ def delete_batch(
     if not batch:
         raise HTTPException(status_code=404, detail="Batch not found")
 
-    # Remove stored files on disk
-    for f in batch.files:
-        if os.path.exists(f.stored_path):
+    file_rows = db.query(FileModel.id, FileModel.stored_path).filter(FileModel.batch_id == batch_id).all()
+    file_ids = [r[0] for r in file_rows]
+    for _fid, spath in file_rows:
+        if spath and os.path.exists(spath):
             try:
-                os.remove(f.stored_path)
+                os.remove(spath)
             except Exception:
                 pass
 
-    db.delete(batch)
+    if file_ids:
+        db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).delete(synchronize_session=False)
+        db.query(FileModel).filter(FileModel.batch_id == batch_id).delete(synchronize_session=False)
+    db.query(BatchModel).filter(BatchModel.id == batch_id).delete(synchronize_session=False)
     db.commit()
     return {"message": "Batch deleted successfully"}
 
@@ -3573,15 +3600,23 @@ def clear_all_batches(
     user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    batches = db.query(BatchModel).filter(BatchModel.user_id == user.id).all()
-    for batch in batches:
-        for f in batch.files:
-            if os.path.exists(f.stored_path):
-                try:
-                    os.remove(f.stored_path)
-                except Exception:
-                    pass
-        db.delete(batch)
+    batch_ids = [r[0] for r in db.query(BatchModel.id).filter(BatchModel.user_id == user.id).all()]
+    if not batch_ids:
+        return {"message": "All batches cleared successfully"}
+
+    file_rows = db.query(FileModel.id, FileModel.stored_path).filter(FileModel.batch_id.in_(batch_ids)).all()
+    file_ids = [r[0] for r in file_rows]
+    for _fid, spath in file_rows:
+        if spath and os.path.exists(spath):
+            try:
+                os.remove(spath)
+            except Exception:
+                pass
+
+    if file_ids:
+        db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).delete(synchronize_session=False)
+        db.query(FileModel).filter(FileModel.batch_id.in_(batch_ids)).delete(synchronize_session=False)
+    db.query(BatchModel).filter(BatchModel.id.in_(batch_ids)).delete(synchronize_session=False)
     db.commit()
     return {"message": "All batches cleared successfully"}
 
