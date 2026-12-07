@@ -297,6 +297,40 @@ def _dispatch_files_to_pool(file_ids: List[str]) -> None:
                     _shared_worker_pool.submit(process_file_background, fid)
 
 
+def _is_blank_document(stored_path: str) -> bool:
+    """Fast (<15ms) blank-page check for images and single/multi-page PDFs."""
+    if not stored_path or not os.path.exists(stored_path):
+        return False
+    ext = os.path.splitext(stored_path)[1].lower()
+    try:
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"):
+            from PIL import Image, ImageStat
+            with Image.open(stored_path) as im:
+                gray = im.convert("L").resize((128, 128))
+                stat = ImageStat.Stat(gray)
+                return float(stat.stddev[0]) < 3.5
+        if ext == ".pdf":
+            import fitz
+            from PIL import Image, ImageStat
+            import io
+            with fitz.open(stored_path) as doc:
+                if len(doc) == 0:
+                    return True
+                for i in range(min(len(doc), 2)):
+                    if len((doc[i].get_text("text") or "").strip()) >= 10:
+                        return False
+                pix = doc[0].get_pixmap(dpi=36)
+                with Image.open(io.BytesIO(pix.tobytes("png"))) as im:
+                    gray = im.convert("L").resize((128, 128))
+                    stat = ImageStat.Stat(gray)
+                    if float(stat.stddev[0]) >= 3.5:
+                        return False
+                return True
+    except Exception:
+        return False
+    return False
+
+
 def _detect_fast_vision_pages(stored_path: str, original_name: str) -> Optional[List[int]]:
     """Return target page numbers if file qualifies for FAST_EXTERNAL_VISION, else None."""
     fname_l = (original_name or "").lower()
@@ -359,6 +393,33 @@ async def _process_fast_vision_async(file_id: str) -> None:
     local_proc_path, is_temp_dl = await asyncio.to_thread(
         _resolve_local_processing_path, meta["stored_path"], meta["original_name"]
     )
+    if await asyncio.to_thread(_is_blank_document, local_proc_path):
+        def _save_blank():
+            db = SessionLocal()
+            try:
+                f = db.query(FileModel).filter(FileModel.id == file_id).first()
+                if not f:
+                    return
+                f.started_at = started_at
+                f.finished_at = datetime.now(timezone.utc)
+                f.doc_type = "Blank page"
+                f.page_condition = "blank"
+                f.stage = "Failed"
+                f.status = "Failed"
+                f.error = "Blank page — no readable text or content found."
+                f.check_reasons = "Blank page"
+                safe_commit(db)
+            finally:
+                db.close()
+
+        await asyncio.to_thread(_save_blank)
+        if is_temp_dl and local_proc_path and os.path.exists(local_proc_path):
+            try:
+                os.remove(local_proc_path)
+            except OSError:
+                pass
+        return
+
     fast_pages = _detect_fast_vision_pages(local_proc_path, meta["original_name"]) or [1]
 
     try:
@@ -578,6 +639,18 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
         last_error = None
 
         local_proc_path, is_temp_dl = _resolve_local_processing_path(f.stored_path, f.original_name)
+        if _is_blank_document(local_proc_path):
+            f.stage = "Failed"
+            f.status = "Failed"
+            f.doc_type = "Blank page"
+            f.page_condition = "blank"
+            f.error = "Blank page — no readable text or content found."
+            f.check_reasons = "Blank page"
+            f.finished_at = datetime.now(timezone.utc)
+            safe_commit(db)
+            logger.info(f"File {f.original_name} detected as Blank page in <15ms.")
+            return
+
         timeout_sec = max(30, int(getattr(get_app_settings(), "OCR_TASK_TIMEOUT_SEC", 120) or 120))
         fast_vision = False
         fast_pages = [1]

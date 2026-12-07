@@ -14,6 +14,26 @@ import {
 
 type ViewMode = 'auth' | 'dash' | 'proc' | 'results' | 'view' | 'past';
 
+function formatIST(iso?: string | null): string {
+  if (!iso) return '—';
+  try {
+    return (
+      new Date(iso).toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true,
+      }) + ' IST'
+    );
+  } catch {
+    return iso;
+  }
+}
+
 interface StagedFile {
   id: string;
   file: File;
@@ -149,7 +169,7 @@ export default function App() {
     const run = async () => {
       try {
         const timeoutPromise = new Promise<never>((_, reject) => {
-          timeoutId = setTimeout(() => reject(new Error('Preview timed out after 10s')), 10000);
+          timeoutId = setTimeout(() => reject(new Error('Preview timed out after 20s')), 20000);
         });
 
         const localFile = getLocalFile(activeFileId, activeFile.name, batch?.id);
@@ -1664,8 +1684,10 @@ export default function App() {
                     <button
                       type="button"
                       className="sec"
-                      onClick={clearStagedFiles}
-                      disabled={isUploading}
+                      onClick={() => {
+                        setIsUploading(false);
+                        clearStagedFiles();
+                      }}
                     >
                       Cancel
                     </button>
@@ -1736,9 +1758,7 @@ export default function App() {
                           <td>{pb.name}</td>
                           <td>{pb.file_count} files</td>
                           <td>
-                            {pb.created_at
-                              ? new Date(pb.created_at).toLocaleString()
-                              : '—'}
+                            {formatIST(pb.created_at)}
                           </td>
                           <td>
                             <button
@@ -1866,7 +1886,7 @@ export default function App() {
                             {pb.done_count ?? 0}/{pb.file_count} done
                             {(pb.failed_count ?? 0) > 0 ? ` (${pb.failed_count} failed)` : ''}
                           </td>
-                          <td>{pb.created_at ? new Date(pb.created_at).toLocaleString() : '—'}</td>
+                          <td>{formatIST(pb.created_at)}</td>
                           <td style={{ whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                             <div style={{ display: 'inline-flex', gap: '12px', alignItems: 'center' }}>
                               <button className="link" onClick={() => openBatch(pb.id)}>

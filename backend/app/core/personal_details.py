@@ -308,7 +308,7 @@ def _render_page_images_b64(stored_path: str, page_nums: Optional[List[int]] = N
             pdf_dpi = max(72, int(os.getenv("OCR_DPI", "100") or 100))
             for idx in target_indices:
                 pix = doc[idx].get_pixmap(dpi=pdf_dpi)
-                results.append((idx + 1, "image/png", base64.b64encode(pix.tobytes("png")).decode("ascii")))
+                results.append((idx + 1, "image/jpeg", base64.b64encode(pix.tobytes("jpeg", jpg_quality=75)).decode("ascii")))
             doc.close()
     except Exception as e:
         logger.debug(f"Could not render page images for {stored_path}: {e}")
