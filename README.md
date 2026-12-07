@@ -10,6 +10,10 @@
 
 An AI-powered **Intelligent Document Processing (IDP) and Workflow Automation System** built with **FastAPI**, **React 19**, **PyMuPDF**, **PaddleOCR**, and **Hugging Face Transformers**. Document Reader ingests multi-file batches (up to **500 MB combined**), extracts structured key-value fields and tables, detects and associates personal information across documents, automatically discovers unfamiliar document categories, and supports interactive human-in-the-loop review.
 
+### Live Deployments
+- **Vercel:** https://ai-driven-ingestion-and-classificat.vercel.app
+- **GitHub Pages:** https://vinyareddy39.github.io/ai-driven-ingestion-and-classification/
+
 ---
 
 ## Table of Contents
