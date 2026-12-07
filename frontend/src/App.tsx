@@ -12,7 +12,7 @@ import {
   renderPdfPageToUrl,
 } from './utils/localPreview';
 
-type ViewMode = 'auth' | 'dash' | 'proc' | 'results' | 'view';
+type ViewMode = 'auth' | 'dash' | 'proc' | 'results' | 'view' | 'past';
 
 interface StagedFile {
   id: string;
@@ -192,6 +192,9 @@ export default function App() {
               );
             }
             const blob = await resp.blob();
+            if (!blob || blob.size === 0) {
+              throw new Error('Empty preview image returned');
+            }
             if (controller.signal.aborted) return;
             setPreviewObjectUrl(URL.createObjectURL(blob));
             console.timeEnd(`preview:decoded-or-rendered:${tag}`);
@@ -1192,7 +1195,7 @@ export default function App() {
   };
 
   // Step indicator rendering
-  const stepNames: Record<ViewMode, string> = {
+  const stepNames: Record<Exclude<ViewMode, 'past'>, string> = {
     auth: '1 Sign in',
     dash: '2 Upload',
     proc: '3 Reading',
@@ -1290,11 +1293,46 @@ export default function App() {
 
       {/* Step indicator matching demo */}
       <ol className="steps">
-        {(Object.keys(stepNames) as ViewMode[]).map((k) => (
-          <li key={k} className={view === k ? 'on' : ''}>
-            {stepNames[k]}
+        {(Object.keys(stepNames) as Array<Exclude<ViewMode, 'past'>>).map((k) => {
+          const canJump =
+            (k === 'dash' && !!user) ||
+            (k === 'results' && !!batch) ||
+            (k === 'view' && !!batch && batch.files.length > 0);
+          return (
+            <li
+              key={k}
+              className={view === k ? 'on' : ''}
+              style={canJump ? { cursor: 'pointer' } : undefined}
+              onClick={() => {
+                if (!canJump) return;
+                if (k === 'view' && !activeFileId && batch?.files[0]) {
+                  setActiveFileIndex(0);
+                }
+                setView(k);
+              }}
+            >
+              {stepNames[k]}
+            </li>
+          );
+        })}
+        {user && (
+          <li
+            key="past"
+            className={view === 'past' ? 'on' : ''}
+            style={{ cursor: 'pointer' }}
+            onClick={async () => {
+              setView('past');
+              try {
+                const bList = await api.listBatches();
+                setPastBatches(bList);
+              } catch {
+                // ignore transient fetch errors
+              }
+            }}
+          >
+            Past uploads ({pastBatches.length})
           </li>
-        ))}
+        )}
       </ol>
 
       <main id="main">
@@ -1758,6 +1796,107 @@ export default function App() {
                 {isExportingAccount ? 'Exporting...' : 'Export Account Data (JSON & CSV)'}
               </button>
             </div>
+          </div>
+        )}
+
+        {/* PAST UPLOADS SCREEN */}
+        {view === 'past' && (
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '12px' }}>
+              <div>
+                <h1>Past uploads</h1>
+                <p className="sub">All batches and files uploaded by {user?.email || 'your account'}.</p>
+              </div>
+              <button className="btn" onClick={() => setView('dash')}>
+                + New upload
+              </button>
+            </div>
+            {pastBatches.length === 0 ? (
+              <div className="card">
+                <p className="sub">No past uploads yet. Upload files or folders to get started.</p>
+              </div>
+            ) : (
+              <div className="tw">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Batch</th>
+                      <th>Uploaded files</th>
+                      <th>Status</th>
+                      <th>Created</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {pastBatches.map((pb) => {
+                      const fnames: string[] = Array.isArray(pb.file_names) ? pb.file_names : [];
+                      const previewNames = fnames.slice(0, 6);
+                      const extraCount = fnames.length - previewNames.length;
+                      return (
+                        <tr key={pb.id}>
+                          <td style={{ fontWeight: 600 }}>{pb.name}</td>
+                          <td style={{ maxWidth: '420px' }}>
+                            {fnames.length > 0 ? (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px' }}>
+                                {previewNames.map((fn, idx) => (
+                                  <span
+                                    key={idx}
+                                    style={{
+                                      fontSize: '11px',
+                                      padding: '2px 6px',
+                                      borderRadius: '4px',
+                                      backgroundColor: 'rgba(148, 163, 184, 0.14)',
+                                      border: '1px solid rgba(148, 163, 184, 0.25)',
+                                    }}
+                                  >
+                                    {fn}
+                                  </span>
+                                ))}
+                                {extraCount > 0 && (
+                                  <span style={{ fontSize: '11px', color: 'var(--muted)' }}>
+                                    +{extraCount} more
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span style={{ color: 'var(--muted)' }}>{pb.file_count} files</span>
+                            )}
+                          </td>
+                          <td>
+                            {pb.done_count ?? 0}/{pb.file_count} done
+                            {(pb.failed_count ?? 0) > 0 ? ` (${pb.failed_count} failed)` : ''}
+                          </td>
+                          <td>{pb.created_at ? new Date(pb.created_at).toLocaleString() : '—'}</td>
+                          <td style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                            <button className="link" onClick={() => openBatch(pb.id)}>
+                              Open
+                            </button>
+                            <button
+                              className="link"
+                              style={{ color: '#ef4444' }}
+                              onClick={async () => {
+                                try {
+                                  await api.deleteBatch(pb.id);
+                                  setPastBatches((prev) => prev.filter((x) => x.id !== pb.id));
+                                  if (currentBatchId === pb.id) {
+                                    setBatch(null);
+                                    setCurrentBatchId(null);
+                                  }
+                                } catch (err: any) {
+                                  alert(err?.message || 'Failed to delete batch');
+                                }
+                              }}
+                            >
+                              Delete
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
 

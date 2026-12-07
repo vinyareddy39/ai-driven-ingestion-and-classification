@@ -1634,10 +1634,21 @@ def list_batches(
         .all()
     )
     stats_map = {bid: (int(tot or 0), int(dn or 0), int(fl or 0)) for bid, tot, dn, fl in stats_rows}
+    name_rows = (
+        db.query(FileModel.batch_id, FileModel.original_name)
+        .filter(FileModel.batch_id.in_(batch_ids))
+        .order_by(FileModel.created_at.asc())
+        .all()
+    )
+    names_map: Dict[str, List[str]] = {}
+    for bid, orig_name in name_rows:
+        if orig_name:
+            names_map.setdefault(bid, []).append(orig_name)
 
     result = []
     for b in batches:
         total, done, failed = stats_map.get(b.id, (0, 0, 0))
+        fnames = names_map.get(b.id, [])
         result.append({
             "id": b.id,
             "name": b.name,
@@ -1645,6 +1656,7 @@ def list_batches(
             "file_count": total,
             "done_count": done,
             "failed_count": failed,
+            "file_names": fnames,
         })
     return result
 
@@ -3506,6 +3518,28 @@ def get_file_page_image(
     f = db.query(FileModel).filter(FileModel.id == file_id).first()
     if not f:
         raise HTTPException(status_code=404, detail="File record not found")
+
+    # Fast path for single-page image files: serve raw bytes directly (<10ms instead of PIL+cv2+re-encode)
+    if page_num == 1 and f.stored_path and os.path.exists(f.stored_path):
+        ext = os.path.splitext(f.stored_path)[1].lower()
+        if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+            mime_map = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".bmp": "image/bmp",
+            }
+            try:
+                with open(f.stored_path, "rb") as img_fp:
+                    raw_bytes = img_fp.read()
+                return Response(
+                    content=raw_bytes,
+                    media_type=mime_map.get(ext, "image/png"),
+                    headers={"Cache-Control": "private, max-age=3600"},
+                )
+            except Exception:
+                pass
 
     # If original view requested, return un-preprocessed raw page from disk
     if view == "original" and f.stored_path and os.path.exists(f.stored_path):
