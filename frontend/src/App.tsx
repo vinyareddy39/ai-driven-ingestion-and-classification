@@ -1867,28 +1867,30 @@ export default function App() {
                             {(pb.failed_count ?? 0) > 0 ? ` (${pb.failed_count} failed)` : ''}
                           </td>
                           <td>{pb.created_at ? new Date(pb.created_at).toLocaleString() : '—'}</td>
-                          <td style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                            <button className="link" onClick={() => openBatch(pb.id)}>
-                              Open
-                            </button>
-                            <button
-                              className="link"
-                              style={{ color: '#ef4444' }}
-                              onClick={async () => {
-                                try {
-                                  await api.deleteBatch(pb.id);
-                                  setPastBatches((prev) => prev.filter((x) => x.id !== pb.id));
-                                  if (currentBatchId === pb.id) {
-                                    setBatch(null);
-                                    setCurrentBatchId(null);
+                          <td style={{ whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
+                            <div style={{ display: 'inline-flex', gap: '12px', alignItems: 'center' }}>
+                              <button className="link" onClick={() => openBatch(pb.id)}>
+                                Open
+                              </button>
+                              <button
+                                className="link"
+                                style={{ color: '#ef4444' }}
+                                onClick={async () => {
+                                  try {
+                                    await api.deleteBatch(pb.id);
+                                    setPastBatches((prev) => prev.filter((x) => x.id !== pb.id));
+                                    if (currentBatchId === pb.id) {
+                                      setBatch(null);
+                                      setCurrentBatchId(null);
+                                    }
+                                  } catch (err: any) {
+                                    alert(err?.message || 'Failed to delete batch');
                                   }
-                                } catch (err: any) {
-                                  alert(err?.message || 'Failed to delete batch');
-                                }
-                              }}
-                            >
-                              Delete
-                            </button>
+                                }}
+                              >
+                                Delete
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
