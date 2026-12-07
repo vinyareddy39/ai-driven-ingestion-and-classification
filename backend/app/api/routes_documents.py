@@ -3591,6 +3591,98 @@ def bulk_verify_clean(
     return {"message": f"Verified {verified_count} clean documents", "verified_count": verified_count}
 
 
+def _render_preview_fallback_png(f: FileModel, stored_path: Optional[str]) -> bytes:
+    """Render a readable PNG preview card for text/CSV/DOCX/XLSX/locked/blank/corrupted files."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    lines: List[str] = []
+    ext = os.path.splitext(f.original_name or "")[1].lower()
+    err_l = (f.error or f.check_reasons or "").lower()
+
+    if "password" in err_l or f.status == "Locked":
+        lines = [
+            "PASSWORD-PROTECTED DOCUMENT",
+            "",
+            f"File: {f.original_name}",
+            "This file is encrypted.",
+            "Enter the password in the panel to unlock and view all pages.",
+        ]
+    elif "blank" in err_l or f.doc_type == "Blank page":
+        lines = [
+            "BLANK PAGE",
+            "",
+            f"File: {f.original_name}",
+            "No readable text or visual content was found on this page.",
+        ]
+    elif "empty" in err_l:
+        lines = [
+            "EMPTY FILE (0 KB)",
+            "",
+            f"File: {f.original_name}",
+            "This uploaded file contains 0 bytes.",
+        ]
+    else:
+        # Try raw_text_by_page first
+        raw_txt = ""
+        if getattr(f, "raw_text_by_page", None):
+            try:
+                parsed = json.loads(f.raw_text_by_page)
+                if isinstance(parsed, dict) and parsed:
+                    raw_txt = "\n".join(str(v) for v in parsed.values() if v)
+            except Exception:
+                pass
+        if not raw_txt and stored_path and os.path.exists(stored_path):
+            try:
+                if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log"):
+                    with open(stored_path, "r", encoding="utf-8", errors="replace") as tf:
+                        raw_txt = tf.read(6000)
+                elif ext == ".docx":
+                    import docx
+                    d = docx.Document(stored_path)
+                    raw_txt = "\n".join(p.text for p in d.paragraphs if p.text.strip())
+                elif ext == ".xlsx":
+                    import openpyxl
+                    wb = openpyxl.load_workbook(stored_path, read_only=True, data_only=True)
+                    ws = wb.active
+                    rows_txt = []
+                    for idx, row in enumerate(ws.iter_rows(values_only=True)):
+                        if idx >= 40:
+                            break
+                        rows_txt.append(" | ".join("" if v is None else str(v) for v in row))
+                    raw_txt = "\n".join(rows_txt)
+            except Exception:
+                pass
+
+        if raw_txt.strip():
+            lines.append(f"Document: {f.original_name}")
+            lines.append("-" * 60)
+            for raw_line in raw_txt.splitlines():
+                wrapped = raw_line[:95]
+                lines.append(wrapped)
+                if len(lines) >= 48:
+                    break
+        else:
+            lines = [
+                f"PREVIEW UNAVAILABLE ({ext or 'file'})",
+                "",
+                f"File: {f.original_name}",
+                f"Status: {f.status or 'Unknown'}",
+                f"Note: {f.error or f.check_reasons or 'Could not render page image.'}",
+            ]
+
+    height = max(420, min(1200, 80 + len(lines) * 22))
+    img = Image.new("RGB", (900, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default()
+    y = 32
+    for ln in lines:
+        draw.text((32, y), ln, fill=(15, 23, 42), font=font)
+        y += 22
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 @router.get("/files/{file_id}/page/{page_num}")
 @router.get("/files/{file_id}/pages/{page_num}")
 def get_file_page_image(
@@ -3676,10 +3768,12 @@ def get_file_page_image(
                 f.preview_data = base64.b64encode(png_bytes).decode('ascii')
                 safe_commit(db)
             return Response(content=png_bytes, media_type="image/png")
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Could not render page image: {str(e)}")
+        except Exception:
+            png_bytes = _render_preview_fallback_png(f, f.stored_path)
+            return Response(content=png_bytes, media_type="image/png")
 
-    raise HTTPException(status_code=404, detail="Document preview not available")
+    png_bytes = _render_preview_fallback_png(f, f.stored_path)
+    return Response(content=png_bytes, media_type="image/png")
 
 
 @router.delete("/batches/{batch_id}")

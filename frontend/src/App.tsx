@@ -230,10 +230,12 @@ export default function App() {
               signal: controller.signal,
             });
             if (!resp.ok) {
+              const errData = await resp.json().catch(() => ({}));
               throw new Error(
-                localFile
-                  ? `Unsupported file type for preview: ${localFile.name}`
-                  : 'Local file blob not available in this browser session'
+                errData.detail ||
+                  (localFile
+                    ? `Unsupported file type for preview: ${localFile.name}`
+                    : `Preview unavailable (HTTP ${resp.status})`)
               );
             }
             const blob = await resp.blob();
