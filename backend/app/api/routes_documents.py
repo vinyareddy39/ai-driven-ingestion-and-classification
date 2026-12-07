@@ -1701,12 +1701,13 @@ def list_batches(
             func.count(FileModel.id),
             func.sum(case((FileModel.stage == "Done", 1), else_=0)),
             func.sum(case((FileModel.stage == "Failed", 1), else_=0)),
+            func.max(FileModel.finished_at),
         )
         .filter(FileModel.batch_id.in_(batch_ids))
         .group_by(FileModel.batch_id)
         .all()
     )
-    stats_map = {bid: (int(tot or 0), int(dn or 0), int(fl or 0)) for bid, tot, dn, fl in stats_rows}
+    stats_map = {bid: (int(tot or 0), int(dn or 0), int(fl or 0), max_fin) for bid, tot, dn, fl, max_fin in stats_rows}
     name_rows = (
         db.query(FileModel.batch_id, FileModel.original_name)
         .filter(FileModel.batch_id.in_(batch_ids))
@@ -1720,12 +1721,22 @@ def list_batches(
 
     result = []
     for b in batches:
-        total, done, failed = stats_map.get(b.id, (0, 0, 0))
+        total, done, failed, max_fin = stats_map.get(b.id, (0, 0, 0, None))
         fnames = names_map.get(b.id, [])
+        completed_at = None
+        duration_sec = None
+        if total > 0 and (done + failed) >= total and max_fin is not None:
+            fin_dt = max_fin if max_fin.tzinfo else max_fin.replace(tzinfo=timezone.utc)
+            completed_at = fin_dt.isoformat()
+            if b.created_at is not None:
+                crt_dt = b.created_at if b.created_at.tzinfo else b.created_at.replace(tzinfo=timezone.utc)
+                duration_sec = round(max(0.0, (fin_dt - crt_dt).total_seconds()), 1)
         result.append({
             "id": b.id,
             "name": b.name,
             "created_at": b.created_at.isoformat() if b.created_at else None,
+            "completed_at": completed_at,
+            "duration_sec": duration_sec,
             "file_count": total,
             "done_count": done,
             "failed_count": failed,

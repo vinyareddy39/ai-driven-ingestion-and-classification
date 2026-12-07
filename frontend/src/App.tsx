@@ -34,6 +34,31 @@ function formatIST(iso?: string | null): string {
   }
 }
 
+function formatISTTimeOnly(iso?: string | null): string {
+  if (!iso) return '—';
+  try {
+    return (
+      new Date(iso).toLocaleTimeString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true,
+      }) + ' IST'
+    );
+  } catch {
+    return iso;
+  }
+}
+
+function formatDuration(sec?: number | null): string {
+  if (sec === null || sec === undefined || Number.isNaN(sec)) return '—';
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m ${s}s`;
+}
+
 interface StagedFile {
   id: string;
   file: File;
@@ -1172,11 +1197,14 @@ export default function App() {
   };
 
   const handleClearBatch = async () => {
-    if (currentBatchId) {
+    const targetId = currentBatchId || batch?.id;
+    if (targetId) {
       try {
-        await api.deleteBatch(currentBatchId);
-      } catch (err) {
-        // Ignore clear-batch delete errors when resetting local view
+        await api.deleteBatch(targetId);
+        setPastBatches((prev) => prev.filter((x) => x.id !== targetId));
+      } catch (err: any) {
+        alert(err?.message || 'Could not clear this batch');
+        return;
       }
     }
     clearLocalPreviewCaches();
@@ -1844,6 +1872,8 @@ export default function App() {
                       <th>Uploaded files</th>
                       <th>Status</th>
                       <th>Created</th>
+                      <th>Completed</th>
+                      <th>Took</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
@@ -1887,6 +1917,8 @@ export default function App() {
                             {(pb.failed_count ?? 0) > 0 ? ` (${pb.failed_count} failed)` : ''}
                           </td>
                           <td>{formatIST(pb.created_at)}</td>
+                          <td>{pb.completed_at ? formatISTTimeOnly(pb.completed_at) : 'In progress'}</td>
+                          <td style={{ fontWeight: 600 }}>{pb.duration_sec != null ? formatDuration(pb.duration_sec) : '—'}</td>
                           <td style={{ whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                             <div style={{ display: 'inline-flex', gap: '12px', alignItems: 'center' }}>
                               <button className="link" onClick={() => openBatch(pb.id)}>
