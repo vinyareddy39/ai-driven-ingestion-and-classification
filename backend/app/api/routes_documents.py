@@ -2130,13 +2130,26 @@ def get_batch_personal_details(
     cache_updated = False
 
     files = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    file_ids = [f.id for f in files]
+    fields_by_file: Dict[str, List[FieldModel]] = {}
+    if file_ids:
+        for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
+            fields_by_file.setdefault(fld.file_id, []).append(fld)
+
+    all_overrides = (
+        db.query(PersonalOverrideModel)
+        .filter(PersonalOverrideModel.user_id == user.id)
+        .order_by(PersonalOverrideModel.updated_at.asc())
+        .all()
+    )
+
     for f in files:
         try:
             timings_dict = json.loads(f.stage_timings) if f.stage_timings else {}
         except Exception:
             timings_dict = {}
 
-        file_fields = db.query(FieldModel).filter(FieldModel.file_id == f.id).all()
+        file_fields = fields_by_file.get(f.id, [])
         fields_list = [
             {
                 "label": fld.label,
@@ -2151,40 +2164,54 @@ def get_batch_personal_details(
         if isinstance(cached, list):
             ai_items = cached
         else:
+            # Fast non-blocking path: read personal flags from already-extracted FieldModel rows + PII regex on raw text
+            ai_items = []
+            for fld in file_fields:
+                try:
+                    _m = json.loads(fld.meta_info) if fld.meta_info else {}
+                except Exception:
+                    _m = {}
+                if _m.get("is_personal") or fld.is_sensitive:
+                    ai_items.append({
+                        "label": fld.label,
+                        "type": fld.label,
+                        "value": fld.value,
+                        "masked_value": _m.get("masked_value") or fld.value,
+                        "is_sensitive": bool(fld.is_sensitive),
+                        "is_personal": True,
+                        "personal_category": _m.get("personal_category") or "Identity",
+                        "person_group": _m.get("person_group"),
+                        "page": fld.page or 1,
+                        "confidence": float(fld.confidence or 0.90),
+                        "review": bool(_m.get("review", False)),
+                        "check_reason": _m.get("check_reason"),
+                    })
+
             pages_text: Dict[int, str] = {}
-            if f.raw_text_by_page:
+            if not ai_items and f.raw_text_by_page:
                 try:
                     raw_parsed = json.loads(f.raw_text_by_page)
                     if isinstance(raw_parsed, dict):
                         pages_text = {int(k): str(v) for k, v in raw_parsed.items()}
                 except Exception:
                     pages_text = {1: str(f.raw_text_by_page)}
+                if pages_text:
+                    from app.core.extraction.pii_extractor import get_pii_extractor
+                    _fb_text = "\n".join(str(v) for _, v in sorted(pages_text.items()))
+                    ai_items = get_pii_extractor().extract_and_enrich([], _fb_text, None, str(f.id)).get("personal_fields", [])
 
-            _sp_fallback = extract_all_fields_single_pass(pages_text, f.stored_path or "")
-            ai_items = [fld for fld in (_sp_fallback.get("fields") or []) if fld.get("is_personal")]
-            if not ai_items and pages_text:
-                from app.core.extraction.pii_extractor import get_pii_extractor
-                _fb_text = "\n".join(str(v) for _, v in sorted(pages_text.items()))
-                ai_items = get_pii_extractor().extract_and_enrich([], _fb_text, None, str(f.id)).get("personal_fields", [])
-            timings_dict["personal_details_cache_v3"] = ai_items
-            db.query(FileModel).filter(FileModel.id == f.id).update(
-                {"stage_timings": json.dumps(timings_dict)},
-                synchronize_session=False,
-            )
-            cache_updated = True
+            if f.stage in ("Done", "Failed"):
+                timings_dict["personal_details_cache_v3"] = ai_items
+                db.query(FileModel).filter(FileModel.id == f.id).update(
+                    {"stage_timings": json.dumps(timings_dict)},
+                    synchronize_session=False,
+                )
+                cache_updated = True
 
-        ov_rows = (
-            db.query(PersonalOverrideModel)
-            .filter(
-                PersonalOverrideModel.user_id == user.id,
-                or_(
-                    PersonalOverrideModel.file_id == f.id,
-                    PersonalOverrideModel.file_sha256 == f.sha256,
-                ),
-            )
-            .order_by(PersonalOverrideModel.updated_at.asc())
-            .all()
-        )
+        ov_rows = [
+            ov for ov in all_overrides
+            if ov.file_id == f.id or (f.sha256 and ov.file_sha256 == f.sha256)
+        ]
         items, _ = merge_personal_items_with_overrides(ai_items, fields_list, ov_rows)
         items = deduplicate_personal_list(items)
 
@@ -2245,8 +2272,15 @@ def get_batch_categories(
 
     from app.core.clustering.category_discovery import discover_batch_categories
 
+    files_list = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    file_ids = [f.id for f in files_list]
+    fields_by_file: Dict[str, List[FieldModel]] = {}
+    if file_ids:
+        for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
+            fields_by_file.setdefault(fld.file_id, []).append(fld)
+
     docs_payload = []
-    for f in batch.files:
+    for f in files_list:
         try:
             timings_dict = json.loads(f.stage_timings) if f.stage_timings else {}
         except Exception:
@@ -2263,7 +2297,7 @@ def get_batch_categories(
             "status": f.status,
             "document_summary": getattr(f, "document_summary", None),
             "raw_text_by_page": raw_text,
-            "fields": [{"label": fld.label, "value": fld.value} for fld in f.fields],
+            "fields": [{"label": fld.label, "value": fld.value} for fld in fields_by_file.get(f.id, [])],
         })
     return discover_batch_categories(batch_id, docs_payload, force_recompute=force_recompute)
 
@@ -3577,11 +3611,17 @@ def bulk_verify_clean(
         raise HTTPException(status_code=404, detail="Batch not found")
 
     verified_count = 0
-    for f in batch.files:
+    files_list = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    file_ids = [f.id for f in files_list]
+    fields_by_file: Dict[str, List[FieldModel]] = {}
+    if file_ids:
+        for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
+            fields_by_file.setdefault(fld.file_id, []).append(fld)
+    for f in files_list:
         if f.status in ["Done, check", "Done"] and f.stage == "Done":
             all_clean = all(
                 fld.confidence >= 0.85 and bool(fld.label.strip())
-                for fld in f.fields
+                for fld in fields_by_file.get(f.id, [])
             )
             if all_clean:
                 f.status = "Done"
@@ -3848,7 +3888,7 @@ def download_batch_zip(
         raise HTTPException(status_code=404, detail="Batch not found")
 
     zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_STORED) as zf:
         # 1. Add files sorted by final document type (following reviewer corrections)
         for f in batch.files:
             if os.path.exists(f.stored_path):
@@ -4277,7 +4317,7 @@ def export_account_data(
     ).encode("utf-8")
 
     zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_STORED) as zf:
         zf.writestr("account_data.json", json_bytes)
         zf.writestr("account_data.csv", csv_bytes)
         zf.writestr("README_30_DAY_EXPIRY.txt", readme_content)

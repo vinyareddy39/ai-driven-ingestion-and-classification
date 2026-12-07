@@ -109,6 +109,8 @@ export default function App() {
   const [isUploading, setIsUploading] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [openingBatchId, setOpeningBatchId] = useState<string | null>(null);
+  const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
 
   // View / Edit Screen
   const [activeFileIndex, setActiveFileIndex] = useState(0);
@@ -687,8 +689,20 @@ export default function App() {
     }
   };
 
+  // Auto-refresh Past uploads while any batch is still running
+  useEffect(() => {
+    if (view !== 'past' || !user) return;
+    const hasRunning = pastBatches.some((pb) => !pb.completed_at && ((pb.done_count ?? 0) + (pb.failed_count ?? 0) < (pb.file_count ?? 0)));
+    if (!hasRunning) return;
+    const id = setInterval(() => {
+      api.listBatches().then(setPastBatches).catch(() => {});
+    }, 5000);
+    return () => clearInterval(id);
+  }, [view, user, pastBatches]);
+
   // Open an existing batch from history
   const openBatch = async (batchId: string) => {
+    setOpeningBatchId(batchId);
     try {
       const b = await api.getBatch(batchId);
       setBatch(b);
@@ -699,6 +713,8 @@ export default function App() {
       setView(allFinished ? 'results' : 'proc');
     } catch (err: any) {
       alert(`Could not open batch: ${err.message}`);
+    } finally {
+      setOpeningBatchId(null);
     }
   };
 
@@ -1857,9 +1873,35 @@ export default function App() {
                 <h1>Past uploads</h1>
                 <p className="sub">All batches and files uploaded by {user?.email || 'your account'}.</p>
               </div>
-              <button className="btn" onClick={() => setView('dash')}>
-                + New upload
-              </button>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                {pastBatches.length > 0 && (
+                  <button
+                    className="btn"
+                    style={{ color: '#ef4444', borderColor: 'rgba(239, 68, 68, 0.4)' }}
+                    disabled={deletingBatchId === '__ALL__'}
+                    onClick={async () => {
+                      if (!confirm('Delete all past batches?')) return;
+                      setDeletingBatchId('__ALL__');
+                      try {
+                        await api.clearAllBatches();
+                        setPastBatches([]);
+                        setBatch(null);
+                        setCurrentBatchId(null);
+                        clearLocalPreviewCaches();
+                      } catch (err: any) {
+                        alert(err?.message || 'Failed to delete all batches');
+                      } finally {
+                        setDeletingBatchId(null);
+                      }
+                    }}
+                  >
+                    {deletingBatchId === '__ALL__' ? 'Deleting all...' : 'Delete all batches'}
+                  </button>
+                )}
+                <button className="btn" onClick={() => setView('dash')}>
+                  + New upload
+                </button>
+              </div>
             </div>
             {pastBatches.length === 0 ? (
               <div className="card">
@@ -1923,13 +1965,19 @@ export default function App() {
                           <td style={{ fontWeight: 600 }}>{pb.duration_sec != null ? formatDuration(pb.duration_sec) : '—'}</td>
                           <td style={{ whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                             <div style={{ display: 'inline-flex', gap: '12px', alignItems: 'center' }}>
-                              <button className="link" onClick={() => openBatch(pb.id)}>
-                                Open
+                              <button
+                                className="link"
+                                disabled={openingBatchId === pb.id}
+                                onClick={() => openBatch(pb.id)}
+                              >
+                                {openingBatchId === pb.id ? 'Opening...' : 'Open'}
                               </button>
                               <button
                                 className="link"
                                 style={{ color: '#ef4444' }}
+                                disabled={deletingBatchId === pb.id}
                                 onClick={async () => {
+                                  setDeletingBatchId(pb.id);
                                   try {
                                     await api.deleteBatch(pb.id);
                                     setPastBatches((prev) => prev.filter((x) => x.id !== pb.id));
@@ -1939,10 +1987,12 @@ export default function App() {
                                     }
                                   } catch (err: any) {
                                     alert(err?.message || 'Failed to delete batch');
+                                  } finally {
+                                    setDeletingBatchId(null);
                                   }
                                 }}
                               >
-                                Delete
+                                {deletingBatchId === pb.id ? 'Deleting...' : 'Delete'}
                               </button>
                             </div>
                           </td>
