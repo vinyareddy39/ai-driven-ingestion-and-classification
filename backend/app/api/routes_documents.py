@@ -75,7 +75,7 @@ from app.core.comprehensive_extractor import (
 )
 
 SUPPORTED_EXTENSIONS = {
-    ".pdf", ".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp",
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".tif", ".bmp",
     ".txt", ".csv", ".docx", ".xlsx", ".eml"
 }
 

@@ -558,7 +558,7 @@ export default function App() {
   };
 
   // Supported File Extensions: Accept PDF, images, Word documents, text, spreadsheets, email.
-  const SUPPORTED_EXTS = ['.pdf', '.png', '.jpg', '.jpeg', '.docx', '.doc', '.txt', '.csv', '.xlsx', '.eml', '.tiff', '.tif', '.bmp'];
+  const SUPPORTED_EXTS = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.docx', '.doc', '.txt', '.csv', '.xlsx', '.eml', '.tiff', '.tif', '.bmp'];
 
   // Recursive folder traversal via webkitGetAsEntry
   const traverseFileSystemEntry = async (
@@ -1537,13 +1537,15 @@ export default function App() {
                 let extracted: { file: File; relativePath: string }[] = [];
 
                 if (items && items.length > 0 && (items[0] as any).webkitGetAsEntry) {
+                  // Collect all FileSystemEntry objects synchronously BEFORE any await (browsers clear dataTransfer.items after await)
+                  const entries: any[] = [];
                   for (let i = 0; i < items.length; i++) {
-                    const item = items[i];
-                    const entry = (item as any).webkitGetAsEntry();
-                    if (entry) {
-                      const res = await traverseFileSystemEntry(entry);
-                      extracted.push(...res);
-                    }
+                    const entry = (items[i] as any).webkitGetAsEntry();
+                    if (entry) entries.push(entry);
+                  }
+                  for (const entry of entries) {
+                    const res = await traverseFileSystemEntry(entry);
+                    extracted.push(...res);
                   }
                 } else if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
                   extracted = Array.from(e.dataTransfer.files).map((f) => ({
