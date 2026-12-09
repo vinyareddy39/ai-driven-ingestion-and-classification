@@ -1763,12 +1763,25 @@ def get_batch(
         db.query(CorrectionModel).filter(CorrectionModel.user_id == user.id).count()
     )
 
-    files_list = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    from sqlalchemy.orm import defer
+
+    files_list = (
+        db.query(FileModel)
+        .options(defer(FileModel.preview_data), defer(FileModel.file_blob), defer(FileModel.regions_data))
+        .filter(FileModel.batch_id == batch.id)
+        .all()
+    )
     file_ids = [f.id for f in files_list]
     fields_by_file: Dict[str, List[FieldModel]] = {}
     if file_ids:
         for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
             fields_by_file.setdefault(fld.file_id, []).append(fld)
+    all_overrides = (
+        db.query(PersonalOverrideModel)
+        .filter(PersonalOverrideModel.user_id == user.id)
+        .order_by(PersonalOverrideModel.updated_at.asc())
+        .all()
+    )
 
     total_files = len(files_list)
     done_files = sum(1 for f in files_list if f.stage == "Done")
@@ -1938,18 +1951,10 @@ def get_batch(
             ai_pd_items = timings_dict.get("personal_details_cache_v3")
             if not isinstance(ai_pd_items, list):
                 ai_pd_items = []
-            ov_rows = (
-                db.query(PersonalOverrideModel)
-                .filter(
-                    PersonalOverrideModel.user_id == user.id,
-                    or_(
-                        PersonalOverrideModel.file_id == f.id,
-                        PersonalOverrideModel.file_sha256 == f.sha256,
-                    ),
-                )
-                .order_by(PersonalOverrideModel.updated_at.asc())
-                .all()
-            )
+            ov_rows = [
+                ov for ov in all_overrides
+                if ov.file_id == f.id or (f.sha256 and ov.file_sha256 == f.sha256)
+            ]
             merged_pd, personal_keys = merge_personal_items_with_overrides(ai_pd_items, fields_data, ov_rows)
             merged_pd = deduplicate_personal_list(merged_pd)
             ov_by_key = {
@@ -2272,12 +2277,25 @@ def get_batch_categories(
 
     from app.core.clustering.category_discovery import discover_batch_categories
 
-    files_list = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    from sqlalchemy.orm import defer
+
+    files_list = (
+        db.query(FileModel)
+        .options(defer(FileModel.preview_data), defer(FileModel.file_blob), defer(FileModel.regions_data))
+        .filter(FileModel.batch_id == batch.id)
+        .all()
+    )
     file_ids = [f.id for f in files_list]
     fields_by_file: Dict[str, List[FieldModel]] = {}
     if file_ids:
         for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
             fields_by_file.setdefault(fld.file_id, []).append(fld)
+    all_overrides = (
+        db.query(PersonalOverrideModel)
+        .filter(PersonalOverrideModel.user_id == user.id)
+        .order_by(PersonalOverrideModel.updated_at.asc())
+        .all()
+    )
 
     docs_payload = []
     for f in files_list:
@@ -3611,12 +3629,25 @@ def bulk_verify_clean(
         raise HTTPException(status_code=404, detail="Batch not found")
 
     verified_count = 0
-    files_list = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    from sqlalchemy.orm import defer
+
+    files_list = (
+        db.query(FileModel)
+        .options(defer(FileModel.preview_data), defer(FileModel.file_blob), defer(FileModel.regions_data))
+        .filter(FileModel.batch_id == batch.id)
+        .all()
+    )
     file_ids = [f.id for f in files_list]
     fields_by_file: Dict[str, List[FieldModel]] = {}
     if file_ids:
         for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
             fields_by_file.setdefault(fld.file_id, []).append(fld)
+    all_overrides = (
+        db.query(PersonalOverrideModel)
+        .filter(PersonalOverrideModel.user_id == user.id)
+        .order_by(PersonalOverrideModel.updated_at.asc())
+        .all()
+    )
     for f in files_list:
         if f.status in ["Done, check", "Done"] and f.stage == "Done":
             all_clean = all(
