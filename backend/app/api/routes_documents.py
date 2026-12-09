@@ -3735,6 +3735,20 @@ def get_file_page_image(
     if not f:
         raise HTTPException(status_code=404, detail="File record not found")
 
+    # Disk preview cache (<5ms repeat reads without bloating Postgres)
+    preview_cache_dir = os.path.join(STORAGE_DIR, "previews")
+    preview_cache_path = os.path.join(preview_cache_dir, f"{file_id}_p{page_num}_{view}.jpg")
+    if os.path.exists(preview_cache_path):
+        try:
+            with open(preview_cache_path, "rb") as cf:
+                return Response(
+                    content=cf.read(),
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=3600"},
+                )
+        except Exception:
+            pass
+
     # Fast path for single-page image files: serve raw bytes directly (<10ms instead of PIL+cv2+re-encode)
     if page_num == 1 and f.stored_path and os.path.exists(f.stored_path):
         ext = os.path.splitext(f.stored_path)[1].lower()
@@ -3802,12 +3816,26 @@ def get_file_page_image(
                         target_idx = max(0, min(len(slices) - 1, page_num - 1))
                         _, s_buf = cv2.imencode(".png", slices[target_idx])
                         return Response(content=s_buf.tobytes(), media_type="image/png")
+            if ext == ".pdf":
+                import fitz
+                with fitz.open(f.stored_path) as pdf_doc:
+                    if not pdf_doc.needs_pass and len(pdf_doc) > 0:
+                        idx = max(0, min(len(pdf_doc) - 1, page_num - 1))
+                        pix = pdf_doc[idx].get_pixmap(dpi=110)
+                        jpg_bytes = pix.tobytes("jpeg", jpg_quality=78)
+                        try:
+                            os.makedirs(preview_cache_dir, exist_ok=True)
+                            with open(preview_cache_path, "wb") as cf:
+                                cf.write(jpg_bytes)
+                        except Exception:
+                            pass
+                        return Response(
+                            content=jpg_bytes,
+                            media_type="image/jpeg",
+                            headers={"Cache-Control": "private, max-age=3600"},
+                        )
             png_bytes = render_page_to_png_bytes(f.stored_path, page_num=page_num, dpi=150)
-            if page_num == 1 and not f.preview_data:
-                import base64
-                f.preview_data = base64.b64encode(png_bytes).decode('ascii')
-                safe_commit(db)
-            return Response(content=png_bytes, media_type="image/png")
+            return Response(content=png_bytes, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
         except Exception:
             png_bytes = _render_preview_fallback_png(f, f.stored_path)
             return Response(content=png_bytes, media_type="image/png")

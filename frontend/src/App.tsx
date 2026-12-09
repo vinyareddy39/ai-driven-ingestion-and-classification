@@ -14,6 +14,41 @@ import {
 
 type ViewMode = 'auth' | 'dash' | 'proc' | 'results' | 'view' | 'past';
 
+const remotePreviewCache = new Map<string, string>();
+const remotePreviewInflight = new Map<string, Promise<string>>();
+
+async function fetchRemotePreviewUrl(fileId: string, page: number, signal?: AbortSignal): Promise<string> {
+  const key = `${fileId}:${page}`;
+  const cached = remotePreviewCache.get(key);
+  if (cached) return cached;
+
+  let inflight = remotePreviewInflight.get(key);
+  if (!inflight) {
+    const token = localStorage.getItem('token');
+    inflight = (async () => {
+      const resp = await fetch(`${API_BASE}/files/${fileId}/page/${page}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal,
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.detail || `Preview unavailable (HTTP ${resp.status})`);
+      }
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error('Empty preview image returned');
+      }
+      const objUrl = URL.createObjectURL(blob);
+      remotePreviewCache.set(key, objUrl);
+      return objUrl;
+    })().finally(() => {
+      remotePreviewInflight.delete(key);
+    });
+    remotePreviewInflight.set(key, inflight);
+  }
+  return inflight;
+}
+
 function formatIST(iso?: string | null): string {
   if (!iso) return '—';
   try {
@@ -226,26 +261,17 @@ export default function App() {
             setPreviewObjectUrl(pdfUrl);
             console.timeEnd(`preview:decoded-or-rendered:${tag}`);
           } else {
-            const token = localStorage.getItem('token');
-            const resp = await fetch(`${API_BASE}/files/${activeFileId}/page/${previewPage}`, {
-              headers: token ? { Authorization: `Bearer ${token}` } : {},
-              signal: controller.signal,
-            });
-            if (!resp.ok) {
-              const errData = await resp.json().catch(() => ({}));
-              throw new Error(
-                errData.detail ||
-                  (localFile
-                    ? `Unsupported file type for preview: ${localFile.name}`
-                    : `Preview unavailable (HTTP ${resp.status})`)
-              );
+            const cachedUrl = remotePreviewCache.get(tag);
+            if (cachedUrl) {
+              if (!controller.signal.aborted) {
+                setPreviewObjectUrl(cachedUrl);
+                setPreviewLoading(false);
+              }
+              return;
             }
-            const blob = await resp.blob();
-            if (!blob || blob.size === 0) {
-              throw new Error('Empty preview image returned');
-            }
+            const objUrl = await fetchRemotePreviewUrl(activeFileId, previewPage, controller.signal);
             if (controller.signal.aborted) return;
-            setPreviewObjectUrl(URL.createObjectURL(blob));
+            setPreviewObjectUrl(objUrl);
             console.timeEnd(`preview:decoded-or-rendered:${tag}`);
           }
         })();
@@ -256,13 +282,17 @@ export default function App() {
           console.timeEnd(`preview:file-selected:${tag}`);
           console.timeEnd(`preview:shown:${tag}`);
 
-          // Prefetch adjacent previews in background
+          // Prefetch adjacent previews in background (both local blobs and remote server previews)
           if (batch) {
-            const neighbors = [batch.files[activeFileIndex - 1], batch.files[activeFileIndex + 1]].filter(Boolean);
+            const neighbors = [batch.files[activeFileIndex + 1], batch.files[activeFileIndex + 2], batch.files[activeFileIndex - 1]].filter(Boolean);
             setTimeout(() => {
               for (const nf of neighbors) {
                 const nLocal = getLocalFile(nf.id, nf.name, batch.id);
-                if (nLocal) prefetchLocalPreview(nf.id, nLocal);
+                if (nLocal) {
+                  prefetchLocalPreview(nf.id, nLocal);
+                } else {
+                  fetchRemotePreviewUrl(nf.id, 1).catch(() => {});
+                }
               }
             }, 30);
           }
