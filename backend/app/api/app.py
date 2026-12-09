@@ -25,9 +25,40 @@ from app.models.db import init_db
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Initialize SQLite database schema
+    # Initialize database schema
     init_db()
     validate_provider_configs()
+
+    # Recover any recent in-progress files interrupted by a container restart
+    import threading
+
+    def _recover_orphaned_files():
+        import time
+        from datetime import datetime, timedelta, timezone
+        time.sleep(3.0)
+        try:
+            from app.models.db import FileModel, get_db_session
+            from app.api.routes_documents import _dispatch_files_to_pool
+            db = get_db_session()
+            try:
+                cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+                stuck = (
+                    db.query(FileModel.id)
+                    .filter(
+                        FileModel.stage.in_(["Waiting", "Still reading"]),
+                        FileModel.created_at >= cutoff,
+                    )
+                    .all()
+                )
+                stuck_ids = [r[0] for r in stuck]
+                if stuck_ids:
+                    _dispatch_files_to_pool(stuck_ids)
+            finally:
+                db.close()
+        except Exception:
+            pass
+
+    threading.Thread(target=_recover_orphaned_files, name="startup_recovery", daemon=True).start()
     yield
     # Gracefully close shared HTTP client
     await close_shared_client()
