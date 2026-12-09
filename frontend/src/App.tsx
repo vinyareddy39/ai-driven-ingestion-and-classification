@@ -14,41 +14,6 @@ import {
 
 type ViewMode = 'auth' | 'dash' | 'proc' | 'results' | 'view' | 'past';
 
-const remotePreviewCache = new Map<string, string>();
-const remotePreviewInflight = new Map<string, Promise<string>>();
-
-async function fetchRemotePreviewUrl(fileId: string, page: number, signal?: AbortSignal): Promise<string> {
-  const key = `${fileId}:${page}`;
-  const cached = remotePreviewCache.get(key);
-  if (cached) return cached;
-
-  let inflight = remotePreviewInflight.get(key);
-  if (!inflight) {
-    const token = localStorage.getItem('token');
-    inflight = (async () => {
-      const resp = await fetch(`${API_BASE}/files/${fileId}/page/${page}`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-        signal,
-      });
-      if (!resp.ok) {
-        const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.detail || `Preview unavailable (HTTP ${resp.status})`);
-      }
-      const blob = await resp.blob();
-      if (!blob || blob.size === 0) {
-        throw new Error('Empty preview image returned');
-      }
-      const objUrl = URL.createObjectURL(blob);
-      remotePreviewCache.set(key, objUrl);
-      return objUrl;
-    })().finally(() => {
-      remotePreviewInflight.delete(key);
-    });
-    remotePreviewInflight.set(key, inflight);
-  }
-  return inflight;
-}
-
 function formatIST(iso?: string | null): string {
   if (!iso) return '—';
   try {
@@ -126,6 +91,34 @@ const STRUCTURE_TYPES = [
   { value: 'side_by_side', label: 'Side-by-Side' },
   { value: 'other', label: 'Other' },
 ];
+
+const serverPreviewCache = new Map<string, string>();
+
+async function fetchAndCacheServerPreview(fileId: string, page: number, signal?: AbortSignal): Promise<string> {
+  const key = `${fileId}:${page}`;
+  const existing = serverPreviewCache.get(key);
+  if (existing) return existing;
+  const token = localStorage.getItem('token');
+  const resp = await fetch(`${API_BASE}/files/${fileId}/page/${page}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    signal,
+  });
+  if (!resp.ok) {
+    const errData = await resp.json().catch(() => ({}));
+    throw new Error(errData.detail || `Preview unavailable (HTTP ${resp.status})`);
+  }
+  const blob = await resp.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('Empty preview image returned');
+  }
+  const objUrl = URL.createObjectURL(blob);
+  if (serverPreviewCache.size > 80) {
+    const firstKey = serverPreviewCache.keys().next().value;
+    if (firstKey) serverPreviewCache.delete(firstKey);
+  }
+  serverPreviewCache.set(key, objUrl);
+  return objUrl;
+}
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
@@ -225,8 +218,14 @@ export default function App() {
     console.time(`preview:decoded-or-rendered:${tag}`);
     console.time(`preview:shown:${tag}`);
 
-    setPreviewLoading(true);
     setPreviewError('');
+    const cachedImmediate = serverPreviewCache.get(`${activeFileId}:${previewPage}`);
+    if (cachedImmediate) {
+      setPreviewObjectUrl(cachedImmediate);
+      setPreviewLoading(false);
+    } else {
+      setPreviewLoading(true);
+    }
 
     const run = async () => {
       try {
@@ -261,15 +260,7 @@ export default function App() {
             setPreviewObjectUrl(pdfUrl);
             console.timeEnd(`preview:decoded-or-rendered:${tag}`);
           } else {
-            const cachedUrl = remotePreviewCache.get(tag);
-            if (cachedUrl) {
-              if (!controller.signal.aborted) {
-                setPreviewObjectUrl(cachedUrl);
-                setPreviewLoading(false);
-              }
-              return;
-            }
-            const objUrl = await fetchRemotePreviewUrl(activeFileId, previewPage, controller.signal);
+            const objUrl = await fetchAndCacheServerPreview(activeFileId, previewPage, controller.signal);
             if (controller.signal.aborted) return;
             setPreviewObjectUrl(objUrl);
             console.timeEnd(`preview:decoded-or-rendered:${tag}`);
@@ -282,16 +273,20 @@ export default function App() {
           console.timeEnd(`preview:file-selected:${tag}`);
           console.timeEnd(`preview:shown:${tag}`);
 
-          // Prefetch adjacent previews in background (both local blobs and remote server previews)
+          // Prefetch adjacent previews in background
           if (batch) {
-            const neighbors = [batch.files[activeFileIndex + 1], batch.files[activeFileIndex + 2], batch.files[activeFileIndex - 1]].filter(Boolean);
+            const neighbors = [
+              batch.files[activeFileIndex - 1],
+              batch.files[activeFileIndex + 1],
+              batch.files[activeFileIndex + 2],
+            ].filter(Boolean);
             setTimeout(() => {
               for (const nf of neighbors) {
                 const nLocal = getLocalFile(nf.id, nf.name, batch.id);
                 if (nLocal) {
                   prefetchLocalPreview(nf.id, nLocal);
                 } else {
-                  fetchRemotePreviewUrl(nf.id, 1).catch(() => {});
+                  fetchAndCacheServerPreview(nf.id, 1).catch(() => {});
                 }
               }
             }, 30);
@@ -741,6 +736,14 @@ export default function App() {
         b.files.length > 0 &&
         b.files.every((f) => f.stage === 'Done' || f.stage === 'Failed');
       setView(allFinished ? 'results' : 'proc');
+      // Prefetch first 4 server previews in background so clicking any file displays instantly
+      setTimeout(() => {
+        for (const pf of b.files.slice(0, 4)) {
+          if (!getLocalFile(pf.id, pf.name, b.id)) {
+            fetchAndCacheServerPreview(pf.id, 1).catch(() => {});
+          }
+        }
+      }, 50);
     } catch (err: any) {
       alert(`Could not open batch: ${err.message}`);
     } finally {
