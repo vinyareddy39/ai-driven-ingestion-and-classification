@@ -33,12 +33,43 @@ _loop_thread: Optional[threading.Thread] = None
 _loop_lock = threading.Lock()
 _client: Optional[httpx.AsyncClient] = None
 _semaphore: Optional[asyncio.Semaphore] = None
-_gemini_cooldown_until: float = 0.0
+_model_cooldown_until: Dict[str, float] = {}
 _groq_cooldown_until: float = 0.0
 
 
 def _get_concurrency() -> int:
     return max(2, min(20, int(os.getenv("ASYNC_VISION_CONCURRENCY", "8") or 8)))
+
+
+def _quick_tesseract_ocr(stored_path: str, page_nums: List[int]) -> str:
+    """Fast single-pass Tesseract OCR (~1-2s) for Groq text fallback when all Gemini Vision models are rate-limited."""
+    import io
+    import pytesseract
+    from PIL import Image
+
+    ext = os.path.splitext(stored_path or "")[1].lower()
+    chunks: List[str] = []
+    try:
+        if ext == ".pdf":
+            import fitz
+            with fitz.open(stored_path) as doc:
+                for p in page_nums[:4]:
+                    if 1 <= p <= len(doc):
+                        pix = doc[p - 1].get_pixmap(dpi=100)
+                        with Image.open(io.BytesIO(pix.tobytes("png"))) as im:
+                            txt = pytesseract.image_to_string(im, config="--psm 6")
+                            if txt.strip():
+                                chunks.append(f"--- PAGE {p} ---\n{txt.strip()}")
+        elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"):
+            with Image.open(stored_path) as im:
+                if max(im.size) > 1600:
+                    im.thumbnail((1600, 1600))
+                txt = pytesseract.image_to_string(im.convert("RGB"), config="--psm 6")
+                if txt.strip():
+                    chunks.append(txt.strip())
+    except Exception as e:
+        logger.debug(f"Quick tesseract OCR failed for {stored_path}: {e}")
+    return "\n\n".join(chunks).strip()
 
 
 def _ensure_loop() -> asyncio.AbstractEventLoop:
@@ -91,27 +122,33 @@ async def _call_gemini_json_async(
     doc_prompt: str,
     page_images: List[Tuple[int, str, str]],
 ) -> Optional[Dict[str, Any]]:
-    global _gemini_cooldown_until
-    if not _external_ai_allowed() or time.monotonic() < _gemini_cooldown_until:
+    if not _external_ai_allowed():
         return None
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
         return None
 
     models: List[str] = []
-    env_model = os.getenv("GEMINI_MODEL", "").strip()
-    if env_model:
-        models.append(env_model)
-    for m in ("gemini-3.1-flash-lite", "gemini-flash-latest", "gemini-3-flash-preview"):
-        if m not in models:
+    for m in (
+        "gemini-flash-lite-latest",
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        os.getenv("GEMINI_MODEL", "").strip(),
+        "gemini-3.1-flash-lite",
+        "gemini-flash-latest",
+    ):
+        if m and m not in models:
             models.append(m)
 
     parts: List[Dict[str, Any]] = [{"text": SINGLE_PASS_SYSTEM_PROMPT + "\n\n" + doc_prompt}]
     for _pnum, mime, b64 in page_images[:4]:
         parts.append({"inline_data": {"mime_type": mime, "data": b64}})
 
+    now = time.monotonic()
     client = _get_async_client()
-    for model in models[:2]:
+    for model in models:
+        if now < _model_cooldown_until.get(model, 0.0):
+            continue
         try:
             resp = await client.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
@@ -122,7 +159,7 @@ async def _call_gemini_json_async(
                         "response_mime_type": "application/json",
                     },
                 },
-                timeout=16.0,
+                timeout=14.0,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -133,9 +170,11 @@ async def _call_gemini_json_async(
                     if parsed is not None:
                         return parsed
             elif resp.status_code == 429:
-                _gemini_cooldown_until = time.monotonic() + 8.0
-                logger.debug(f"Async Gemini {model} 429 -> cooldown 8s, switching to Groq")
-                return None
+                _model_cooldown_until[model] = time.monotonic() + 8.0
+                logger.debug(f"Async Gemini {model} 429 -> cooldown 8s")
+            elif resp.status_code in (404, 503):
+                _model_cooldown_until[model] = time.monotonic() + 60.0
+                logger.debug(f"Async Gemini {model} {resp.status_code} -> cooldown 60s")
             else:
                 logger.debug(f"Async Gemini {model} returned {resp.status_code}: {resp.text[:160]}")
         except Exception as e:
@@ -217,20 +256,25 @@ async def extract_single_pass_async(
     async def _run_page(pnum: int) -> Tuple[int, Optional[Dict[str, Any]]]:
         page_images = await asyncio.to_thread(_render_page_images_b64, stored_path, [pnum])
         doc_prompt = _build_document_prompt({pnum: ""})
-        for wave in range(10):
-            # Wait outside the semaphore if Gemini is currently on 429 cooldown
-            wait_s = _gemini_cooldown_until - time.monotonic()
-            if wait_s > 0:
-                await asyncio.sleep(min(wait_s + 0.3, 12.0))
+        async with sem:
+            raw = await _call_gemini_json_async(doc_prompt, page_images)
+        if raw is not None:
+            return pnum, raw
+
+        # Fast single-pass Tesseract OCR (~1-2s) + Groq Text LLM (~1s) fallback when Gemini models are busy/rate-limited
+        ocr_text = await asyncio.to_thread(_quick_tesseract_ocr, stored_path, [pnum])
+        if ocr_text:
+            text_prompt = _build_document_prompt({pnum: ocr_text})
             async with sem:
-                raw = await _call_gemini_json_async(doc_prompt, page_images)
-                if raw is None and not page_images:
-                    raw = await _call_groq_json_async(doc_prompt, None)
+                raw = await _call_groq_json_async(text_prompt, None)
             if raw is not None:
                 return pnum, raw
-            if wave < 9:
-                await asyncio.sleep(min(4.0 + wave * 1.5, 12.0))
-        return pnum, None
+
+        # Final Gemini retry after short cooldown outside semaphore
+        await asyncio.sleep(5.0)
+        async with sem:
+            raw = await _call_gemini_json_async(doc_prompt, page_images)
+        return pnum, raw
 
     if len(target_pages) == 1:
         pnum, raw = await _run_page(target_pages[0])
