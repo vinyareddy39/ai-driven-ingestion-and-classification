@@ -256,25 +256,31 @@ async def extract_single_pass_async(
     async def _run_page(pnum: int) -> Tuple[int, Optional[Dict[str, Any]]]:
         page_images = await asyncio.to_thread(_render_page_images_b64, stored_path, [pnum])
         doc_prompt = _build_document_prompt({pnum: ""})
-        async with sem:
-            raw = await _call_gemini_json_async(doc_prompt, page_images)
-        if raw is not None:
-            return pnum, raw
+        ocr_text: Optional[str] = None
 
-        # Fast single-pass Tesseract OCR (~1-2s) + Groq Text LLM (~1s) fallback when Gemini models are busy/rate-limited
-        ocr_text = await asyncio.to_thread(_quick_tesseract_ocr, stored_path, [pnum])
-        if ocr_text:
-            text_prompt = _build_document_prompt({pnum: ocr_text})
+        for wave in range(6):
             async with sem:
-                raw = await _call_groq_json_async(text_prompt, None)
+                raw = await _call_gemini_json_async(doc_prompt, page_images)
             if raw is not None:
                 return pnum, raw
 
-        # Final Gemini retry after short cooldown outside semaphore
-        await asyncio.sleep(5.0)
-        async with sem:
-            raw = await _call_gemini_json_async(doc_prompt, page_images)
-        return pnum, raw
+            if ocr_text is None:
+                ocr_text = await asyncio.to_thread(_quick_tesseract_ocr, stored_path, [pnum])
+            if ocr_text:
+                text_prompt = _build_document_prompt({pnum: ocr_text})
+                async with sem:
+                    raw = await _call_groq_json_async(text_prompt, None)
+                if raw is not None:
+                    return pnum, raw
+
+            # Wait outside semaphore for the shortest provider cooldown to expire before retrying
+            if wave < 5:
+                now_m = time.monotonic()
+                gem_wait = max(0.0, min((_model_cooldown_until.get(m, 0.0) for m in ("gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.8-flash")), default=0.0) - now_m)
+                groq_wait = max(0.0, _groq_cooldown_until - now_m) if ocr_text else 999.0
+                sleep_s = max(4.0, min(max(min(gem_wait, groq_wait) + 0.5, 4.0), 12.0))
+                await asyncio.sleep(sleep_s)
+        return pnum, None
 
     if len(target_pages) == 1:
         pnum, raw = await _run_page(target_pages[0])
