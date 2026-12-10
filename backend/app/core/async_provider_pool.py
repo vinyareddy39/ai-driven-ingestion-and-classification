@@ -10,6 +10,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from typing import Any, Coroutine, Dict, List, Optional, Tuple
 
 import httpx
@@ -32,10 +33,12 @@ _loop_thread: Optional[threading.Thread] = None
 _loop_lock = threading.Lock()
 _client: Optional[httpx.AsyncClient] = None
 _semaphore: Optional[asyncio.Semaphore] = None
+_gemini_cooldown_until: float = 0.0
+_groq_cooldown_until: float = 0.0
 
 
 def _get_concurrency() -> int:
-    return max(2, min(20, int(os.getenv("ASYNC_VISION_CONCURRENCY", "6") or 6)))
+    return max(2, min(20, int(os.getenv("ASYNC_VISION_CONCURRENCY", "8") or 8)))
 
 
 def _ensure_loop() -> asyncio.AbstractEventLoop:
@@ -88,7 +91,8 @@ async def _call_gemini_json_async(
     doc_prompt: str,
     page_images: List[Tuple[int, str, str]],
 ) -> Optional[Dict[str, Any]]:
-    if not _external_ai_allowed():
+    global _gemini_cooldown_until
+    if not _external_ai_allowed() or time.monotonic() < _gemini_cooldown_until:
         return None
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -107,39 +111,35 @@ async def _call_gemini_json_async(
         parts.append({"inline_data": {"mime_type": mime, "data": b64}})
 
     client = _get_async_client()
-    for model in models:
-        for attempt in range(3):
-            try:
-                resp = await client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
-                    json={
-                        "contents": [{"parts": parts}],
-                        "generationConfig": {
-                            "temperature": 0.0,
-                            "response_mime_type": "application/json",
-                        },
+    for model in models[:2]:
+        try:
+            resp = await client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+                json={
+                    "contents": [{"parts": parts}],
+                    "generationConfig": {
+                        "temperature": 0.0,
+                        "response_mime_type": "application/json",
                     },
-                    timeout=18.0,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    cands = data.get("candidates") or []
-                    if cands:
-                        text = cands[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                        parsed = _parse_single_pass_json(text)
-                        if parsed is not None:
-                            return parsed
-                    break
-                elif resp.status_code == 429:
-                    logger.debug(f"Async Gemini {model} 429 rate-limit (attempt {attempt + 1}/3)")
-                    await asyncio.sleep(2.5 * (attempt + 1))
-                    continue
-                else:
-                    logger.debug(f"Async Gemini {model} returned {resp.status_code}: {resp.text[:160]}")
-                    break
-            except Exception as e:
-                logger.debug(f"Async Gemini {model} error: {e}")
-                break
+                },
+                timeout=16.0,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                cands = data.get("candidates") or []
+                if cands:
+                    text = cands[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                    parsed = _parse_single_pass_json(text)
+                    if parsed is not None:
+                        return parsed
+            elif resp.status_code == 429:
+                _gemini_cooldown_until = time.monotonic() + 8.0
+                logger.debug(f"Async Gemini {model} 429 -> cooldown 8s, switching to Groq")
+                return None
+            else:
+                logger.debug(f"Async Gemini {model} returned {resp.status_code}: {resp.text[:160]}")
+        except Exception as e:
+            logger.debug(f"Async Gemini {model} error: {e}")
     return None
 
 
@@ -147,7 +147,8 @@ async def _call_groq_json_async(
     doc_prompt: str,
     page_images: Optional[List[Tuple[int, str, str]]] = None,
 ) -> Optional[Dict[str, Any]]:
-    if not _external_ai_allowed():
+    global _groq_cooldown_until
+    if not _external_ai_allowed() or time.monotonic() < _groq_cooldown_until:
         return None
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
@@ -174,37 +175,34 @@ async def _call_groq_json_async(
 
     client = _get_async_client()
     for model in models:
-        for attempt in range(2):
-            try:
-                resp = await client.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    json={
-                        "model": model,
-                        "messages": [
-                            {"role": "system", "content": SINGLE_PASS_SYSTEM_PROMPT},
-                            {"role": "user", "content": user_content},
-                        ],
-                        "temperature": 0.0,
-                        "response_format": {"type": "json_object"},
-                    },
-                    timeout=22.0,
-                )
-                if resp.status_code == 200:
-                    content = resp.json()["choices"][0]["message"]["content"]
-                    parsed = _parse_single_pass_json(content)
-                    if parsed is not None:
-                        return parsed
-                    break
-                elif resp.status_code == 429:
-                    await asyncio.sleep(2.0 * (attempt + 1))
-                    continue
-                else:
-                    logger.debug(f"Async Groq {model} returned {resp.status_code}: {resp.text[:160]}")
-                    break
-            except Exception as e:
-                logger.debug(f"Async Groq {model} error: {e}")
-                break
+        try:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": SINGLE_PASS_SYSTEM_PROMPT},
+                        {"role": "user", "content": user_content},
+                    ],
+                    "temperature": 0.0,
+                    "response_format": {"type": "json_object"},
+                },
+                timeout=18.0,
+            )
+            if resp.status_code == 200:
+                content = resp.json()["choices"][0]["message"]["content"]
+                parsed = _parse_single_pass_json(content)
+                if parsed is not None:
+                    return parsed
+            elif resp.status_code == 429:
+                _groq_cooldown_until = time.monotonic() + 5.0
+                logger.debug(f"Async Groq {model} 429 -> cooldown 5s")
+                return None
+            else:
+                logger.debug(f"Async Groq {model} returned {resp.status_code}: {resp.text[:160]}")
+        except Exception as e:
+            logger.debug(f"Async Groq {model} error: {e}")
     return None
 
 
@@ -219,11 +217,17 @@ async def extract_single_pass_async(
     async def _run_page(pnum: int) -> Tuple[int, Optional[Dict[str, Any]]]:
         page_images = await asyncio.to_thread(_render_page_images_b64, stored_path, [pnum])
         doc_prompt = _build_document_prompt({pnum: ""})
-        async with sem:
-            raw = await _call_gemini_json_async(doc_prompt, page_images)
-            if raw is None:
-                raw = await _call_groq_json_async(doc_prompt, page_images)
-        return pnum, raw
+        for wave in range(3):
+            async with sem:
+                raw = await _call_gemini_json_async(doc_prompt, page_images)
+                if raw is None:
+                    raw = await _call_groq_json_async(doc_prompt, page_images)
+            if raw is not None:
+                return pnum, raw
+            # Both providers hit 429 cooldown; wait outside semaphore so other tasks keep progressing
+            if wave < 2:
+                await asyncio.sleep(3.5 * (wave + 1))
+        return pnum, None
 
     if len(target_pages) == 1:
         pnum, raw = await _run_page(target_pages[0])

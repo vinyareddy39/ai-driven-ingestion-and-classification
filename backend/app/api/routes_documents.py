@@ -345,7 +345,7 @@ def _detect_fast_vision_pages(stored_path: str, original_name: str) -> Optional[
                         len((fdoc[i].get_text("text") or "").strip())
                         for i in range(min(len(fdoc), 2))
                     )
-                    if sample_txt < 50:
+                    if sample_txt < 200:
                         return list(range(1, min(len(fdoc), 10) + 1))
         except Exception:
             pass
