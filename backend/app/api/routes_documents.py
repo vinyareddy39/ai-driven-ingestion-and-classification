@@ -437,10 +437,25 @@ async def _process_fast_vision_async(file_id: str) -> None:
     fields_list = vis_res.get("fields") or []
     tables_list = vis_res.get("tables") or []
     if not fields_list and not tables_list:
-        if _shared_worker_pool is not None:
-            _shared_worker_pool.submit(process_file_background, file_id)
-        else:
-            await asyncio.to_thread(process_file_background, file_id)
+        # Mark rate-limited / unreadable cleanly without dumping into 200s CPU-hogging local Tesseract OCR
+        def _save_vision_empty():
+            db = SessionLocal()
+            try:
+                f = db.query(FileModel).filter(FileModel.id == file_id).first()
+                if not f:
+                    return
+                f.started_at = started_at
+                f.finished_at = datetime.now(timezone.utc)
+                f.doc_type = vis_res.get("document_type") or "Could not read"
+                f.stage = "Failed"
+                f.status = "Failed"
+                f.error = "Vision API rate limit or unreadable page; click Do again to retry."
+                f.check_reasons = "Vision API rate limit or unreadable page"
+                safe_commit(db)
+            finally:
+                db.close()
+
+        await asyncio.to_thread(_save_vision_empty)
         return
 
     total_ms = round((time.perf_counter() - t0) * 1000, 2)

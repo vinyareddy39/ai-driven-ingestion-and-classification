@@ -217,16 +217,19 @@ async def extract_single_pass_async(
     async def _run_page(pnum: int) -> Tuple[int, Optional[Dict[str, Any]]]:
         page_images = await asyncio.to_thread(_render_page_images_b64, stored_path, [pnum])
         doc_prompt = _build_document_prompt({pnum: ""})
-        for wave in range(3):
+        for wave in range(10):
+            # Wait outside the semaphore if Gemini is currently on 429 cooldown
+            wait_s = _gemini_cooldown_until - time.monotonic()
+            if wait_s > 0:
+                await asyncio.sleep(min(wait_s + 0.3, 12.0))
             async with sem:
                 raw = await _call_gemini_json_async(doc_prompt, page_images)
-                if raw is None:
-                    raw = await _call_groq_json_async(doc_prompt, page_images)
+                if raw is None and not page_images:
+                    raw = await _call_groq_json_async(doc_prompt, None)
             if raw is not None:
                 return pnum, raw
-            # Both providers hit 429 cooldown; wait outside semaphore so other tasks keep progressing
-            if wave < 2:
-                await asyncio.sleep(3.5 * (wave + 1))
+            if wave < 9:
+                await asyncio.sleep(min(4.0 + wave * 1.5, 12.0))
         return pnum, None
 
     if len(target_pages) == 1:
