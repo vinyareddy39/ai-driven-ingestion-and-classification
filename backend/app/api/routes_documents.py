@@ -297,6 +297,22 @@ def _dispatch_files_to_pool(file_ids: List[str]) -> None:
                     _shared_worker_pool.submit(process_file_background, fid)
 
 
+def _is_blank_image_pil(im) -> bool:
+    """Return True only when an image has no meaningful text or ink contrast."""
+    from PIL import Image, ImageStat
+    gray = im.convert("L").resize((512, 512), Image.Resampling.NEAREST)
+    stat = ImageStat.Stat(gray)
+    if float(stat.stddev[0]) >= 3.5:
+        return False
+    lo, hi = gray.getextrema()
+    if (hi - lo) >= 40:
+        hist = gray.histogram()
+        dark_cutoff = max(1, hi - 35)
+        if sum(hist[:dark_cutoff]) >= 25:
+            return False
+    return True
+
+
 def _is_blank_document(stored_path: str) -> bool:
     """Fast (<15ms) blank-page check for images and single/multi-page PDFs."""
     if not stored_path or not os.path.exists(stored_path):
@@ -304,14 +320,12 @@ def _is_blank_document(stored_path: str) -> bool:
     ext = os.path.splitext(stored_path)[1].lower()
     try:
         if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"):
-            from PIL import Image, ImageStat
+            from PIL import Image
             with Image.open(stored_path) as im:
-                gray = im.convert("L").resize((128, 128))
-                stat = ImageStat.Stat(gray)
-                return float(stat.stddev[0]) < 3.5
+                return _is_blank_image_pil(im)
         if ext == ".pdf":
             import fitz
-            from PIL import Image, ImageStat
+            from PIL import Image
             import io
             with fitz.open(stored_path) as doc:
                 if len(doc) == 0:
@@ -319,11 +333,9 @@ def _is_blank_document(stored_path: str) -> bool:
                 for i in range(min(len(doc), 2)):
                     if len((doc[i].get_text("text") or "").strip()) >= 10:
                         return False
-                pix = doc[0].get_pixmap(dpi=36)
+                pix = doc[0].get_pixmap(dpi=72)
                 with Image.open(io.BytesIO(pix.tobytes("png"))) as im:
-                    gray = im.convert("L").resize((128, 128))
-                    stat = ImageStat.Stat(gray)
-                    if float(stat.stddev[0]) >= 3.5:
+                    if not _is_blank_image_pil(im):
                         return False
                 return True
     except Exception:
