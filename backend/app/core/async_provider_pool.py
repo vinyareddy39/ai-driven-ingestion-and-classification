@@ -258,7 +258,7 @@ async def extract_single_pass_async(
         doc_prompt = _build_document_prompt({pnum: ""})
         ocr_text: Optional[str] = None
 
-        for wave in range(6):
+        for wave in range(8):
             async with sem:
                 raw = await _call_gemini_json_async(doc_prompt, page_images)
             if raw is not None:
@@ -274,12 +274,43 @@ async def extract_single_pass_async(
                     return pnum, raw
 
             # Wait outside semaphore for the shortest provider cooldown to expire before retrying
-            if wave < 5:
+            if wave < 7:
                 now_m = time.monotonic()
                 gem_wait = max(0.0, min((_model_cooldown_until.get(m, 0.0) for m in ("gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.8-flash")), default=0.0) - now_m)
                 groq_wait = max(0.0, _groq_cooldown_until - now_m) if ocr_text else 999.0
                 sleep_s = max(4.0, min(max(min(gem_wait, groq_wait) + 0.5, 4.0), 12.0))
                 await asyncio.sleep(sleep_s)
+
+        # If both external APIs remain rate-limited after all waves, return local OCR key-value/PII fallback instead of failing
+        if ocr_text and len(ocr_text.strip()) >= 15:
+            fallback_fields: List[Dict[str, Any]] = []
+            try:
+                from app.core.extraction.pii_extractor import get_pii_extractor
+                pii_res = get_pii_extractor().extract_and_enrich([], ocr_text, None, stored_path or "doc")
+                for pf in pii_res.get("personal_fields", []) or []:
+                    fallback_fields.append({
+                        "label": pf.get("label") or pf.get("type") or "Detail",
+                        "value": pf.get("value") or "",
+                        "confidence": float(pf.get("confidence", 0.78) or 0.78),
+                        "is_personal": True,
+                        "is_sensitive": bool(pf.get("is_sensitive", False)),
+                        "review": True,
+                        "check_reason": "Extracted via local OCR fallback (API rate-limited)",
+                    })
+            except Exception:
+                pass
+            if not fallback_fields:
+                for line in ocr_text.splitlines():
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        k, v = k.strip(), v.strip()
+                        if 2 <= len(k) <= 45 and v:
+                            fallback_fields.append({"label": k, "value": v, "confidence": 0.75, "review": True})
+                            if len(fallback_fields) >= 20:
+                                break
+            if not fallback_fields:
+                fallback_fields.append({"label": "Extracted Text", "value": ocr_text[:500], "confidence": 0.72, "review": True})
+            return pnum, {"document_type": "Document", "fields": fallback_fields, "tables": []}
         return pnum, None
 
     if len(target_pages) == 1:
