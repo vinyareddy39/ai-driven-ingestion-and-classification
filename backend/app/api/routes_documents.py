@@ -3269,6 +3269,12 @@ def update_file_document_type(
     if not new_type:
         raise HTTPException(status_code=400, detail="Document type cannot be empty")
 
+    timings_dict = {}
+    if getattr(f, "stage_timings", None):
+        try:
+            timings_dict = json.loads(f.stage_timings)
+        except Exception:
+            timings_dict = {}
     timings_dict["reviewer_confirmed_type"] = new_type
     timings_dict["type_confidence"] = 1.0
     updated_timings = json.dumps(timings_dict)
