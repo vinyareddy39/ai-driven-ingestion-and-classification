@@ -3265,7 +3265,7 @@ def update_file_document_type(
     if not f:
         raise HTTPException(status_code=404, detail="File not found")
 
-    new_type = _clean_pg_text(payload.doc_type.strip())
+    new_type = payload.doc_type.strip().replace("\x00", "")
     if not new_type:
         raise HTTPException(status_code=400, detail="Document type cannot be empty")
 
