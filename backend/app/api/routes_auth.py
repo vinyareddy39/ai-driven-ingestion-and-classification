@@ -64,14 +64,34 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
     }
 
 
+import time
+from collections import defaultdict, deque
+
+_FAILED_LOGIN_WINDOW_SEC = 300.0
+_FAILED_LOGIN_MAX = 5
+_failed_login_attempts: dict[str, deque[float]] = defaultdict(deque)
+
+
 @router.post("/login")
 def login(req: LoginRequest, response: Response, db: Session = Depends(get_db)):
     email = req.email.strip().lower()
     password = req.password
 
+    now = time.monotonic()
+    q = _failed_login_attempts[email or "__empty__"]
+    while q and (now - q[0]) > _FAILED_LOGIN_WINDOW_SEC:
+        q.popleft()
+    if len(q) >= _FAILED_LOGIN_MAX:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts. Please wait a few minutes and try again.",
+        )
+
     user = db.query(UserModel).filter(UserModel.email == email).first()
     if not user or not verify_password(password, user.password_hash):
+        q.append(now)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+    q.clear()
 
     token = create_token({"sub": user.id, "email": user.email, "name": user.name})
     response.set_cookie(

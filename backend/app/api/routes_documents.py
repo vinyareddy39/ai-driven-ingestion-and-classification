@@ -3269,27 +3269,25 @@ def update_file_document_type(
     if not new_type:
         raise HTTPException(status_code=400, detail="Document type cannot be empty")
 
-    f.doc_type = new_type
-    f.status = "Reviewed"
-    f.stage = "Done"
-
-    # Update classification metadata in stage_timings
-    timings_dict = {}
-    if getattr(f, "stage_timings", None):
-        try:
-            timings_dict = json.loads(f.stage_timings)
-        except Exception:
-            timings_dict = {}
     timings_dict["reviewer_confirmed_type"] = new_type
     timings_dict["type_confidence"] = 1.0
-    f.stage_timings = json.dumps(timings_dict)
+    updated_timings = json.dumps(timings_dict)
 
+    db.query(FileModel).filter(FileModel.id == f.id).update(
+        {
+            "doc_type": new_type,
+            "status": "Reviewed",
+            "stage": "Done",
+            "stage_timings": updated_timings,
+        },
+        synchronize_session=False,
+    )
     safe_commit(db)
     return {
         "message": "Document type confirmed successfully",
         "file_id": f.id,
-        "doc_type": f.doc_type,
-        "status": f.status,
+        "doc_type": new_type,
+        "status": "Reviewed",
     }
 
 

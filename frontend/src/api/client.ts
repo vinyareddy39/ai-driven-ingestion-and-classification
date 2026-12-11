@@ -1,9 +1,32 @@
 /** API client for frontend. */
 
 const rawApiUrl = ((import.meta as any).env?.VITE_API_URL || (import.meta as any).env?.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-export const API_BASE = rawApiUrl
+const FALLBACK_API_BASE = 'https://ai-driven-ingestion-and-classificat.vercel.app/api';
+export let API_BASE = rawApiUrl
   ? (rawApiUrl.endsWith('/api') ? rawApiUrl : `${rawApiUrl}/api`)
   : '/api';
+
+// Auto-fallback when duckdns.org is blocked by campus/ISP Fortinet DNS (ERR_CERT_AUTHORITY_INVALID / Failed to fetch)
+if (typeof window !== 'undefined' && API_BASE.includes('ecm-project.duckdns.org') && typeof window.fetch === 'function') {
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.includes('ecm-project.duckdns.org/api')) {
+      try {
+        const res = await _origFetch(input, init);
+        if (res.status === 403 && (res.headers.get('content-type') || '').includes('text/html')) {
+          throw new Error('Blocked by network portal');
+        }
+        return res;
+      } catch (err) {
+        API_BASE = FALLBACK_API_BASE;
+        const fallbackUrl = urlStr.replace(/https?:\/\/ecm-project\.duckdns\.org\/api/, FALLBACK_API_BASE);
+        return _origFetch(fallbackUrl, init);
+      }
+    }
+    return _origFetch(input, init);
+  };
+}
 
 function getAuthHeader(): Record<string, string> {
   const token = localStorage.getItem('token');
