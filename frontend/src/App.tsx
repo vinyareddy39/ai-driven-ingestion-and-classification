@@ -2178,6 +2178,11 @@ export default function App() {
                 </button>
               </div>
             </div>
+            {sendSuccess && !sendBatchTarget && (
+              <div style={{ marginBottom: '12px', padding: '10px 14px', borderRadius: '6px', backgroundColor: 'rgba(34,197,94,0.12)', border: '1px solid rgba(34,197,94,0.35)', color: '#22c55e', fontSize: '13px', fontWeight: 600 }}>
+                {sendSuccess}
+              </div>
+            )}
             {pastBatches.length === 0 ? (
               <div className="card">
                 {batchHistory.length === 0 ? (
@@ -2533,6 +2538,7 @@ export default function App() {
                         onBlur={async () => {
                           const em = sendEmail.trim();
                           if (!em) return;
+                          if (emailVerifyState?.checkedEmail === em && !emailVerifyState?.checking) return;
                           setEmailVerifyState({ checking: true, checkedEmail: em });
                           setSendError('');
                           try {
@@ -2563,17 +2569,12 @@ export default function App() {
                                     emailVerifyState.status === 'deliverable'
                                       ? '#22c55e'
                                       : emailVerifyState.status === 'unknown'
-                                        ? '#f59e0b'
+                                        ? '#94a3b8'
                                         : '#ef4444',
                                 }}
                               >
                                 {emailVerifyState.message}
                               </div>
-                              {emailVerifyState.reason && emailVerifyState.status !== 'deliverable' && (
-                                <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '2px' }}>
-                                  {emailVerifyState.reason}
-                                </div>
-                              )}
                               {emailVerifyState.suggestion && (
                                 <div style={{ marginTop: '4px', color: '#38bdf8' }}>
                                   Did you mean{' '}
@@ -2584,7 +2585,6 @@ export default function App() {
                                     onClick={async () => {
                                       const fixed = emailVerifyState.suggestion!;
                                       setSendEmail(fixed);
-                                      setSendAnyway(false);
                                       setEmailVerifyState({ checking: true, checkedEmail: fixed });
                                       try {
                                         const vr = await api.verifyRecipientEmail(fixed);
@@ -2605,22 +2605,16 @@ export default function App() {
                                   ?
                                 </div>
                               )}
-                              {emailVerifyState.requires_send_anyway && (
-                                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px', cursor: 'pointer', color: 'var(--fg)' }}>
-                                  <input
-                                    type="checkbox"
-                                    checked={sendAnyway}
-                                    onChange={(e) => setSendAnyway(e.target.checked)}
-                                  />
-                                  Send anyway
-                                </label>
-                              )}
                             </div>
                           )}
                         </div>
                       )}
-                      <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '4px' }}>
-                        Privacy: Only the email address is sent to the verification service ({emailVerifyState?.provider || 'Abstract API'}) to confirm delivery.
+                      <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                        <span aria-hidden="true">ⓘ</span>
+                        <span>
+                          To check that the address exists, only the email address is sent to{' '}
+                          {emailVerifyState?.provider || 'Abstract API Email Validation'}.
+                        </span>
                       </div>
                     </div>
                     <div>
@@ -2731,7 +2725,6 @@ export default function App() {
                           Boolean(emailVerifyState?.checking) ||
                           sendPassword.length < 8 ||
                           emailVerifyState?.can_send === false ||
-                          Boolean(emailVerifyState?.requires_send_anyway && !sendAnyway) ||
                           (sendRequireConfirm && sendConfirmCode.trim().length !== 6)
                         }
                         onClick={async () => {
@@ -2757,20 +2750,14 @@ export default function App() {
                             const vr = await api.verifyRecipientEmail(em);
                             setEmailVerifyState({ checking: false, checkedEmail: em, ...vr });
                             if (!vr.can_send) {
-                              setSendError(`${vr.message}${vr.reason ? ` (${vr.reason})` : ''}`);
-                              return;
-                            }
-                            if (vr.requires_send_anyway && !sendAnyway) {
-                              setSendError("Address could not be confirmed. Tick 'Send anyway' to proceed.");
+                              setSendError(vr.message);
                               return;
                             }
                             const res = await api.sendBatchPersonalPdf(sendBatchTarget.id, em, pwForRequest, {
-                              send_anyway: sendAnyway,
                               require_confirm: sendRequireConfirm,
                               confirm_code: sendRequireConfirm ? sendConfirmCode.trim() : undefined,
                             });
                             setSendSuccess(`Accepted for delivery to ${res.recipient}`);
-                            setSendPassword('');
                             setPastBatches((prev) =>
                               prev.map((pb) =>
                                 pb.id === sendBatchTarget.id
@@ -2783,6 +2770,8 @@ export default function App() {
                                   : pb
                               )
                             );
+                            setSendPassword('');
+                            setSendBatchTarget(null);
                           } catch (err: any) {
                             setSendError(err?.message || 'Failed to send email.');
                           } finally {
@@ -4633,6 +4622,13 @@ export default function App() {
                     ? `✓ ${adminHealth.backup_status.latest} (${adminHealth.backup_status.age_hours}h ago)`
                     : `⚠ ${adminHealth.backup_status.reason}`}
                 </div>
+                {adminHealth.email_verify_diagnostic && (
+                  <div style={{ marginTop: '4px' }}>
+                    <strong>Email Verification ({adminHealth.email_verify_diagnostic.provider}):</strong>{' '}
+                    {adminHealth.email_verify_diagnostic.key_configured ? 'Key set' : 'Key missing'} ·{' '}
+                    {adminHealth.email_verify_diagnostic.detail}
+                  </div>
+                )}
                 <div style={{ marginTop: '8px' }}>
                   <button
                     type="button"

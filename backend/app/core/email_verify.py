@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import time
@@ -15,6 +16,8 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.models.db import EmailVerificationModel
+
+logger = logging.getLogger("email_verify")
 
 EMAIL_REGEX = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
 
@@ -53,11 +56,10 @@ COMMON_DOMAIN_TYPOS = {
     "protonmail.con": "protonmail.com",
 }
 
-_CHECK_RATE_WINDOW = float(os.getenv("EMAIL_CHECK_RATE_WINDOW_SEC", "300") or "300")
-_CHECK_USER_MAX = int(os.getenv("EMAIL_CHECK_USER_MAX", "30") or "30")
-_CHECK_ADDR_MAX = int(os.getenv("EMAIL_CHECK_ADDR_MAX", "10") or "10")
+_CHECK_RATE_WINDOW = float(os.getenv("EMAIL_CHECK_RATE_WINDOW_SEC", "60") or "60")
+_CHECK_USER_MAX = int(os.getenv("EMAIL_CHECK_PER_MIN_MAX", "20") or "20")
 _check_user_hits: Dict[str, deque] = defaultdict(deque)
-_check_addr_hits: Dict[str, deque] = defaultdict(deque)
+_last_provider_diag: Dict[str, Any] = {"status": "ok", "detail": "Healthy", "checked_at": None}
 
 PROVIDER_INFO = {
     "abstract": {
@@ -136,13 +138,26 @@ def check_mx_records(domain: str, timeout: float = 3.0) -> Tuple[bool, str]:
     return True, "MX lookup timed out"
 
 
-def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[str, str]:
+def get_last_provider_diagnostic() -> Dict[str, Any]:
+    return dict(_last_provider_diag)
+
+
+def _record_diag(status: str, detail: str) -> None:
+    _last_provider_diag["status"] = status
+    _last_provider_diag["detail"] = detail
+    _last_provider_diag["checked_at"] = datetime.now(timezone.utc).isoformat()
+    if status != "ok":
+        logger.warning(f"Email verification diagnostic [{status}]: {detail}")
+
+
+def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[str, str, bool]:
     """
     Call the configured email verification API sending ONLY the email address.
-    Returns (status, reason) where status in {'deliverable', 'undeliverable', 'disposable', 'unknown'}.
+    Returns (status, admin_reason, is_provider_error).
     """
     if not api_key:
-        return "unknown", "Email domain can receive mail, but mailbox delivery could not be checked automatically."
+        _record_diag("missing_key", "EMAIL_VERIFY_API_KEY is not configured in server environment.")
+        return "unknown", "EMAIL_VERIFY_API_KEY is not configured in server environment.", True
 
     try:
         if provider == "abstract":
@@ -152,24 +167,29 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
                 timeout=6.0,
             )
             if resp.status_code in (402, 429):
-                return "unknown", "Mailbox check limit reached for now. You can still tick 'Send anyway'."
+                _record_diag("rate_limited", f"Abstract API returned HTTP {resp.status_code} (free/plan quota reached).")
+                return "unknown", f"Abstract API HTTP {resp.status_code} (quota/rate limit reached).", True
             if resp.status_code in (401, 403):
-                return "unknown", "Mailbox check is temporarily unavailable. You can still tick 'Send anyway'."
+                _record_diag("auth_error", f"Abstract API rejected API key (HTTP {resp.status_code}).")
+                return "unknown", f"Abstract API rejected API key (HTTP {resp.status_code}).", True
             if resp.status_code >= 500:
-                return "unknown", "Verification service is temporarily unavailable."
+                _record_diag("provider_down", f"Abstract API returned HTTP {resp.status_code}.")
+                return "unknown", f"Abstract API server error (HTTP {resp.status_code}).", True
             resp.raise_for_status()
             data = resp.json()
             if (data.get("is_disposable_email") or {}).get("value") is True:
-                return "disposable", "Throwaway email domains are not allowed."
+                _record_diag("ok", "Healthy")
+                return "disposable", "Disposable domain", False
             deliv = str(data.get("deliverability") or "").upper()
             is_catchall = (data.get("is_catchall_email") or {}).get("value") is True
+            _record_diag("ok", "Healthy")
             if deliv == "UNDELIVERABLE":
-                return "undeliverable", "Mailbox was reported undeliverable."
+                return "undeliverable", "Abstract API reported UNDELIVERABLE.", False
             if deliv == "DELIVERABLE" and not is_catchall:
-                return "deliverable", "Verified deliverable by Abstract API."
+                return "deliverable", "Abstract API reported DELIVERABLE.", False
             if is_catchall:
-                return "unknown", "This domain accepts all emails, so individual mailboxes can't be confirmed."
-            return "unknown", f"Address status is {deliv.lower() or 'unknown'}."
+                return "unknown", "Domain is catch-all.", False
+            return "unknown", f"Abstract API returned {deliv or 'UNKNOWN'}.", False
 
         if provider == "zerobounce":
             resp = httpx.get(
@@ -178,19 +198,20 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
                 timeout=6.0,
             )
             if resp.status_code in (402, 429):
-                return "unknown", "Mailbox check limit reached for now. You can still tick 'Send anyway'."
+                _record_diag("rate_limited", f"ZeroBounce returned HTTP {resp.status_code}.")
+                return "unknown", f"ZeroBounce HTTP {resp.status_code} (quota reached).", True
             if resp.status_code in (401, 403):
-                return "unknown", "Mailbox check is temporarily unavailable. You can still tick 'Send anyway'."
+                _record_diag("auth_error", f"ZeroBounce rejected API key (HTTP {resp.status_code}).")
+                return "unknown", f"ZeroBounce rejected API key (HTTP {resp.status_code}).", True
             resp.raise_for_status()
             data = resp.json()
             st = str(data.get("status") or "").lower()
+            _record_diag("ok", "Healthy")
             if st == "invalid":
-                return "undeliverable", "Mailbox was reported undeliverable."
+                return "undeliverable", "ZeroBounce reported invalid.", False
             if st == "valid":
-                return "deliverable", "Verified deliverable by ZeroBounce."
-            if st == "catch-all":
-                return "unknown", "Domain accepts all mail (catch-all)."
-            return "unknown", f"ZeroBounce returned status: {st or 'unknown'}."
+                return "deliverable", "ZeroBounce reported valid.", False
+            return "unknown", f"ZeroBounce returned {st or 'unknown'}.", False
 
         if provider == "kickbox":
             resp = httpx.get(
@@ -199,74 +220,72 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
                 timeout=6.0,
             )
             if resp.status_code in (402, 429):
-                return "unknown", "Verification service free limit reached."
+                _record_diag("rate_limited", f"Kickbox returned HTTP {resp.status_code}.")
+                return "unknown", f"Kickbox HTTP {resp.status_code} (quota reached).", True
             if resp.status_code in (401, 403):
-                return "unknown", "Verification service API key was rejected."
+                _record_diag("auth_error", f"Kickbox rejected API key (HTTP {resp.status_code}).")
+                return "unknown", f"Kickbox rejected API key (HTTP {resp.status_code}).", True
             resp.raise_for_status()
             data = resp.json()
             res = str(data.get("result") or "").lower()
+            _record_diag("ok", "Healthy")
             if data.get("disposable") is True:
-                return "disposable", "Throwaway email domains are not allowed."
+                return "disposable", "Disposable domain", False
             if res == "undeliverable":
-                return "undeliverable", "Mailbox was reported undeliverable."
+                return "undeliverable", "Kickbox reported undeliverable.", False
             if res == "deliverable" and not data.get("accept_all"):
-                return "deliverable", "Verified deliverable by Kickbox."
-            if data.get("accept_all"):
-                return "unknown", "Domain accepts all mail (catch-all)."
-            return "unknown", f"Kickbox returned status: {res or 'unknown'}."
+                return "deliverable", "Kickbox reported deliverable.", False
+            return "unknown", f"Kickbox returned {res or 'unknown'}.", False
 
-        return "unknown", f"Unsupported verification provider '{provider}'."
+        _record_diag("bad_provider", f"Unsupported provider '{provider}'.")
+        return "unknown", f"Unsupported provider '{provider}'.", True
     except httpx.TimeoutException:
-        return "unknown", "Verification service timed out."
-    except Exception:
-        return "unknown", "Verification service unavailable."
+        _record_diag("timeout", f"Provider '{provider}' timed out.")
+        return "unknown", f"Provider '{provider}' timed out.", True
+    except Exception as exc:
+        _record_diag("error", f"Provider '{provider}' error: {type(exc).__name__}")
+        return "unknown", f"Provider '{provider}' error: {type(exc).__name__}", True
 
 
 def _format_verify_response(
     email: str,
     status: str,
-    reason: str,
+    admin_reason: str,
     suggestion: Optional[str],
     provider: str,
     cached: bool = False,
+    is_admin: bool = False,
 ) -> Dict[str, Any]:
     if status == "deliverable":
         msg = "✓ This email address exists"
         can_send = True
-        requires_override = False
-    elif status == "undeliverable":
+    elif status in ("undeliverable", "hard_bounced"):
         msg = "✗ This email address does not exist"
         can_send = False
-        requires_override = False
-    elif status == "hard_bounced":
-        msg = "✗ This email address does not exist (previous hard bounce)"
-        can_send = False
-        requires_override = False
     elif status == "no_mx":
-        msg = "✗ This email domain can't receive emails"
+        msg = "✗ This domain can't receive emails"
         can_send = False
-        requires_override = False
     elif status == "disposable":
         msg = "✗ Throwaway email addresses are not allowed"
         can_send = False
-        requires_override = False
     else:
         status = "unknown"
-        msg = "⚠ We can't confirm this address"
+        msg = "Looks valid. We'll tell you if it doesn't arrive."
         can_send = True
-        requires_override = True
 
-    return {
+    out: Dict[str, Any] = {
         "email": email,
         "status": status,
         "message": msg,
-        "reason": reason,
         "suggestion": suggestion,
         "can_send": can_send,
-        "requires_send_anyway": requires_override,
-        "provider": provider,
+        "requires_send_anyway": False,
+        "provider": get_configured_provider_name(),
         "cached": cached,
     }
+    if is_admin:
+        out["admin_reason"] = admin_reason
+    return out
 
 
 def check_recipient_email(
@@ -275,27 +294,15 @@ def check_recipient_email(
     db: Session,
     force_recheck: bool = False,
     apply_rate_limit: bool = True,
+    is_admin: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """
     Verify recipient email existence with local checks, 24h DB cache, hard-bounce block, and provider API.
-    Returns (result_dict, http_error_message_if_bad_input_or_rate_limited).
+    Cached answers and provider errors do NOT count toward the per-minute check limit.
     """
     norm_email, syn_err = normalize_and_validate_email(raw_email)
     if syn_err:
         return None, syn_err
-
-    if apply_rate_limit:
-        now_m = time.monotonic()
-        uq = _check_user_hits[user_id]
-        while uq and (now_m - uq[0]) > _CHECK_RATE_WINDOW:
-            uq.popleft()
-        aq = _check_addr_hits[f"{user_id}:{norm_email}"]
-        while aq and (now_m - aq[0]) > _CHECK_RATE_WINDOW:
-            aq.popleft()
-        if len(uq) >= _CHECK_USER_MAX or len(aq) >= _CHECK_ADDR_MAX:
-            return None, "Too many email checks. Please wait a few minutes."
-        uq.append(now_m)
-        aq.append(now_m)
 
     local, domain = norm_email.rsplit("@", 1)
     suggestion = f"{local}@{COMMON_DOMAIN_TYPOS[domain]}" if domain in COMMON_DOMAIN_TYPOS else None
@@ -304,47 +311,60 @@ def check_recipient_email(
 
     if domain in DISPOSABLE_DOMAINS:
         return _format_verify_response(
-            norm_email, "disposable", "Throwaway email domains are not allowed.", suggestion, "local"
+            norm_email, "disposable", "Throwaway domain.", suggestion, "local", is_admin=is_admin
         ), None
 
-    # Check DB cache / hard bounce
+    # Check DB cache / hard bounce BEFORE rate-limiting (cached answers do not count!)
     existing = db.query(EmailVerificationModel).filter(EmailVerificationModel.email == norm_email).first()
     now_utc = datetime.now(timezone.utc)
     if existing:
         if existing.hard_bounced and not force_recheck:
             return _format_verify_response(
-                norm_email, "hard_bounced", "Marked not valid after a hard bounce.", suggestion, existing.provider or "bounce_log", cached=True
+                norm_email, "hard_bounced", "Marked invalid after hard bounce.", suggestion, existing.provider or "bounce_log", cached=True, is_admin=is_admin
             ), None
         chk_dt = existing.checked_at if existing.checked_at.tzinfo else existing.checked_at.replace(tzinfo=timezone.utc)
         if not force_recheck and (now_utc - chk_dt) < timedelta(hours=24) and existing.status in ("deliverable", "undeliverable", "no_mx", "disposable"):
             return _format_verify_response(
-                norm_email, existing.status, existing.reason or "", suggestion or existing.suggestion, existing.provider or provider, cached=True
+                norm_email, existing.status, existing.reason or "", suggestion or existing.suggestion, existing.provider or provider, cached=True, is_admin=is_admin
             ), None
+
+    # Check rate limit (20/min per user) before live lookup
+    now_m = time.monotonic()
+    uq = _check_user_hits[user_id]
+    while uq and (now_m - uq[0]) > _CHECK_RATE_WINDOW:
+        uq.popleft()
+    if apply_rate_limit and len(uq) >= _CHECK_USER_MAX:
+        wait_s = max(1, int(_CHECK_RATE_WINDOW - (now_m - uq[0])))
+        return None, f"You can check {_CHECK_USER_MAX} email addresses per minute. Try again in {wait_s} seconds."
 
     mx_ok, mx_reason = check_mx_records(domain)
     if not mx_ok:
         _upsert_verification(db, norm_email, "no_mx", mx_reason, suggestion, "mx_dns", hard_bounced=existing.hard_bounced if existing else False)
-        return _format_verify_response(norm_email, "no_mx", mx_reason, suggestion, "mx_dns"), None
+        return _format_verify_response(norm_email, "no_mx", mx_reason, suggestion, "mx_dns", is_admin=is_admin), None
 
-    ext_status, ext_reason = _call_external_provider(norm_email, provider, api_key)
+    ext_status, ext_reason, is_provider_err = _call_external_provider(norm_email, provider, api_key)
 
-    # If previously hard-bounced, only clear the block if the external provider explicitly confirms deliverable
+    # Only count live non-error checks toward rate limit
+    if apply_rate_limit and not is_provider_err:
+        uq.append(now_m)
+
     if existing and existing.hard_bounced and ext_status != "deliverable":
         return _format_verify_response(
-            norm_email, "hard_bounced", "Blocked due to previous hard bounce.", suggestion, provider
+            norm_email, "hard_bounced", "Blocked due to previous hard bounce.", suggestion, provider, is_admin=is_admin
         ), None
 
     clear_bounce = (ext_status == "deliverable")
-    _upsert_verification(
-        db,
-        norm_email,
-        ext_status,
-        ext_reason,
-        suggestion,
-        provider,
-        hard_bounced=False if clear_bounce else (existing.hard_bounced if existing else False),
-    )
-    return _format_verify_response(norm_email, ext_status, ext_reason, suggestion, provider), None
+    if not is_provider_err:
+        _upsert_verification(
+            db,
+            norm_email,
+            ext_status,
+            ext_reason,
+            suggestion,
+            provider,
+            hard_bounced=False if clear_bounce else (existing.hard_bounced if existing else False),
+        )
+    return _format_verify_response(norm_email, ext_status, ext_reason, suggestion, provider, is_admin=is_admin), None
 
 
 def _upsert_verification(

@@ -2171,10 +2171,14 @@ def list_batch_history(
 
 
 from collections import defaultdict as _dd_send, deque as _dq_send
-_SEND_RATE_WINDOW = float(os.getenv("SEND_RATE_LIMIT_WINDOW_SEC", "300") or "300")
-_SEND_RATE_USER_MAX = int(os.getenv("SEND_RATE_LIMIT_USER_MAX", "10") or "10")
-_SEND_RATE_ADDR_MAX = int(os.getenv("SEND_RATE_LIMIT_ADDR_MAX", "5") or "5")
-_send_user_hits: Dict[str, Any] = _dd_send(_dq_send)
+_SEND_MIN_WINDOW = float(os.getenv("SEND_RATE_MIN_WINDOW_SEC", "60") or "60")
+_SEND_MIN_MAX = int(os.getenv("SEND_RATE_PER_MIN_MAX", "10") or "10")
+_SEND_HOUR_WINDOW = float(os.getenv("SEND_RATE_HOUR_WINDOW_SEC", "3600") or "3600")
+_SEND_HOUR_MAX = int(os.getenv("SEND_RATE_PER_HOUR_MAX", "100") or "100")
+_SEND_ADDR_WINDOW = float(os.getenv("SEND_RATE_ADDR_WINDOW_SEC", "600") or "600")
+_SEND_ADDR_MAX = int(os.getenv("SEND_RATE_PER_ADDR_MAX", "5") or "5")
+_send_user_min_hits: Dict[str, Any] = _dd_send(_dq_send)
+_send_user_hour_hits: Dict[str, Any] = _dd_send(_dq_send)
 _send_addr_hits: Dict[str, Any] = _dd_send(_dq_send)
 
 
@@ -2210,9 +2214,10 @@ def verify_recipient_email(
         db=db,
         force_recheck=payload.force_recheck,
         apply_rate_limit=True,
+        is_admin=(getattr(user, "role", "") == "admin"),
     )
     if err:
-        code = 429 if "Too many" in err else 400
+        code = 429 if "per minute" in err else 400
         raise HTTPException(status_code=code, detail=err)
     return res
 
@@ -2300,12 +2305,7 @@ def send_batch_personal_pdf(
     if ver_err:
         raise HTTPException(status_code=400, detail=ver_err)
     if ver_res and not ver_res.get("can_send"):
-        raise HTTPException(status_code=400, detail=f"{ver_res.get('message')} ({ver_res.get('reason')})")
-    if ver_res and ver_res.get("requires_send_anyway") and not payload.send_anyway:
-        raise HTTPException(
-            status_code=400,
-            detail="Address could not be confirmed. Tick 'Send anyway' to proceed.",
-        )
+        raise HTTPException(status_code=400, detail=ver_res.get("message") or "Invalid recipient email address.")
     clean_email = ver_res["email"] if ver_res else clean_email
 
     # Optional recipient confirmation (6-digit code)
@@ -2342,23 +2342,33 @@ def send_batch_personal_pdf(
         safe_commit(db)
 
     now = time.monotonic()
-    uq = _send_user_hits[user.id]
-    while uq and (now - uq[0]) > _SEND_RATE_WINDOW:
-        uq.popleft()
+    umin = _send_user_min_hits[user.id]
+    while umin and (now - umin[0]) > _SEND_MIN_WINDOW:
+        umin.popleft()
+    uhr = _send_user_hour_hits[user.id]
+    while uhr and (now - uhr[0]) > _SEND_HOUR_WINDOW:
+        uhr.popleft()
     aq = _send_addr_hits[f"{user.id}:{clean_email.lower()}"]
-    while aq and (now - aq[0]) > _SEND_RATE_WINDOW:
+    while aq and (now - aq[0]) > _SEND_ADDR_WINDOW:
         aq.popleft()
-    if len(uq) >= _SEND_RATE_USER_MAX:
-        wait_sec = max(1, int(_SEND_RATE_WINDOW - (now - uq[0])))
+
+    if len(umin) >= _SEND_MIN_MAX:
+        wait_sec = max(1, int(_SEND_MIN_WINDOW - (now - umin[0])))
         raise HTTPException(
             status_code=429,
-            detail=f"Too many send requests (limit: {_SEND_RATE_USER_MAX} per {int(_SEND_RATE_WINDOW // 60)} min). Please wait ~{wait_sec}s and try again.",
+            detail=f"You can send {_SEND_MIN_MAX} emails per minute. Try again in {wait_sec} seconds.",
         )
-    if len(aq) >= _SEND_RATE_ADDR_MAX:
-        wait_sec = max(1, int(_SEND_RATE_WINDOW - (now - aq[0])))
+    if len(uhr) >= _SEND_HOUR_MAX:
+        wait_sec = max(1, int(_SEND_HOUR_WINDOW - (now - uhr[0])))
         raise HTTPException(
             status_code=429,
-            detail=f"Too many send requests to this address (limit: {_SEND_RATE_ADDR_MAX} per {int(_SEND_RATE_WINDOW // 60)} min). Please wait ~{wait_sec}s and try again.",
+            detail=f"You can send {_SEND_HOUR_MAX} emails per hour. Try again in {wait_sec} seconds.",
+        )
+    if len(aq) >= _SEND_ADDR_MAX:
+        wait_sec = max(1, int(_SEND_ADDR_WINDOW - (now - aq[0])))
+        raise HTTPException(
+            status_code=429,
+            detail=f"You can send {_SEND_ADDR_MAX} emails per {int(_SEND_ADDR_WINDOW // 60)} minutes to this address. Try again in {wait_sec} seconds.",
         )
 
     pd_data = get_batch_personal_details(batch_id=batch_id, user=user, db=db)
@@ -2394,7 +2404,8 @@ def send_batch_personal_pdf(
         message_id=msg_id,
     )
     if not smtp_err:
-        uq.append(now)
+        umin.append(now)
+        uhr.append(now)
         aq.append(now)
 
     delivery_status = "Failed" if smtp_err else "Accepted"
@@ -4839,6 +4850,7 @@ def admin_system_health(
 ):
     _require_admin(user)
     from app.core.backup_manager import check_backup_age_and_alert
+    from app.core.email_verify import get_configured_provider_name, get_last_provider_diagnostic
     from app.core.retention import cleanup_temp_and_logs, get_system_disk_memory_health
 
     cleanup = cleanup_temp_and_logs(downloads_dir=DOWNLOADS_DIR)
@@ -4849,6 +4861,11 @@ def admin_system_health(
         "system": health,
         "temp_cleanup": cleanup,
         "backup_status": backup_status,
+        "email_verify_diagnostic": {
+            "provider": get_configured_provider_name(),
+            "key_configured": bool(os.getenv("EMAIL_VERIFY_API_KEY", "").strip()),
+            **get_last_provider_diagnostic(),
+        },
     }
 
 

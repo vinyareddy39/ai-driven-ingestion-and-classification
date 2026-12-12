@@ -843,7 +843,7 @@ export const api = {
     email: string;
     status: 'deliverable' | 'undeliverable' | 'no_mx' | 'disposable' | 'unknown' | 'hard_bounced';
     message: string;
-    reason: string;
+    admin_reason?: string;
     suggestion?: string | null;
     can_send: boolean;
     requires_send_anyway: boolean;
