@@ -74,10 +74,18 @@ from app.core.comprehensive_extractor import (
     ExtractionResult,
 )
 
-SUPPORTED_EXTENSIONS = {
-    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".tif", ".bmp",
-    ".txt", ".csv", ".docx", ".xlsx", ".eml"
-}
+from app.core.file_type_support import (
+    SUPPORTED_EXTENSIONS,
+    FORBIDDEN_EXTENSIONS,
+    MAX_FILE_BYTES,
+    MAX_FILES_PER_BATCH,
+    MAX_PAGES_PER_FILE,
+    MAX_FILE_SECONDS,
+    detect_real_format,
+    extract_text_and_tables_for_format,
+    unpack_zip_safely,
+)
+from app.adapters.virus import get_virus_scanner
 
 UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB streaming chunks
 
@@ -705,14 +713,80 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
             return
 
         timeout_sec = max(30, int(getattr(get_app_settings(), "OCR_TASK_TIMEOUT_SEC", 120) or 120))
+        _fname_l = f.original_name.lower()
+        if _fname_l.endswith(".heic"):
+            try:
+                import pillow_heif
+                pillow_heif.register_heif_opener()
+            except Exception:
+                pass
+
+        _real_ext, _fmt_err = detect_real_format(local_proc_path, f.original_name or "")
+        if _fmt_err:
+            error_category = "empty" if "empty" in _fmt_err.lower() else ("damaged" if "damaged" in _fmt_err.lower() else "unsupported")
+            pipe_res = {"failed": True, "error": _fmt_err, "fields": []}
+        elif _real_ext in (
+            ".docx", ".doc", ".rtf", ".odt",
+            ".xlsx", ".xls", ".csv", ".tsv", ".ods",
+            ".txt", ".md", ".eml", ".msg",
+            ".pptx", ".ppt", ".html", ".xml", ".json",
+        ):
+            _fmt_res = extract_text_and_tables_for_format(local_proc_path, _real_ext)
+            if _fmt_res.get("error"):
+                pipe_res = {"failed": True, "error": _fmt_res["error"], "fields": []}
+            else:
+                _att_ids: List[str] = []
+                for _att_name, _att_bytes in (_fmt_res.get("attachments") or [])[:20]:
+                    try:
+                        _att_id = str(uuid.uuid4())
+                        _att_safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", _att_name or "attachment.bin")
+                        _att_path = os.path.join(STORAGE_DIR, f"{_att_id}_{_att_safe}")
+                        with open(_att_path, "wb") as _afp:
+                            _afp.write(_att_bytes)
+                        _att_sha = hashlib.sha256(_att_bytes).hexdigest()
+                        _att_rec = FileModel(
+                            id=_att_id,
+                            batch_id=f.batch_id,
+                            original_name=_att_name,
+                            relative_path=f"{f.original_name}/{_att_name}",
+                            stored_path=_att_path,
+                            sha256=_att_sha,
+                            status="Waiting",
+                            stage="Waiting",
+                        )
+                        db.add(_att_rec)
+                        _att_ids.append(_att_id)
+                    except Exception:
+                        pass
+                if _att_ids:
+                    with _sqlite_write_lock:
+                        safe_commit(db)
+                    _dispatch_files_to_pool(_att_ids)
+
+                _ptxt = _fmt_res["pages_text"]
+                pipe_res = {
+                    "failed": False,
+                    "status": "Done",
+                    "needs_review": False,
+                    "review_reasons": [],
+                    "type": "Email / Message / Letter" if _real_ext in (".eml", ".msg") else "Document",
+                    "type_confidence": 0.85,
+                    "fields": [],
+                    "tables": _fmt_res.get("tables", []),
+                    "raw_text_by_page": _ptxt,
+                    "full_text": "\n\n".join(str(v) for _, v in sorted(_ptxt.items())),
+                    "page_quality": "clean (text layer)",
+                    "page_conditions": [{"page": p, "condition": "clean (text layer)"} for p in sorted(_ptxt.keys())],
+                }
+
         fast_vision = False
         fast_pages = [1]
         if (
-            os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
+            pipe_res is None
+            and os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
             and os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
         ):
-            _fname_l = f.original_name.lower()
-            if _fname_l.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff")):
+            if _fname_l.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".heic")):
                 fast_vision = True
                 fast_pages = [1]
             elif _fname_l.endswith(".pdf"):
@@ -1417,12 +1491,38 @@ def create_batch(
             }
 
         saved_files = []
+        failed_upload_records = []
         max_batch_bytes = _get_max_batch_bytes()
         cumulative_bytes = _get_batch_existing_bytes(db, batch.id)
+        existing_file_count = db.query(FileModel).filter(FileModel.batch_id == batch.id).count()
+        scanner = get_virus_scanner()
+
+        def _record_rejected_file(orig_name: str, rel_p: str, reason: str, spath: Optional[str] = None, fsha: Optional[str] = None) -> None:
+            rec = FileModel(
+                id=str(uuid.uuid4()),
+                batch_id=batch.id,
+                original_name=orig_name,
+                relative_path=rel_p,
+                stored_path=spath,
+                sha256=fsha,
+                status="Failed",
+                stage="Failed",
+                doc_type="Could not read",
+                error=reason,
+                check_reasons=reason,
+                finished_at=datetime.now(timezone.utc),
+            )
+            db.add(rec)
+            failed_upload_records.append(rec)
+
         for idx, upload in enumerate(files):
             filename = upload.filename or ""
             ext = os.path.splitext(filename)[1].lower()
-            if ext not in SUPPORTED_EXTENSIONS:
+            if existing_file_count + len(saved_files) >= MAX_FILES_PER_BATCH:
+                _record_rejected_file(filename or "file", filename, f"Batch exceeds {MAX_FILES_PER_BATCH} files limit")
+                continue
+            if ext in FORBIDDEN_EXTENSIONS or ext not in SUPPORTED_EXTENSIONS:
+                _record_rejected_file(filename or "file", filename, "This file type is not supported")
                 continue
 
             safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", upload.filename or "doc")
@@ -1431,8 +1531,63 @@ def create_batch(
             stored_path = os.path.join(STORAGE_DIR, f"{file_id}_{safe_filename}")
 
             remaining_bytes = max(0, max_batch_bytes - cumulative_bytes)
-            file_size, sha256 = _stream_save_upload(upload, stored_path, remaining_bytes)
+            per_file_cap = min(remaining_bytes, MAX_FILE_BYTES)
+            file_size, sha256 = _stream_save_upload(upload, stored_path, per_file_cap)
             cumulative_bytes += file_size
+
+            # Real magic-byte check & virus scan
+            real_ext, fmt_err = detect_real_format(stored_path, filename)
+            if fmt_err:
+                _record_rejected_file(clean_original_name, filename, fmt_err, stored_path, sha256)
+                continue
+
+            if file_size <= 25 * 1024 * 1024:
+                try:
+                    with open(stored_path, "rb") as sfp:
+                        is_clean, virus_name = scanner.scan(sfp.read())
+                    if not is_clean:
+                        try:
+                            os.remove(stored_path)
+                        except OSError:
+                            pass
+                        _record_rejected_file(clean_original_name, filename, f"Malware signature detected: {virus_name}", None, sha256)
+                        continue
+                except Exception:
+                    pass
+
+            if real_ext == ".zip":
+                inner_files, zip_err = unpack_zip_safely(stored_path, STORAGE_DIR)
+                if zip_err:
+                    _record_rejected_file(clean_original_name, filename, zip_err, stored_path, sha256)
+                    continue
+                for member_rel, member_path in inner_files:
+                    m_ext = os.path.splitext(member_rel)[1].lower()
+                    m_real, m_err = detect_real_format(member_path, member_rel)
+                    if m_err or (m_ext not in SUPPORTED_EXTENSIONS and m_real not in SUPPORTED_EXTENSIONS):
+                        _record_rejected_file(os.path.basename(member_rel), f"{filename}/{member_rel}", m_err or "This file type is not supported", member_path, None)
+                        continue
+                    with open(member_path, "rb") as mfp:
+                        m_bytes = mfp.read()
+                    m_sha = hashlib.sha256(m_bytes).hexdigest()
+                    m_rec = FileModel(
+                        id=str(uuid.uuid4()),
+                        batch_id=batch.id,
+                        original_name=os.path.basename(member_rel),
+                        relative_path=f"{filename}/{member_rel}",
+                        stored_path=member_path,
+                        sha256=m_sha,
+                        status="Waiting",
+                        stage="Waiting",
+                    )
+                    db.add(m_rec)
+                    saved_files.append(m_rec)
+                continue
+
+            mismatch_note = None
+            norm_ext = ".jpg" if ext == ".jpeg" else (".tiff" if ext == ".tif" else ext)
+            norm_real = ".jpg" if real_ext == ".jpeg" else (".tiff" if real_ext == ".tif" else real_ext)
+            if norm_real and norm_ext and norm_real != norm_ext and norm_real not in ("unknown", "empty", "damaged", "forbidden"):
+                mismatch_note = f"Detected real type: {real_ext} (uploaded as {ext})"
 
             earlier_in_batch = next((sf for sf in saved_files if sf.sha256 == sha256), None)
             if earlier_in_batch:
@@ -1469,6 +1624,7 @@ def create_batch(
                 status="Waiting",
                 stage="Waiting",
                 duplicate_of=dup_name,
+                check_reasons=mismatch_note,
             )
             db.add(file_record)
             saved_files.append(file_record)
@@ -1524,12 +1680,38 @@ def append_files_to_batch(
                 rel_dict = {}
 
         saved_files = []
+        failed_upload_records = []
         max_batch_bytes = _get_max_batch_bytes()
         cumulative_bytes = _get_batch_existing_bytes(db, batch.id)
+        existing_file_count = db.query(FileModel).filter(FileModel.batch_id == batch.id).count()
+        scanner = get_virus_scanner()
+
+        def _record_rejected_file(orig_name: str, rel_p: str, reason: str, spath: Optional[str] = None, fsha: Optional[str] = None) -> None:
+            rec = FileModel(
+                id=str(uuid.uuid4()),
+                batch_id=batch.id,
+                original_name=orig_name,
+                relative_path=rel_p,
+                stored_path=spath,
+                sha256=fsha,
+                status="Failed",
+                stage="Failed",
+                doc_type="Could not read",
+                error=reason,
+                check_reasons=reason,
+                finished_at=datetime.now(timezone.utc),
+            )
+            db.add(rec)
+            failed_upload_records.append(rec)
+
         for idx, upload in enumerate(files):
             filename = upload.filename or ""
             ext = os.path.splitext(filename)[1].lower()
-            if ext not in SUPPORTED_EXTENSIONS:
+            if existing_file_count + len(saved_files) >= MAX_FILES_PER_BATCH:
+                _record_rejected_file(filename or "file", filename, f"Batch exceeds {MAX_FILES_PER_BATCH} files limit")
+                continue
+            if ext in FORBIDDEN_EXTENSIONS or ext not in SUPPORTED_EXTENSIONS:
+                _record_rejected_file(filename or "file", filename, "This file type is not supported")
                 continue
 
             safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", upload.filename or "doc")
@@ -1538,8 +1720,63 @@ def append_files_to_batch(
             stored_path = os.path.join(STORAGE_DIR, f"{file_id}_{safe_filename}")
 
             remaining_bytes = max(0, max_batch_bytes - cumulative_bytes)
-            file_size, sha256 = _stream_save_upload(upload, stored_path, remaining_bytes)
+            per_file_cap = min(remaining_bytes, MAX_FILE_BYTES)
+            file_size, sha256 = _stream_save_upload(upload, stored_path, per_file_cap)
             cumulative_bytes += file_size
+
+            # Real magic-byte check & virus scan
+            real_ext, fmt_err = detect_real_format(stored_path, filename)
+            if fmt_err:
+                _record_rejected_file(clean_original_name, filename, fmt_err, stored_path, sha256)
+                continue
+
+            if file_size <= 25 * 1024 * 1024:
+                try:
+                    with open(stored_path, "rb") as sfp:
+                        is_clean, virus_name = scanner.scan(sfp.read())
+                    if not is_clean:
+                        try:
+                            os.remove(stored_path)
+                        except OSError:
+                            pass
+                        _record_rejected_file(clean_original_name, filename, f"Malware signature detected: {virus_name}", None, sha256)
+                        continue
+                except Exception:
+                    pass
+
+            if real_ext == ".zip":
+                inner_files, zip_err = unpack_zip_safely(stored_path, STORAGE_DIR)
+                if zip_err:
+                    _record_rejected_file(clean_original_name, filename, zip_err, stored_path, sha256)
+                    continue
+                for member_rel, member_path in inner_files:
+                    m_ext = os.path.splitext(member_rel)[1].lower()
+                    m_real, m_err = detect_real_format(member_path, member_rel)
+                    if m_err or (m_ext not in SUPPORTED_EXTENSIONS and m_real not in SUPPORTED_EXTENSIONS):
+                        _record_rejected_file(os.path.basename(member_rel), f"{filename}/{member_rel}", m_err or "This file type is not supported", member_path, None)
+                        continue
+                    with open(member_path, "rb") as mfp:
+                        m_bytes = mfp.read()
+                    m_sha = hashlib.sha256(m_bytes).hexdigest()
+                    m_rec = FileModel(
+                        id=str(uuid.uuid4()),
+                        batch_id=batch.id,
+                        original_name=os.path.basename(member_rel),
+                        relative_path=f"{filename}/{member_rel}",
+                        stored_path=member_path,
+                        sha256=m_sha,
+                        status="Waiting",
+                        stage="Waiting",
+                    )
+                    db.add(m_rec)
+                    saved_files.append(m_rec)
+                continue
+
+            mismatch_note = None
+            norm_ext = ".jpg" if ext == ".jpeg" else (".tiff" if ext == ".tif" else ext)
+            norm_real = ".jpg" if real_ext == ".jpeg" else (".tiff" if real_ext == ".tif" else real_ext)
+            if norm_real and norm_ext and norm_real != norm_ext and norm_real not in ("unknown", "empty", "damaged", "forbidden"):
+                mismatch_note = f"Detected real type: {real_ext} (uploaded as {ext})"
 
             earlier_in_batch = next((sf for sf in saved_files if sf.sha256 == sha256), None)
             if earlier_in_batch:
@@ -1576,6 +1813,7 @@ def append_files_to_batch(
                 status="Waiting",
                 stage="Waiting",
                 duplicate_of=dup_name,
+                check_reasons=mismatch_note,
             )
             db.add(file_record)
             saved_files.append(file_record)

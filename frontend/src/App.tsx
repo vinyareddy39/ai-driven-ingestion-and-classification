@@ -557,8 +557,14 @@ export default function App() {
     setView('auth');
   };
 
-  // Supported File Extensions: Accept PDF, images, Word documents, text, spreadsheets, email.
-  const SUPPORTED_EXTS = ['.pdf', '.png', '.jpg', '.jpeg', '.webp', '.docx', '.doc', '.txt', '.csv', '.xlsx', '.eml', '.tiff', '.tif', '.bmp'];
+  // Supported File Extensions: Synced with backend SUPPORTED_EXTENSIONS (28 types).
+  const SUPPORTED_EXTS = [
+    '.pdf', '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.heic', '.webp', '.bmp',
+    '.docx', '.doc', '.rtf', '.odt',
+    '.xlsx', '.xls', '.csv', '.tsv', '.ods',
+    '.txt', '.md', '.eml', '.msg',
+    '.pptx', '.ppt', '.html', '.xml', '.json', '.zip',
+  ];
 
   // Recursive folder traversal via webkitGetAsEntry
   const traverseFileSystemEntry = async (
@@ -1614,10 +1620,13 @@ export default function App() {
                   Choose a folder
                 </button>
               </div>
+              <div style={{ marginTop: '10px', fontSize: '11px', color: 'var(--muted)', lineHeight: 1.5 }}>
+                <strong>Accepted types:</strong> PDF, JPG/JPEG, PNG, TIF/TIFF, HEIC, WEBP, BMP, DOCX, DOC, RTF, ODT, XLSX, XLS, CSV, TSV, ODS, TXT, MD, EML, MSG, PPTX, PPT, HTML, XML, JSON, ZIP (max 50 MB/file, 200 files/batch, 500 MB total).
+              </div>
             </div>
 
             {/* PREVIEW BEFORE UPLOAD (Requirements 4 & 5) */}
-            {showPreview && stagedFiles.length > 0 && (() => {
+            {showPreview && (stagedFiles.length > 0 || skippedFiles.length > 0) && (() => {
               const foldersCount = new Set(stagedFiles.map((f) => f.folder)).size;
               return (
                 <div className="card" style={{ marginTop: '1.5rem', marginBottom: '1.5rem' }}>
@@ -1659,10 +1668,24 @@ export default function App() {
                         padding: '8px 12px',
                         borderRadius: '4px',
                         fontSize: '12px',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '10px',
                       }}
                     >
-                      <strong>Skipped files ({skippedFiles.length}):</strong>{' '}
-                      {skippedFiles.map((s) => s.name).join(', ')}
+                      <span>
+                        <strong>Unsupported / skipped ({skippedFiles.length}):</strong>{' '}
+                        {skippedFiles.map((s) => `${s.name} (${s.reason})`).join(', ')}
+                      </span>
+                      <button
+                        type="button"
+                        className="sec"
+                        style={{ padding: '2px 8px', fontSize: '11px', whiteSpace: 'nowrap' }}
+                        onClick={() => setSkippedFiles([])}
+                      >
+                        Remove unsupported
+                      </button>
                     </div>
                   )}
 
