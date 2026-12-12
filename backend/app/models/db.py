@@ -130,9 +130,40 @@ class BatchModel(Base):
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     name = Column(String(255), nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
+    retention_days = Column(Integer, nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    warned_14d = Column(Boolean, default=False, nullable=False)
+    warned_7d = Column(Boolean, default=False, nullable=False)
+    warned_1d = Column(Boolean, default=False, nullable=False)
 
     user = relationship("UserModel", back_populates="batches")
     files = relationship("FileModel", back_populates="batch", cascade="all, delete-orphan", order_by="FileModel.created_at")
+
+
+class BatchHistoryModel(Base):
+    """Non-PII tombstone history kept after batch expiry or manual deletion."""
+    __tablename__ = "batch_history"
+
+    id = Column(String(36), primary_key=True, default=gen_uuid)
+    batch_id = Column(String(36), nullable=False, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    batch_name = Column(String(255), nullable=False)
+    uploaded_at = Column(DateTime(timezone=True), nullable=True)
+    file_count = Column(Integer, default=0, nullable=False)
+    status_summary = Column(String(64), nullable=False)
+    outcome = Column(String(32), nullable=False)  # expired, deleted, deleted_all
+    reason_text = Column(String(255), nullable=False)
+    deleted_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class SystemSettingModel(Base):
+    """Administrator-controlled system settings (e.g. retention policy)."""
+    __tablename__ = "system_settings"
+
+    key = Column(String(128), primary_key=True)
+    value = Column(Text, nullable=False)
+    updated_by = Column(String(255), nullable=True)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class SendAuditModel(Base):
@@ -575,8 +606,21 @@ def init_db(db_url: str = None):
         if "batches" in insp.get_table_names():
             existing_batch_cols = [c["name"] for c in insp.get_columns("batches")]
             with _engine.connect() as conn:
-                if "batch_id" not in existing_batch_cols:
-                    conn.execute(text("ALTER TABLE batches ADD COLUMN batch_id VARCHAR(64)"))
+                batch_cols_to_add = [
+                    ("batch_id", "VARCHAR(64)"),
+                    ("retention_days", "INTEGER"),
+                    ("expires_at", "TIMESTAMP WITH TIME ZONE"),
+                    ("warned_14d", "BOOLEAN DEFAULT FALSE"),
+                    ("warned_7d", "BOOLEAN DEFAULT FALSE"),
+                    ("warned_1d", "BOOLEAN DEFAULT FALSE"),
+                ]
+                for col_name, col_type in batch_cols_to_add:
+                    if col_name not in existing_batch_cols:
+                        try:
+                            conn.execute(text(f"ALTER TABLE batches ADD COLUMN {col_name} {col_type}"))
+                        except Exception:
+                            if "TIMESTAMP" in col_type:
+                                conn.execute(text(f"ALTER TABLE batches ADD COLUMN {col_name} DATETIME"))
                 conn.commit()
 
         if "users" in insp.get_table_names():

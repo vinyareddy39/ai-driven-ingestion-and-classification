@@ -134,6 +134,16 @@ export default function App() {
   const [currentBatchId, setCurrentBatchId] = useState<string | null>(null);
   const [batch, setBatch] = useState<BatchItem | null>(null);
   const [pastBatches, setPastBatches] = useState<any[]>([]);
+  const [batchHistory, setBatchHistory] = useState<any[]>([]);
+  const [deleteAllConfirmOpen, setDeleteAllConfirmOpen] = useState(false);
+  const [deleteAllConfirmText, setDeleteAllConfirmText] = useState('');
+  const [adminPanelOpen, setAdminPanelOpen] = useState(false);
+  const [adminHealth, setAdminHealth] = useState<any>(null);
+  const [adminRetentionMode, setAdminRetentionMode] = useState<'until_deleted' | 'days'>('until_deleted');
+  const [adminRetentionDays, setAdminRetentionDays] = useState<string>('30');
+  const [adminAllowExtend, setAdminAllowExtend] = useState<boolean>(true);
+  const [adminBusy, setAdminBusy] = useState<boolean>(false);
+  const [adminMsg, setAdminMsg] = useState<string>('');
   const [isUploading, setIsUploading] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -489,8 +499,12 @@ export default function App() {
 
   const loadPastBatches = async () => {
     try {
-      const list = await api.listBatches();
+      const [list, hist] = await Promise.all([
+        api.listBatches(),
+        api.getBatchHistory().catch(() => []),
+      ]);
       setPastBatches(list);
+      setBatchHistory(Array.isArray(hist) ? hist : []);
     } catch {
       // Ignored
     }
@@ -1535,6 +1549,34 @@ export default function App() {
           Worker: {workerStatus}
         </span>
         <span className="who">{user ? user.email : ''}</span>
+        {user && (user as any).role === 'admin' && (
+          <button
+            type="button"
+            className="sec"
+            style={{ fontSize: '12px', padding: '4px 10px' }}
+            onClick={async () => {
+              setAdminPanelOpen(true);
+              setAdminMsg('');
+              setAdminBusy(true);
+              try {
+                const [pol, hlth] = await Promise.all([
+                  api.getRetentionPolicy(),
+                  api.getAdminSystemHealth(),
+                ]);
+                setAdminRetentionMode(pol.mode === 'days' ? 'days' : 'until_deleted');
+                if (pol.retention_days) setAdminRetentionDays(String(pol.retention_days));
+                setAdminAllowExtend(Boolean(pol.allow_user_extend));
+                setAdminHealth(hlth);
+              } catch (err: any) {
+                setAdminMsg(err?.message || 'Failed to load admin settings');
+              } finally {
+                setAdminBusy(false);
+              }
+            }}
+          >
+            Admin: Retention & Health
+          </button>
+        )}
         {user && (user as any).auth_provider === 'password' && !(user as any).google_linked && googleClientId && (
           <button
             type="button"
@@ -2123,20 +2165,9 @@ export default function App() {
                     className="btn"
                     style={{ color: '#ef4444', borderColor: 'rgba(239, 68, 68, 0.4)' }}
                     disabled={deletingBatchId === '__ALL__'}
-                    onClick={async () => {
-                      if (!confirm('Delete all past batches?')) return;
-                      setDeletingBatchId('__ALL__');
-                      try {
-                        await api.clearAllBatches();
-                        setPastBatches([]);
-                        setBatch(null);
-                        setCurrentBatchId(null);
-                        clearLocalPreviewCaches();
-                      } catch (err: any) {
-                        alert(err?.message || 'Failed to delete all batches');
-                      } finally {
-                        setDeletingBatchId(null);
-                      }
+                    onClick={() => {
+                      setDeleteAllConfirmText('');
+                      setDeleteAllConfirmOpen(true);
                     }}
                   >
                     {deletingBatchId === '__ALL__' ? 'Deleting all...' : 'Delete all batches'}
@@ -2149,7 +2180,22 @@ export default function App() {
             </div>
             {pastBatches.length === 0 ? (
               <div className="card">
-                <p className="sub">No past uploads yet. Upload files or folders to get started.</p>
+                {batchHistory.length === 0 ? (
+                  <p className="sub">You have not uploaded anything yet.</p>
+                ) : (
+                  <p className="sub" style={{ color: '#fbbf24' }}>
+                    {(() => {
+                      const expiredOnly = batchHistory.filter((h) => h.outcome === 'expired');
+                      const dates = Array.from(
+                        new Set(batchHistory.map((h) => formatIST(h.deleted_at).split(',')[0]))
+                      ).join(', ');
+                      if (expiredOnly.length === batchHistory.length) {
+                        return `Your ${batchHistory.length} uploads expired and were deleted on ${dates}.`;
+                      }
+                      return `Your ${batchHistory.length} previous uploads were removed (${dates}). See history below.`;
+                    })()}
+                  </p>
+                )}
               </div>
             ) : (
               <div className="tw">
@@ -2160,7 +2206,7 @@ export default function App() {
                       <th>Uploaded files</th>
                       <th>Status</th>
                       <th>Created</th>
-                      <th>Completed</th>
+                      <th>Retention</th>
                       <th>Took</th>
                       <th>Actions</th>
                     </tr>
@@ -2205,7 +2251,42 @@ export default function App() {
                             {(pb.failed_count ?? 0) > 0 ? ` (${pb.failed_count} failed)` : ''}
                           </td>
                           <td>{formatIST(pb.created_at)}</td>
-                          <td>{pb.completed_at ? formatISTTimeOnly(pb.completed_at) : 'In progress'}</td>
+                          <td>
+                            <div style={{ fontSize: '12px' }}>{pb.kept_label || 'Kept until you delete it'}</div>
+                            {pb.expiry_warning_days != null && (
+                              <div style={{ marginTop: '4px', padding: '4px 6px', borderRadius: '4px', backgroundColor: 'rgba(245,158,11,0.16)', color: '#fbbf24', fontSize: '11px' }}>
+                                ⚠ Expires in ≤ {pb.expiry_warning_days}d!{' '}
+                                <button
+                                  type="button"
+                                  className="link"
+                                  style={{ fontSize: '11px', textDecoration: 'underline' }}
+                                  onClick={() => window.open(api.getDownloadUrl(pb.id), '_blank')}
+                                >
+                                  Export ZIP
+                                </button>
+                                {pb.allow_user_extend && (
+                                  <>
+                                    {' · '}
+                                    <button
+                                      type="button"
+                                      className="link"
+                                      style={{ fontSize: '11px', textDecoration: 'underline' }}
+                                      onClick={async () => {
+                                        try {
+                                          await api.extendBatchRetention(pb.id);
+                                          await loadPastBatches();
+                                        } catch (e: any) {
+                                          alert(e?.message || 'Failed to extend');
+                                        }
+                                      }}
+                                    >
+                                      Extend
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </td>
                           <td style={{ fontWeight: 600 }}>{pb.duration_sec != null ? formatDuration(pb.duration_sec) : '—'}</td>
                           <td style={{ whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                             <div style={{ display: 'inline-flex', gap: '12px', alignItems: 'center' }}>
@@ -2224,7 +2305,7 @@ export default function App() {
                                   setDeletingBatchId(pb.id);
                                   try {
                                     await api.deleteBatch(pb.id);
-                                    setPastBatches((prev) => prev.filter((x) => x.id !== pb.id));
+                                    await loadPastBatches();
                                     if (currentBatchId === pb.id) {
                                       setBatch(null);
                                       setCurrentBatchId(null);
@@ -2292,6 +2373,100 @@ export default function App() {
                     })}
                   </tbody>
                 </table>
+              </div>
+            )}
+
+            {batchHistory.length > 0 && (
+              <div style={{ marginTop: '24px' }}>
+                <h2 style={{ fontSize: '15px', color: 'var(--muted)', marginBottom: '8px' }}>
+                  Expired & Deleted Batch History ({batchHistory.length})
+                </h2>
+                <div className="tw" style={{ opacity: 0.7 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Batch</th>
+                        <th>Uploaded</th>
+                        <th>Files</th>
+                        <th>Status</th>
+                        <th>Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {batchHistory.map((h) => (
+                        <tr key={h.id}>
+                          <td>{h.batch_name}</td>
+                          <td>{h.uploaded_at ? formatIST(h.uploaded_at) : '—'}</td>
+                          <td>{h.file_count} files</td>
+                          <td>{h.status_summary}</td>
+                          <td>{h.reason_text}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {deleteAllConfirmOpen && (
+              <div
+                style={{
+                  position: 'fixed',
+                  inset: 0,
+                  backgroundColor: 'rgba(15, 23, 42, 0.72)',
+                  zIndex: 9999,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '16px',
+                }}
+                onClick={() => setDeleteAllConfirmOpen(false)}
+              >
+                <div className="card" style={{ width: '100%', maxWidth: '440px', padding: '20px' }} onClick={(e) => e.stopPropagation()}>
+                  <h3 style={{ marginTop: 0, color: '#ef4444' }}>Confirm Delete All Batches</h3>
+                  <p className="sub">
+                    This will permanently remove <strong>{pastBatches.length} batches</strong> and{' '}
+                    <strong>{pastBatches.reduce((acc, b) => acc + (b.file_count || 0), 0)} files</strong> (including all personal information).
+                  </p>
+                  <label className="f" htmlFor="delete-all-confirm-input">
+                    Type <strong>DELETE ALL</strong> to confirm
+                  </label>
+                  <input
+                    id="delete-all-confirm-input"
+                    value={deleteAllConfirmText}
+                    onChange={(e) => setDeleteAllConfirmText(e.target.value)}
+                    placeholder="DELETE ALL"
+                  />
+                  <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '14px' }}>
+                    <button type="button" className="sec" onClick={() => setDeleteAllConfirmOpen(false)}>
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      id="delete-all-confirm-btn"
+                      className="pri"
+                      style={{ backgroundColor: '#ef4444' }}
+                      disabled={deleteAllConfirmText.trim() !== 'DELETE ALL' || deletingBatchId === '__ALL__'}
+                      onClick={async () => {
+                        setDeletingBatchId('__ALL__');
+                        try {
+                          await api.clearAllBatches(deleteAllConfirmText.trim());
+                          setDeleteAllConfirmOpen(false);
+                          await loadPastBatches();
+                          setBatch(null);
+                          setCurrentBatchId(null);
+                          clearLocalPreviewCaches();
+                        } catch (err: any) {
+                          alert(err?.message || 'Failed to delete all batches');
+                        } finally {
+                          setDeletingBatchId(null);
+                        }
+                      }}
+                    >
+                      {deletingBatchId === '__ALL__' ? 'Deleting all...' : 'Delete all batches'}
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -2720,7 +2895,12 @@ export default function App() {
         {view === 'results' && batch && (
           <div>
             <div className="toolbar">
-              <h1 style={{ margin: 0 }}>Results</h1>
+              <div>
+                <h1 style={{ margin: 0 }}>Results</h1>
+                <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '2px' }}>
+                  {(batch as any).kept_label || 'Kept until you delete it'}
+                </div>
+              </div>
               <span className="sp"></span>
               {(() => {
                 const allFolders = Array.from(
@@ -4418,6 +4598,131 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {adminPanelOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(15, 23, 42, 0.72)',
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+          onClick={() => setAdminPanelOpen(false)}
+        >
+          <div className="card" style={{ width: '100%', maxWidth: '560px', padding: '20px' }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0 }}>Admin: Retention, Backups & Disk Health</h3>
+            {adminHealth && (
+              <div style={{ fontSize: '12px', padding: '10px', borderRadius: '6px', backgroundColor: 'rgba(148,163,184,0.1)', marginBottom: '14px' }}>
+                <div>
+                  <strong>Disk:</strong> {adminHealth.system.disk_used_gb} / {adminHealth.system.disk_total_gb} GB ({adminHealth.system.disk_pct}%) ·{' '}
+                  <strong>Est. capacity:</strong> ~{adminHealth.system.estimated_additional_files_capacity} more files
+                </div>
+                <div style={{ marginTop: '4px' }}>
+                  <strong>Memory:</strong> {adminHealth.system.mem_avail_mb} MB free of {adminHealth.system.mem_total_mb} MB ({adminHealth.system.mem_pct}%)
+                </div>
+                <div style={{ marginTop: '4px' }}>
+                  <strong>Latest Backup:</strong>{' '}
+                  {adminHealth.backup_status.healthy
+                    ? `✓ ${adminHealth.backup_status.latest} (${adminHealth.backup_status.age_hours}h ago)`
+                    : `⚠ ${adminHealth.backup_status.reason}`}
+                </div>
+                <div style={{ marginTop: '8px' }}>
+                  <button
+                    type="button"
+                    className="sec"
+                    disabled={adminBusy}
+                    onClick={async () => {
+                      setAdminBusy(true);
+                      setAdminMsg('');
+                      try {
+                        const r = await api.runAdminBackup();
+                        setAdminMsg(`Backup created & verified (${r.size_bytes} bytes).`);
+                        setAdminHealth(await api.getAdminSystemHealth());
+                      } catch (e: any) {
+                        setAdminMsg(e?.message || 'Backup failed');
+                      } finally {
+                        setAdminBusy(false);
+                      }
+                    }}
+                  >
+                    Run Encrypted Backup Now
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              <label className="f">Upload Retention Policy</label>
+              <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
+                  <input
+                    type="radio"
+                    checked={adminRetentionMode === 'until_deleted'}
+                    onChange={() => setAdminRetentionMode('until_deleted')}
+                  />
+                  Keep until deleted
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
+                  <input
+                    type="radio"
+                    checked={adminRetentionMode === 'days'}
+                    onChange={() => setAdminRetentionMode('days')}
+                  />
+                  Keep for N days:
+                </label>
+                {adminRetentionMode === 'days' && (
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    value={adminRetentionDays}
+                    onChange={(e) => setAdminRetentionDays(e.target.value)}
+                    style={{ width: '90px' }}
+                  />
+                )}
+              </div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
+                <input
+                  type="checkbox"
+                  checked={adminAllowExtend}
+                  onChange={(e) => setAdminAllowExtend(e.target.checked)}
+                />
+                Allow users to extend retention before expiry
+              </label>
+            </div>
+            {adminMsg && <div style={{ marginTop: '10px', fontSize: '12px', color: '#22c55e' }}>{adminMsg}</div>}
+            <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '16px' }}>
+              <button type="button" className="sec" onClick={() => setAdminPanelOpen(false)}>
+                Close
+              </button>
+              <button
+                type="button"
+                className="pri"
+                disabled={adminBusy}
+                onClick={async () => {
+                  setAdminBusy(true);
+                  setAdminMsg('');
+                  try {
+                    const days = adminRetentionMode === 'days' ? Math.max(1, parseInt(adminRetentionDays, 10) || 30) : null;
+                    await api.updateAdminRetention(days, adminAllowExtend);
+                    setAdminMsg('Retention policy saved & audit logged.');
+                  } catch (e: any) {
+                    setAdminMsg(e?.message || 'Failed to save retention policy');
+                  } finally {
+                    setAdminBusy(false);
+                  }
+                }}
+              >
+                Save Policy
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {linkGoogleOpen && (
         <div

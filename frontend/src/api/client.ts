@@ -488,13 +488,74 @@ export const api = {
     return res.json();
   },
 
-  async clearAllBatches() {
-    const res = await fetch(`${API_BASE}/batches`, {
+  async clearAllBatches(confirmWord: string = 'DELETE ALL') {
+    const res = await fetch(`${API_BASE}/batches?confirm=${encodeURIComponent(confirmWord)}`, {
       method: 'DELETE',
       headers: getAuthHeader(),
     });
-    if (!res.ok) throw new Error('Failed to clear batches');
-    return res.json();
+    const data = await parseJsonSafe(res, 'Failed to clear batches');
+    if (!res.ok) throw new Error(data.detail || 'Failed to clear batches');
+    return data;
+  },
+
+  async getBatchHistory() {
+    const res = await fetch(`${API_BASE}/batches/history`, { headers: getAuthHeader() });
+    if (!res.ok) return [];
+    return await res.json();
+  },
+
+  async extendBatchRetention(batchId: string) {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/extend`, {
+      method: 'POST',
+      headers: getAuthHeader(),
+    });
+    const data = await parseJsonSafe(res, 'Failed to extend retention');
+    if (!res.ok) throw new Error(data.detail || 'Failed to extend retention');
+    return data;
+  },
+
+  async getRetentionPolicy() {
+    const res = await fetch(`${API_BASE}/retention`, { headers: getAuthHeader() });
+    return await parseJsonSafe(res, 'Failed to load retention policy');
+  },
+
+  async updateAdminRetention(retention_days: number | null, allow_user_extend: boolean) {
+    const res = await fetch(`${API_BASE}/admin/retention`, {
+      method: 'PUT',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ retention_days, allow_user_extend }),
+    });
+    const data = await parseJsonSafe(res, 'Failed to update retention policy');
+    if (!res.ok) throw new Error(data.detail || 'Failed to update retention policy');
+    return data;
+  },
+
+  async getAdminSystemHealth() {
+    const res = await fetch(`${API_BASE}/admin/system-health`, { headers: getAuthHeader() });
+    const data = await parseJsonSafe(res, 'Failed to load system health');
+    if (!res.ok) throw new Error(data.detail || 'Failed to load system health');
+    return data;
+  },
+
+  async runAdminBackup() {
+    const res = await fetch(`${API_BASE}/admin/backups/run`, {
+      method: 'POST',
+      headers: getAuthHeader(),
+    });
+    const data = await parseJsonSafe(res, 'Backup failed');
+    if (!res.ok) throw new Error(data.detail || 'Backup failed');
+    return data;
+  },
+
+  async restoreAdminBackup(backup_filename: string) {
+    const res = await fetch(`${API_BASE}/admin/backups/restore`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backup_filename }),
+    });
+    const data = await parseJsonSafe(res, 'Restore failed');
+    if (!res.ok) throw new Error(data.detail || 'Restore failed');
+    return data;
   },
 
   async updateFields(fileId: string, fields: FieldItem[]) {

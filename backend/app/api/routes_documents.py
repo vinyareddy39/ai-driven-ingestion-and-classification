@@ -23,7 +23,7 @@ import zipfile
 import asyncio
 import hashlib
 import hmac
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("routes_documents")
@@ -38,8 +38,10 @@ from app.core.settings import get_app_settings
 
 from app.core.jwt_auth import get_current_user, get_optional_user
 from app.models.db import (
+    BatchHistoryModel,
     BatchModel,
     SendAuditModel,
+    SystemSettingModel,
     EmailVerificationModel,
     EmailWebhookEventModel,
     RecipientConfirmCodeModel,
@@ -1518,8 +1520,12 @@ def create_batch(
                 rel_list = []
                 rel_dict = {}
 
+        from app.core.retention import get_retention_policy
+        pol = get_retention_policy(db)
+        r_days = pol.get("retention_days")
+        exp_at = (datetime.now(timezone.utc) + timedelta(days=int(r_days))) if r_days else None
         b_name = batch_name or (f"Batch · {len(files)} files" if files else "New Batch")
-        batch = BatchModel(user_id=user.id, name=b_name)
+        batch = BatchModel(user_id=user.id, name=b_name, retention_days=r_days, expires_at=exp_at)
         db.add(batch)
         safe_commit(db)
         db.refresh(batch)
@@ -2093,6 +2099,23 @@ def list_batches(
         last_to, last_at, last_status, last_detail, last_deliv_at = last_sent_map.get(
             b.id, (None, None, None, None, None)
         )
+        from app.core.retention import get_retention_policy
+        pol = get_retention_policy(db)
+        exp_iso = None
+        kept_label = "Kept until you delete it"
+        days_left = None
+        exp_warn = None
+        if getattr(b, "expires_at", None) is not None:
+            edt = b.expires_at if b.expires_at.tzinfo else b.expires_at.replace(tzinfo=timezone.utc)
+            exp_iso = edt.isoformat()
+            kept_label = f"Kept until {edt.strftime('%d %b %Y, %H:%M UTC')}"
+            days_left = max(0.0, round((edt - datetime.now(timezone.utc)).total_seconds() / 86400.0, 2))
+            if days_left <= 1.0:
+                exp_warn = 1
+            elif days_left <= 7.0:
+                exp_warn = 7
+            elif days_left <= 14.0:
+                exp_warn = 14
         result.append({
             "id": b.id,
             "name": b.name,
@@ -2109,8 +2132,42 @@ def list_batches(
             "last_sent_status": last_status,
             "last_sent_detail": last_detail,
             "last_delivered_at": last_deliv_at,
+            "retention_days": getattr(b, "retention_days", None),
+            "expires_at": exp_iso,
+            "kept_label": kept_label,
+            "days_until_expiry": days_left,
+            "expiry_warning_days": exp_warn,
+            "allow_user_extend": bool(pol.get("allow_user_extend", True)),
         })
     return result
+
+
+@router.get("/batches/history")
+def list_batch_history(
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return non-PII history records for expired and manually deleted batches."""
+    rows = (
+        db.query(BatchHistoryModel)
+        .filter(BatchHistoryModel.user_id == user.id)
+        .order_by(BatchHistoryModel.deleted_at.desc())
+        .all()
+    )
+    return [
+        {
+            "id": h.id,
+            "batch_id": h.batch_id,
+            "batch_name": h.batch_name,
+            "uploaded_at": h.uploaded_at.isoformat() if h.uploaded_at else None,
+            "file_count": h.file_count,
+            "status_summary": h.status_summary,
+            "outcome": h.outcome,
+            "reason_text": h.reason_text,
+            "deleted_at": h.deleted_at.isoformat() if h.deleted_at else None,
+        }
+        for h in rows
+    ]
 
 
 from collections import defaultdict as _dd_send, deque as _dq_send
@@ -2816,6 +2873,17 @@ def get_batch(
         "files_processed": len(all_latencies),
     }
 
+    from app.core.retention import get_retention_policy
+    pol = get_retention_policy(db)
+    exp_iso = None
+    kept_label = "Kept until you delete it"
+    days_left = None
+    if getattr(batch, "expires_at", None) is not None:
+        edt = batch.expires_at if batch.expires_at.tzinfo else batch.expires_at.replace(tzinfo=timezone.utc)
+        exp_iso = edt.isoformat()
+        kept_label = f"Kept until {edt.strftime('%d %b %Y, %H:%M UTC')}"
+        days_left = max(0.0, round((edt - datetime.now(timezone.utc)).total_seconds() / 86400.0, 2))
+
     return {
         "id": batch.id,
         "name": batch.name,
@@ -2826,6 +2894,11 @@ def get_batch(
         "progress_pct": pct,
         "corrections_count": corrections_count,
         "personal_file_count": personal_file_count,
+        "retention_days": getattr(batch, "retention_days", None),
+        "expires_at": exp_iso,
+        "kept_label": kept_label,
+        "days_until_expiry": days_left,
+        "allow_user_extend": bool(pol.get("allow_user_extend", True)),
         "summary": batch_summary,
         "files": files_data,
     }
@@ -4619,6 +4692,8 @@ def delete_batch(
     user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from app.core.retention import delete_batch_with_history
+
     batch = (
         db.query(BatchModel)
         .filter(BatchModel.id == batch_id, BatchModel.user_id == user.id)
@@ -4627,47 +4702,196 @@ def delete_batch(
     if not batch:
         raise HTTPException(status_code=404, detail="Batch not found")
 
-    file_rows = db.query(FileModel.id, FileModel.stored_path).filter(FileModel.batch_id == batch_id).all()
-    file_ids = [r[0] for r in file_rows]
-    for _fid, spath in file_rows:
-        if spath and os.path.exists(spath):
-            try:
-                os.remove(spath)
-            except Exception:
-                pass
-
-    if file_ids:
-        db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).delete(synchronize_session=False)
-        db.query(FileModel).filter(FileModel.batch_id == batch_id).delete(synchronize_session=False)
-    db.query(BatchModel).filter(BatchModel.id == batch_id).delete(synchronize_session=False)
-    db.commit()
-    return {"message": "Batch deleted successfully"}
+    res = delete_batch_with_history(db, batch, outcome="deleted", actor=f"user:{user.id}")
+    return {"message": "Batch deleted successfully", **res}
 
 
 @router.delete("/batches")
 def clear_all_batches(
+    confirm: Optional[str] = Query(None),
     user: UserModel = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    batch_ids = [r[0] for r in db.query(BatchModel.id).filter(BatchModel.user_id == user.id).all()]
-    if not batch_ids:
-        return {"message": "All batches cleared successfully"}
+    from app.core.retention import delete_batch_with_history
 
-    file_rows = db.query(FileModel.id, FileModel.stored_path).filter(FileModel.batch_id.in_(batch_ids)).all()
-    file_ids = [r[0] for r in file_rows]
-    for _fid, spath in file_rows:
-        if spath and os.path.exists(spath):
-            try:
-                os.remove(spath)
-            except Exception:
-                pass
+    batches = db.query(BatchModel).filter(BatchModel.user_id == user.id).all()
+    if not batches:
+        return {"message": "All batches cleared successfully", "batches_removed": 0, "files_removed": 0}
+    if (confirm or "").strip() != "DELETE ALL":
+        raise HTTPException(
+            status_code=400,
+            detail="Type DELETE ALL to confirm removing all batches and files.",
+        )
 
-    if file_ids:
-        db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).delete(synchronize_session=False)
-        db.query(FileModel).filter(FileModel.batch_id.in_(batch_ids)).delete(synchronize_session=False)
-    db.query(BatchModel).filter(BatchModel.id.in_(batch_ids)).delete(synchronize_session=False)
-    db.commit()
-    return {"message": "All batches cleared successfully"}
+    total_files_removed = 0
+    for b in batches:
+        out = delete_batch_with_history(db, b, outcome="deleted_all", actor=f"user:{user.id}")
+        total_files_removed += int(out.get("files_removed", 0))
+    return {
+        "message": "All batches cleared successfully",
+        "batches_removed": len(batches),
+        "files_removed": total_files_removed,
+    }
+
+
+@router.post("/batches/{batch_id}/extend")
+def extend_batch_retention(
+    batch_id: str,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Extend a batch's retention window when allowed by administrator policy."""
+    from app.core.retention import get_retention_policy
+    from app.models.db import AuditEventModel
+
+    pol = get_retention_policy(db)
+    if not pol.get("allow_user_extend", True):
+        raise HTTPException(status_code=403, detail="Retention extensions are disabled by the administrator.")
+
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    ext_days = int(pol.get("retention_days") or batch.retention_days or 30)
+    now = datetime.now(timezone.utc)
+    base = batch.expires_at if batch.expires_at else now
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=timezone.utc)
+    new_exp = max(now, base) + timedelta(days=ext_days)
+    batch.expires_at = new_exp
+    batch.warned_14d = False
+    batch.warned_7d = False
+    batch.warned_1d = False
+    db.add(
+        AuditEventModel(
+            event_id=str(uuid.uuid4()),
+            document_uid=f"batch:{batch.id}",
+            sha256=hashlib.sha256(batch.id.encode("utf-8")).hexdigest(),
+            event_type="BATCH_RETENTION_EXTENDED",
+            stage_name=f"user:{user.id}",
+            status="SUCCESS",
+            payload_json=json.dumps({"batch_id": batch.id, "extended_days": ext_days, "new_expires_at": new_exp.isoformat()}),
+        )
+    )
+    safe_commit(db)
+    return {
+        "ok": True,
+        "expires_at": new_exp.isoformat(),
+        "kept_label": f"Kept until {new_exp.strftime('%d %b %Y, %H:%M UTC')}",
+    }
+
+
+def _require_admin(user: UserModel) -> None:
+    if (getattr(user, "role", "uploader") or "uploader").lower() != "admin":
+        raise HTTPException(status_code=403, detail="Administrator role required.")
+
+
+@router.get("/retention")
+def read_retention_policy(
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.core.retention import get_retention_policy
+    return get_retention_policy(db)
+
+
+class UpdateRetentionRequest(BaseModel):
+    retention_days: Optional[int] = None
+    allow_user_extend: bool = True
+
+
+@router.put("/admin/retention")
+def update_retention_policy(
+    payload: UpdateRetentionRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _require_admin(user)
+    from app.core.retention import set_retention_policy
+    return set_retention_policy(db, user, payload.retention_days, payload.allow_user_extend)
+
+
+@router.post("/admin/retention/sweep")
+def trigger_retention_sweep(
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _require_admin(user)
+    from app.core.retention import run_retention_and_cleanup_sweep
+    return run_retention_and_cleanup_sweep(db)
+
+
+@router.get("/admin/system-health")
+def admin_system_health(
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _require_admin(user)
+    from app.core.backup_manager import check_backup_age_and_alert
+    from app.core.retention import cleanup_temp_and_logs, get_system_disk_memory_health
+
+    cleanup = cleanup_temp_and_logs(downloads_dir=DOWNLOADS_DIR)
+    health = get_system_disk_memory_health(db)
+    backup_dir = os.getenv("BACKUP_LOCAL_DIR", "/home/opc/backups")
+    backup_status = check_backup_age_and_alert(backup_dir)
+    return {
+        "system": health,
+        "temp_cleanup": cleanup,
+        "backup_status": backup_status,
+    }
+
+
+@router.post("/admin/backups/run")
+def admin_run_backup(
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _require_admin(user)
+    from app.core.backup_manager import create_encrypted_backup, verify_backup
+
+    dest_dir = os.getenv("BACKUP_LOCAL_DIR", "/home/opc/backups")
+    res = create_encrypted_backup(dest_dir=dest_dir, data_dir="data")
+    ok, info = verify_backup(res["enc_path"], res["sha_path"])
+    res["verified"] = ok
+    res["verify_info"] = info
+    return res
+
+
+class AdminRestoreRequest(BaseModel):
+    backup_filename: str
+
+
+@router.post("/admin/backups/restore")
+def admin_restore_backup(
+    payload: AdminRestoreRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    _require_admin(user)
+    from app.core.backup_manager import restore_from_backup
+    from app.models.db import AuditEventModel
+
+    dest_dir = os.getenv("BACKUP_LOCAL_DIR", "/home/opc/backups")
+    safe_name = os.path.basename(payload.backup_filename)
+    enc_path = os.path.join(dest_dir, safe_name)
+    if not os.path.exists(enc_path):
+        raise HTTPException(status_code=404, detail="Backup file not found")
+
+    target_db = os.getenv("DATABASE_URL", "sqlite:///./data/ecm_pipeline.db")
+    out = restore_from_backup(enc_path, target_db, "data")
+    db.add(
+        AuditEventModel(
+            event_id=str(uuid.uuid4()),
+            document_uid="system:restore",
+            sha256=hashlib.sha256(safe_name.encode("utf-8")).hexdigest(),
+            event_type="ADMIN_BACKUP_RESTORED",
+            stage_name=f"admin:{user.id}",
+            status="SUCCESS",
+            payload_json=json.dumps({"backup_file": safe_name, "elapsed_sec": out.get("elapsed_sec")}),
+        )
+    )
+    safe_commit(db)
+    return out
 
 
 @router.get("/batches/{batch_id}/download")

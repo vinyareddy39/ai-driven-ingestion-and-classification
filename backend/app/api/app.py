@@ -109,6 +109,30 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(documents_router)
 
+    @app.on_event("startup")
+    def _start_retention_scheduler():
+        import threading
+        import time
+
+        def _loop():
+            while True:
+                try:
+                    from app.core.retention import cleanup_temp_and_logs, run_retention_and_cleanup_sweep
+                    from app.models.db import get_db_session
+
+                    db = get_db_session()
+                    try:
+                        run_retention_and_cleanup_sweep(db)
+                    finally:
+                        db.close()
+                    cleanup_temp_and_logs()
+                except Exception:
+                    pass
+                time.sleep(3600)
+
+        t = threading.Thread(target=_loop, daemon=True, name="retention-sweep")
+        t.start()
+
     @app.get("/")
     @app.get("/health/ready")
     @app.get("/healthz")
