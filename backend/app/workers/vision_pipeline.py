@@ -349,9 +349,40 @@ def render_page_to_png_bytes(file_path: str, page_num: int = 1, dpi: int = 150) 
         except Exception:
             pass
 
-        # Clean fallback image - never return raw container bytes as image
-        from PIL import Image, ImageDraw
-        import io
+        # Render text content for plain-text formats instead of "Preview unavailable"
+        from PIL import Image, ImageDraw, ImageFont
+        import io, textwrap
+        txt_preview = ""
+        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log"):
+            try:
+                with open(file_path, "r", encoding="utf-8", errors="replace") as tf:
+                    txt_preview = tf.read(5000)
+            except Exception:
+                pass
+        if txt_preview.strip():
+            lines_out = [f"Document: {os.path.basename(file_path)}", "-" * 60]
+            for rl in txt_preview.splitlines():
+                for wp in (textwrap.wrap(rl, width=90) or [""]):
+                    lines_out.append(wp)
+                    if len(lines_out) >= 48:
+                        break
+                if len(lines_out) >= 48:
+                    break
+            h = max(420, min(1400, 80 + len(lines_out) * 24))
+            img = Image.new("RGB", (900, h), color=(255, 255, 255))
+            draw = ImageDraw.Draw(img)
+            try:
+                font = ImageFont.load_default(size=15)
+            except TypeError:
+                font = ImageFont.load_default()
+            y = 32
+            for ln in lines_out:
+                draw.text((32, y), ln, fill=(15, 23, 42), font=font)
+                y += 24
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+
         img = Image.new("RGB", (600, 400), color=(248, 250, 252))
         draw = ImageDraw.Draw(img)
         draw.text((50, 50), f"Preview unavailable for {os.path.basename(file_path)}", fill=(100, 116, 139))
