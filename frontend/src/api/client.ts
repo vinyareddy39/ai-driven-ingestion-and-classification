@@ -762,7 +762,9 @@ export const api = {
       headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password }),
     });
-    return await parseJsonSafe(res, 'Failed to send personal information PDF');
+    const data = await parseJsonSafe(res, 'Failed to send personal information PDF');
+    if (!res.ok) throw new Error(data.detail || 'Failed to send personal information PDF');
+    return data;
   },
 };
 
