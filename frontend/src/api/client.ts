@@ -751,6 +751,19 @@ export const api = {
     });
     return await parseJsonSafe(res, 'Failed to split category');
   },
+
+  async sendBatchPersonalPdf(
+    batchId: string,
+    email: string,
+    password: string
+  ): Promise<{ ok: boolean; recipient: string; item_count: number; pdf_size_bytes: number; sent_at: string; audit_id: string }> {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/send-personal-pdf`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    });
+    return await parseJsonSafe(res, 'Failed to send personal information PDF');
+  },
 };
 
 export async function pingBackendWithColdStartRetry(

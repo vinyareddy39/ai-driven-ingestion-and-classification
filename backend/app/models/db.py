@@ -132,6 +132,20 @@ class BatchModel(Base):
     files = relationship("FileModel", back_populates="batch", cascade="all, delete-orphan", order_by="FileModel.created_at")
 
 
+class SendAuditModel(Base):
+    __tablename__ = "send_audits"
+
+    id = Column(String(36), primary_key=True, default=gen_uuid)
+    batch_id = Column(String(36), ForeignKey("batches.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_email = Column(String(255), nullable=False)
+    recipient_email = Column(String(255), nullable=False, index=True)
+    item_count = Column(Integer, default=0)
+    status = Column(String(32), nullable=False)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
 class FileModel(Base):
     __tablename__ = "files"
 

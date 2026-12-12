@@ -139,6 +139,13 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [openingBatchId, setOpeningBatchId] = useState<string | null>(null);
   const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
+  const [sendBatchTarget, setSendBatchTarget] = useState<{ id: string; name: string } | null>(null);
+  const [sendEmail, setSendEmail] = useState('');
+  const [sendPassword, setSendPassword] = useState('');
+  const [sendShowPassword, setSendShowPassword] = useState(false);
+  const [sendBusy, setSendBusy] = useState(false);
+  const [sendError, setSendError] = useState('');
+  const [sendSuccess, setSendSuccess] = useState('');
 
   // View / Edit Screen
   const [activeFileIndex, setActiveFileIndex] = useState(0);
@@ -2052,13 +2059,176 @@ export default function App() {
                               >
                                 {deletingBatchId === pb.id ? 'Deleting...' : 'Delete'}
                               </button>
+                              <button
+                                className="link"
+                                type="button"
+                                onClick={() => {
+                                  setSendBatchTarget({ id: pb.id, name: pb.name });
+                                  setSendEmail('');
+                                  setSendPassword('');
+                                  setSendShowPassword(false);
+                                  setSendError('');
+                                  setSendSuccess('');
+                                }}
+                              >
+                                Send
+                              </button>
                             </div>
+                            {pb.last_sent_to && pb.last_sent_at && (
+                              <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '4px', whiteSpace: 'normal' }}>
+                                Last sent to {pb.last_sent_to} on {formatIST(pb.last_sent_at)}
+                              </div>
+                            )}
                           </td>
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
+              </div>
+            )}
+
+            {sendBatchTarget && (
+              <div
+                style={{
+                  position: 'fixed',
+                  inset: 0,
+                  backgroundColor: 'rgba(15, 23, 42, 0.72)',
+                  zIndex: 9999,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '16px',
+                }}
+                onClick={() => {
+                  if (!sendBusy) {
+                    setSendBatchTarget(null);
+                    setSendPassword('');
+                  }
+                }}
+              >
+                <div
+                  className="card"
+                  style={{ width: '100%', maxWidth: '460px', padding: '20px' }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <h3 style={{ marginTop: 0, marginBottom: '6px' }}>Send Personal Information PDF</h3>
+                  <div style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '14px' }}>
+                    {sendBatchTarget.name}
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    <div>
+                      <label className="f" htmlFor="send-pdf-email">Email address</label>
+                      <input
+                        id="send-pdf-email"
+                        name="send_pdf_email"
+                        type="email"
+                        autoComplete="off"
+                        placeholder="recipient@example.com"
+                        value={sendEmail}
+                        onChange={(e) => setSendEmail(e.target.value)}
+                        disabled={sendBusy}
+                      />
+                    </div>
+                    <div>
+                      <label className="f" htmlFor="send-pdf-password">Password</label>
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                        <input
+                          id="send-pdf-password"
+                          name="send_pdf_password"
+                          type={sendShowPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          placeholder="At least 8 characters"
+                          value={sendPassword}
+                          onChange={(e) => setSendPassword(e.target.value)}
+                          disabled={sendBusy}
+                          style={{ flex: 1 }}
+                        />
+                        <button
+                          type="button"
+                          className="sec"
+                          style={{ whiteSpace: 'nowrap' }}
+                          onClick={() => setSendShowPassword((s) => !s)}
+                          disabled={sendBusy}
+                        >
+                          {sendShowPassword ? 'Hide' : 'Show'}
+                        </button>
+                      </div>
+                      <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '4px' }}>
+                        Strength:{' '}
+                        <strong>
+                          {sendPassword.length < 8
+                            ? 'Weak (min 8 chars required)'
+                            : sendPassword.length >= 12 && /[A-Z]/.test(sendPassword) && /[0-9]/.test(sendPassword) && /[^A-Za-z0-9]/.test(sendPassword)
+                              ? 'Strong'
+                              : 'Fair'}
+                        </strong>
+                        {' · '}Tell the recipient the password separately; it is not in the email.
+                      </div>
+                    </div>
+                    {sendError && <div className="err">{sendError}</div>}
+                    {sendSuccess && (
+                      <div style={{ color: '#22c55e', fontSize: '13px', fontWeight: 600 }}>{sendSuccess}</div>
+                    )}
+                    <div style={{ display: 'flex', gap: '10px', justifyContent: 'flex-end', marginTop: '6px' }}>
+                      <button
+                        type="button"
+                        className="sec"
+                        disabled={sendBusy}
+                        onClick={() => {
+                          setSendBatchTarget(null);
+                          setSendPassword('');
+                        }}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        id="send-pdf-submit"
+                        className="pri"
+                        disabled={sendBusy}
+                        onClick={async () => {
+                          if (sendBusy) return;
+                          const em = sendEmail.trim();
+                          if (!em) {
+                            setSendError('Email address is required.');
+                            return;
+                          }
+                          if (/\s/.test(em) || em.includes(',') || em.includes(';') || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+                            setSendError('Enter a single valid email address with no spaces.');
+                            return;
+                          }
+                          if (!sendPassword || sendPassword.length < 8) {
+                            setSendError('Password must be at least 8 characters.');
+                            return;
+                          }
+                          setSendBusy(true);
+                          setSendError('');
+                          setSendSuccess('');
+                          const pwForRequest = sendPassword;
+                          try {
+                            const res = await api.sendBatchPersonalPdf(sendBatchTarget.id, em, pwForRequest);
+                            setSendSuccess(`Sent to ${res.recipient}`);
+                            setSendPassword('');
+                            setPastBatches((prev) =>
+                              prev.map((pb) =>
+                                pb.id === sendBatchTarget.id
+                                  ? { ...pb, last_sent_to: res.recipient, last_sent_at: res.sent_at }
+                                  : pb
+                              )
+                            );
+                          } catch (err: any) {
+                            setSendError(err?.message || 'Failed to send email.');
+                          } finally {
+                            setSendBusy(false);
+                          }
+                        }}
+                      >
+                        {sendBusy ? 'Sending…' : 'Send'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
               </div>
             )}
           </div>

@@ -38,6 +38,7 @@ from app.core.settings import get_app_settings
 from app.core.jwt_auth import get_current_user, get_optional_user
 from app.models.db import (
     BatchModel,
+    SendAuditModel,
     CorrectionModel,
     FieldModel,
     FileModel,
@@ -2047,6 +2048,21 @@ def list_batches(
         if orig_name:
             names_map.setdefault(bid, []).append(orig_name)
 
+    last_sent_map: Dict[str, Tuple[str, str]] = {}
+    try:
+        audit_rows = (
+            db.query(SendAuditModel.batch_id, SendAuditModel.recipient_email, SendAuditModel.created_at)
+            .filter(SendAuditModel.batch_id.in_(batch_ids), SendAuditModel.status == "success")
+            .order_by(SendAuditModel.created_at.desc())
+            .all()
+        )
+        for bid, rec_em, sat in audit_rows:
+            if bid not in last_sent_map and sat is not None:
+                sat_dt = sat if sat.tzinfo else sat.replace(tzinfo=timezone.utc)
+                last_sent_map[bid] = (rec_em, sat_dt.isoformat())
+    except Exception:
+        pass
+
     result = []
     for b in batches:
         total, done, failed, max_fin = stats_map.get(b.id, (0, 0, 0, None))
@@ -2059,6 +2075,7 @@ def list_batches(
             if b.created_at is not None:
                 crt_dt = b.created_at if b.created_at.tzinfo else b.created_at.replace(tzinfo=timezone.utc)
                 duration_sec = round(max(0.0, (fin_dt - crt_dt).total_seconds()), 1)
+        last_to, last_at = last_sent_map.get(b.id, (None, None))
         result.append({
             "id": b.id,
             "name": b.name,
@@ -2069,8 +2086,137 @@ def list_batches(
             "done_count": done,
             "failed_count": failed,
             "file_names": fnames,
+            "last_sent_to": last_to,
+            "last_sent_at": last_at,
         })
     return result
+
+
+from collections import defaultdict as _dd_send, deque as _dq_send
+_SEND_RATE_WINDOW = 300.0
+_SEND_RATE_MAX = 5
+_send_user_hits: Dict[str, Any] = _dd_send(_dq_send)
+_send_addr_hits: Dict[str, Any] = _dd_send(_dq_send)
+
+
+class SendPersonalPdfRequest(BaseModel):
+    email: str
+    password: str
+
+
+@router.post("/batches/{batch_id}/send-personal-pdf")
+def send_batch_personal_pdf(
+    batch_id: str,
+    payload: SendPersonalPdfRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Build an in-memory AES-256 encrypted Personal Information PDF and email it via SMTP."""
+    from app.core.personal_pdf import (
+        validate_send_inputs,
+        build_encrypted_personal_pdf,
+        send_encrypted_pdf_email,
+    )
+
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    clean_email, val_err = validate_send_inputs(payload.email, payload.password)
+    if val_err:
+        raise HTTPException(status_code=400, detail=val_err)
+
+    now = time.monotonic()
+    uq = _send_user_hits[user.id]
+    while uq and (now - uq[0]) > _SEND_RATE_WINDOW:
+        uq.popleft()
+    aq = _send_addr_hits[f"{user.id}:{clean_email.lower()}"]
+    while aq and (now - aq[0]) > _SEND_RATE_WINDOW:
+        aq.popleft()
+    if len(uq) >= _SEND_RATE_MAX or len(aq) >= _SEND_RATE_MAX:
+        raise HTTPException(status_code=429, detail="Too many send requests. Please wait a few minutes and try again.")
+
+    pd_data = get_batch_personal_details(batch_id=batch_id, user=user, db=db)
+    personal_files = pd_data.get("files") or []
+    total_items = sum(len(fl.get("items") or []) for fl in personal_files)
+    if total_items == 0:
+        raise HTTPException(status_code=400, detail="This batch has no personal information to send.")
+
+    created_str = batch.created_at.strftime("%Y-%m-%d %H:%M UTC") if batch.created_at else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    pdf_bytes, item_count = build_encrypted_personal_pdf(
+        batch_name=batch.name,
+        created_at_str=created_str,
+        total_files=len(personal_files),
+        personal_files=personal_files,
+        password=payload.password,
+    )
+
+    uq.append(now)
+    aq.append(now)
+
+    attach_name = f"personal_info_{batch.id[:8]}.pdf"
+    smtp_err = send_encrypted_pdf_email(
+        recipient_email=clean_email,
+        pdf_bytes=pdf_bytes,
+        attachment_name=attach_name,
+        batch_name=batch.name,
+        created_at_str=created_str,
+    )
+
+    audit = SendAuditModel(
+        batch_id=batch.id,
+        user_id=user.id,
+        user_email=user.email,
+        recipient_email=clean_email,
+        item_count=item_count,
+        status="failed" if smtp_err else "success",
+        error_message=smtp_err,
+    )
+    db.add(audit)
+    safe_commit(db)
+
+    if smtp_err:
+        raise HTTPException(status_code=502, detail=smtp_err)
+
+    sent_at_iso = audit.created_at.isoformat() if audit.created_at else datetime.now(timezone.utc).isoformat()
+    return {
+        "ok": True,
+        "recipient": clean_email,
+        "item_count": item_count,
+        "pdf_size_bytes": len(pdf_bytes),
+        "sent_at": sent_at_iso,
+        "audit_id": audit.id,
+    }
+
+
+@router.get("/batches/{batch_id}/send-audits")
+def get_batch_send_audits(
+    batch_id: str,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    rows = (
+        db.query(SendAuditModel)
+        .filter(SendAuditModel.batch_id == batch_id, SendAuditModel.user_id == user.id)
+        .order_by(SendAuditModel.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "user_email": r.user_email,
+            "batch_id": r.batch_id,
+            "recipient_email": r.recipient_email,
+            "item_count": r.item_count,
+            "status": r.status,
+            "error_message": r.error_message,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
 
 
 @router.get("/batches/{batch_id}")
