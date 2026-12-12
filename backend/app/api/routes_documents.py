@@ -351,22 +351,26 @@ def _is_blank_document(stored_path: str) -> bool:
     return False
 
 
+_DIGITAL_ASYNC_EXTS = {
+    ".txt", ".md", ".csv", ".tsv", ".json", ".html", ".xml", ".rtf",
+    ".docx", ".doc", ".odt", ".xlsx", ".xls", ".ods", ".pptx", ".ppt", ".eml", ".msg",
+}
+
+
 def _detect_fast_vision_pages(stored_path: str, original_name: str) -> Optional[List[int]]:
-    """Return target page numbers if file qualifies for FAST_EXTERNAL_VISION, else None."""
+    """Return target page numbers if file qualifies for concurrent asyncio fast path, else None."""
     fname_l = (original_name or "").lower()
-    if fname_l.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff")):
+    ext = os.path.splitext(fname_l)[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".heic"):
         return [1]
-    if fname_l.endswith(".pdf") and stored_path and os.path.exists(stored_path):
+    if ext in _DIGITAL_ASYNC_EXTS:
+        return [1]
+    if ext == ".pdf" and stored_path and os.path.exists(stored_path):
         try:
             import fitz
             with fitz.open(stored_path) as fdoc:
                 if not fdoc.needs_pass and len(fdoc) > 0:
-                    sample_txt = sum(
-                        len((fdoc[i].get_text("text") or "").strip())
-                        for i in range(min(len(fdoc), 2))
-                    )
-                    if sample_txt < 200:
-                        return list(range(1, min(len(fdoc), 10) + 1))
+                    return list(range(1, min(len(fdoc), 10) + 1))
         except Exception:
             pass
     return None
@@ -376,7 +380,7 @@ async def _process_fast_vision_async(file_id: str) -> None:
     """Process a FAST_EXTERNAL_VISION file concurrently in asyncio and perform 1 DB commit at the end."""
     import asyncio
     from sqlalchemy.orm import sessionmaker
-    from app.core.async_provider_pool import extract_single_pass_async
+    from app.core.async_provider_pool import extract_single_pass_async, extract_digital_text_async
 
     engine = init_db()
     SessionLocal = sessionmaker(bind=engine, autoflush=False)
@@ -441,11 +445,41 @@ async def _process_fast_vision_async(file_id: str) -> None:
         return
 
     fast_pages = _detect_fast_vision_pages(local_proc_path, meta["original_name"]) or [1]
+    real_ext, fmt_err = await asyncio.to_thread(detect_real_format, local_proc_path, meta["original_name"] or "")
+    digital_raw_pages: Optional[Dict[int, str]] = None
+    used_provider = "fast_external_vision_async"
 
     try:
-        vis_res = await extract_single_pass_async(local_proc_path, page_nums=fast_pages)
+        if fmt_err:
+            vis_res = {"document_type": "Could not read", "fields": [], "tables": []}
+        elif real_ext in _DIGITAL_ASYNC_EXTS:
+            used_provider = "digital_async_fast"
+            fmt_res = await asyncio.to_thread(extract_text_and_tables_for_format, local_proc_path, real_ext)
+            if fmt_res.get("error"):
+                vis_res = {"document_type": "Could not read", "fields": [], "tables": []}
+            else:
+                digital_raw_pages = fmt_res.get("pages_text") or {}
+                vis_res = await extract_digital_text_async(digital_raw_pages, fmt_res.get("tables") or [])
+        elif real_ext == ".pdf":
+            def _extract_pdf_text_pages():
+                import fitz
+                out_p: Dict[int, str] = {}
+                with fitz.open(local_proc_path) as pdoc:
+                    for p in fast_pages:
+                        if 1 <= p <= len(pdoc):
+                            out_p[p] = (pdoc[p - 1].get_text("text") or "").strip()
+                return out_p
+            pdf_pages = await asyncio.to_thread(_extract_pdf_text_pages)
+            if pdf_pages and all(len(t) >= 50 for t in pdf_pages.values()):
+                used_provider = "digital_async_fast"
+                digital_raw_pages = pdf_pages
+                vis_res = await extract_digital_text_async(pdf_pages)
+            else:
+                vis_res = await extract_single_pass_async(local_proc_path, page_nums=fast_pages)
+        else:
+            vis_res = await extract_single_pass_async(local_proc_path, page_nums=fast_pages)
     except Exception as e:
-        logger.warning(f"[{meta['original_name']}] async FAST_EXTERNAL_VISION error ({e}); falling back to worker pool")
+        logger.warning(f"[{meta['original_name']}] async fast-path error ({e})")
         vis_res = {"fields": [], "tables": []}
     finally:
         if is_temp_dl and local_proc_path and os.path.exists(local_proc_path):
@@ -492,7 +526,10 @@ async def _process_fast_vision_async(file_id: str) -> None:
             f.finished_at = datetime.now(timezone.utc)
             f.doc_type = doc_type
             f.page_count = len(fast_pages)
-            f.provider_name = "fast_external_vision_async"
+            f.provider_name = used_provider
+            if digital_raw_pages:
+                f.raw_text_by_page = json.dumps({str(k): v for k, v in digital_raw_pages.items()})
+                f.page_count = len(digital_raw_pages)
             f.page_condition = "vision_fast_path"
             check_reasons_list = []
             try:

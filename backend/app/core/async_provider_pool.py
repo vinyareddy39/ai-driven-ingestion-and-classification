@@ -350,3 +350,64 @@ async def extract_single_pass_async(
     all_tables = verify_tables_against_image(all_tables)
     all_fields.extend(extract_personal_items_from_tables(all_tables, all_fields))
     return {"document_type": doc_type, "fields": all_fields, "tables": all_tables, "failed_pages": failed_pages}
+
+
+async def extract_digital_text_async(
+    pages_text: Dict[int, str],
+    base_tables: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Run concurrent text-only LLM extraction for digital files/PDFs (zero image rendering or Tesseract)."""
+    if not pages_text:
+        return {"document_type": None, "fields": [], "tables": list(base_tables or []), "failed_pages": []}
+
+    sem = _get_semaphore()
+    # Combine up to 10 pages into one compact prompt to minimize API calls
+    target_pages = sorted(pages_text.keys())[:10]
+    trimmed_pages = {p: (pages_text[p] or "")[:4500] for p in target_pages}
+    doc_prompt = _build_document_prompt(trimmed_pages)
+
+    raw = None
+    for wave in range(2):
+        async with sem:
+            raw = await _call_groq_json_async(doc_prompt, None)
+        if raw is not None:
+            break
+        async with sem:
+            raw = await _call_gemini_json_async(doc_prompt, None)
+        if raw is not None:
+            break
+        if wave == 0:
+            await asyncio.sleep(2.0)
+
+    if raw is None:
+        # Local deterministic key-value + PII fallback in <10ms
+        joined = "\n".join(trimmed_pages[p] for p in target_pages)
+        fb_fields: List[Dict[str, Any]] = []
+        for line in joined.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                k, v = k.strip(), v.strip()
+                if 2 <= len(k) <= 45 and v:
+                    fb_fields.append({"label": k, "value": v, "confidence": 0.78, "review": True})
+                    if len(fb_fields) >= 25:
+                        break
+        return {
+            "document_type": "Document",
+            "fields": fb_fields,
+            "tables": list(base_tables or []),
+            "failed_pages": [],
+        }
+
+    validated_fields = validate_single_pass_fields(raw.get("fields", []), trimmed_pages)
+    tables = list(base_tables or [])
+    if not tables:
+        for tbl in raw.get("tables", []) or []:
+            if isinstance(tbl, dict) and isinstance(tbl.get("headers"), list) and isinstance(tbl.get("rows"), list) and tbl["rows"]:
+                tables.append({"headers": [str(h) for h in tbl["headers"]], "rows": tbl["rows"], "page": int(tbl.get("page") or 1)})
+    validated_fields.extend(extract_personal_items_from_tables(tables, validated_fields))
+    return {
+        "document_type": raw.get("document_type"),
+        "fields": validated_fields,
+        "tables": tables,
+        "failed_pages": [],
+    }
