@@ -1301,13 +1301,6 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 safe_commit(db)
             except Exception:
                 pass
-        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
-            png_bytes = _render_preview_fallback_png(f, f.stored_path)
-            return Response(
-                content=png_bytes,
-                media_type="image/png",
-                headers={"Cache-Control": "private, max-age=3600"},
-            )
     finally:
         if "is_temp_dl" in locals() and is_temp_dl and "local_proc_path" in locals() and os.path.exists(local_proc_path):
             try:
@@ -1923,13 +1916,6 @@ def get_batch(
                 batch_429s += timings_dict.get("count_429", 0)
             except Exception:
                 pass
-        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
-            png_bytes = _render_preview_fallback_png(f, f.stored_path)
-            return Response(
-                content=png_bytes,
-                media_type="image/png",
-                headers={"Cache-Control": "private, max-age=3600"},
-            )
 
         clean_err = f.error
         if clean_err:
@@ -3773,13 +3759,6 @@ def _render_preview_fallback_png(f: FileModel, stored_path: Optional[str]) -> by
                     raw_txt = "\n".join(str(v) for v in parsed.values() if v)
             except Exception:
                 pass
-        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
-            png_bytes = _render_preview_fallback_png(f, f.stored_path)
-            return Response(
-                content=png_bytes,
-                media_type="image/png",
-                headers={"Cache-Control": "private, max-age=3600"},
-            )
         if not raw_txt and stored_path and os.path.exists(stored_path):
             try:
                 if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log"):
@@ -3801,13 +3780,6 @@ def _render_preview_fallback_png(f: FileModel, stored_path: Optional[str]) -> by
                     raw_txt = "\n".join(rows_txt)
             except Exception:
                 pass
-        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
-            png_bytes = _render_preview_fallback_png(f, f.stored_path)
-            return Response(
-                content=png_bytes,
-                media_type="image/png",
-                headers={"Cache-Control": "private, max-age=3600"},
-            )
 
         if raw_txt.strip():
             import textwrap
@@ -3879,6 +3851,7 @@ def get_file_page_image(
                 )
             except Exception:
                 pass
+
         if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
             png_bytes = _render_preview_fallback_png(f, f.stored_path)
             return Response(
@@ -3899,13 +3872,6 @@ def get_file_page_image(
                     return Response(content=raw_buf.tobytes(), media_type="image/png")
             except Exception:
                 pass
-        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
-            png_bytes = _render_preview_fallback_png(f, f.stored_path)
-            return Response(
-                content=png_bytes,
-                media_type="image/png",
-                headers={"Cache-Control": "private, max-age=3600"},
-            )
 
     # Cleaned preview (default): serve from Postgres preview_data
     if page_num == 1 and f.preview_data:
@@ -3994,13 +3960,6 @@ def delete_batch(
                 os.remove(spath)
             except Exception:
                 pass
-        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
-            png_bytes = _render_preview_fallback_png(f, f.stored_path)
-            return Response(
-                content=png_bytes,
-                media_type="image/png",
-                headers={"Cache-Control": "private, max-age=3600"},
-            )
 
     if file_ids:
         db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).delete(synchronize_session=False)
@@ -4027,13 +3986,6 @@ def clear_all_batches(
                 os.remove(spath)
             except Exception:
                 pass
-        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
-            png_bytes = _render_preview_fallback_png(f, f.stored_path)
-            return Response(
-                content=png_bytes,
-                media_type="image/png",
-                headers={"Cache-Control": "private, max-age=3600"},
-            )
 
     if file_ids:
         db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).delete(synchronize_session=False)
