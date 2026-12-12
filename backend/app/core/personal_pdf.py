@@ -33,6 +33,8 @@ def validate_send_inputs(email_addr: str, password: str) -> Tuple[str, Optional[
         return "", "Password is required."
     if len(password) < 8:
         return "", "Password must be at least 8 characters."
+    if len(password) > 40:
+        return "", "Password must be at most 40 characters."
     return em, None
 
 
@@ -135,7 +137,7 @@ def build_encrypted_personal_pdf(
         out_buf,
         encryption=fitz.PDF_ENCRYPT_AES_256,
         user_pw=password,
-        owner_pw=secrets.token_urlsafe(32),
+        owner_pw=secrets.token_urlsafe(24),
         permissions=perms,
     )
     doc.close()
