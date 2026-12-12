@@ -2171,8 +2171,9 @@ def list_batch_history(
 
 
 from collections import defaultdict as _dd_send, deque as _dq_send
-_SEND_RATE_WINDOW = 300.0
-_SEND_RATE_MAX = 5
+_SEND_RATE_WINDOW = float(os.getenv("SEND_RATE_LIMIT_WINDOW_SEC", "300") or "300")
+_SEND_RATE_USER_MAX = int(os.getenv("SEND_RATE_LIMIT_USER_MAX", "10") or "10")
+_SEND_RATE_ADDR_MAX = int(os.getenv("SEND_RATE_LIMIT_ADDR_MAX", "5") or "5")
 _send_user_hits: Dict[str, Any] = _dd_send(_dq_send)
 _send_addr_hits: Dict[str, Any] = _dd_send(_dq_send)
 
@@ -2347,8 +2348,18 @@ def send_batch_personal_pdf(
     aq = _send_addr_hits[f"{user.id}:{clean_email.lower()}"]
     while aq and (now - aq[0]) > _SEND_RATE_WINDOW:
         aq.popleft()
-    if len(uq) >= _SEND_RATE_MAX or len(aq) >= _SEND_RATE_MAX:
-        raise HTTPException(status_code=429, detail="Too many send requests. Please wait a few minutes and try again.")
+    if len(uq) >= _SEND_RATE_USER_MAX:
+        wait_sec = max(1, int(_SEND_RATE_WINDOW - (now - uq[0])))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many send requests (limit: {_SEND_RATE_USER_MAX} per {int(_SEND_RATE_WINDOW // 60)} min). Please wait ~{wait_sec}s and try again.",
+        )
+    if len(aq) >= _SEND_RATE_ADDR_MAX:
+        wait_sec = max(1, int(_SEND_RATE_WINDOW - (now - aq[0])))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many send requests to this address (limit: {_SEND_RATE_ADDR_MAX} per {int(_SEND_RATE_WINDOW // 60)} min). Please wait ~{wait_sec}s and try again.",
+        )
 
     pd_data = get_batch_personal_details(batch_id=batch_id, user=user, db=db)
     personal_files = pd_data.get("files") or []
@@ -2372,9 +2383,6 @@ def send_batch_personal_pdf(
         incomplete_files_count=incomplete_files_count,
     )
 
-    uq.append(now)
-    aq.append(now)
-
     attach_name = f"personal_info_{batch.id[:8]}.pdf"
     msg_id = f"<{uuid.uuid4()}@ecm-project.duckdns.org>"
     smtp_err = send_encrypted_pdf_email(
@@ -2385,6 +2393,9 @@ def send_batch_personal_pdf(
         created_at_str=created_str,
         message_id=msg_id,
     )
+    if not smtp_err:
+        uq.append(now)
+        aq.append(now)
 
     delivery_status = "Failed" if smtp_err else "Accepted"
     audit = SendAuditModel(

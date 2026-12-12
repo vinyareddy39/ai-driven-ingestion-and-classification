@@ -53,9 +53,9 @@ COMMON_DOMAIN_TYPOS = {
     "protonmail.con": "protonmail.com",
 }
 
-_CHECK_RATE_WINDOW = 300.0
-_CHECK_USER_MAX = 20
-_CHECK_ADDR_MAX = 5
+_CHECK_RATE_WINDOW = float(os.getenv("EMAIL_CHECK_RATE_WINDOW_SEC", "300") or "300")
+_CHECK_USER_MAX = int(os.getenv("EMAIL_CHECK_USER_MAX", "30") or "30")
+_CHECK_ADDR_MAX = int(os.getenv("EMAIL_CHECK_ADDR_MAX", "10") or "10")
 _check_user_hits: Dict[str, deque] = defaultdict(deque)
 _check_addr_hits: Dict[str, deque] = defaultdict(deque)
 
@@ -142,7 +142,7 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
     Returns (status, reason) where status in {'deliverable', 'undeliverable', 'disposable', 'unknown'}.
     """
     if not api_key:
-        return "unknown", "Email verification service key is not configured (MX records verified)."
+        return "unknown", "Email domain can receive mail, but mailbox delivery could not be checked automatically."
 
     try:
         if provider == "abstract":
@@ -152,9 +152,9 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
                 timeout=6.0,
             )
             if resp.status_code in (402, 429):
-                return "unknown", "Verification service free limit reached."
+                return "unknown", "Mailbox check limit reached for now. You can still tick 'Send anyway'."
             if resp.status_code in (401, 403):
-                return "unknown", "Verification service API key was rejected."
+                return "unknown", "Mailbox check is temporarily unavailable. You can still tick 'Send anyway'."
             if resp.status_code >= 500:
                 return "unknown", "Verification service is temporarily unavailable."
             resp.raise_for_status()
@@ -168,7 +168,7 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
             if deliv == "DELIVERABLE" and not is_catchall:
                 return "deliverable", "Verified deliverable by Abstract API."
             if is_catchall:
-                return "unknown", "Domain accepts all mail (catch-all) and cannot confirm individual mailboxes."
+                return "unknown", "This domain accepts all emails, so individual mailboxes can't be confirmed."
             return "unknown", f"Address status is {deliv.lower() or 'unknown'}."
 
         if provider == "zerobounce":
@@ -178,9 +178,9 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
                 timeout=6.0,
             )
             if resp.status_code in (402, 429):
-                return "unknown", "Verification service free limit reached."
+                return "unknown", "Mailbox check limit reached for now. You can still tick 'Send anyway'."
             if resp.status_code in (401, 403):
-                return "unknown", "Verification service API key was rejected."
+                return "unknown", "Mailbox check is temporarily unavailable. You can still tick 'Send anyway'."
             resp.raise_for_status()
             data = resp.json()
             st = str(data.get("status") or "").lower()
