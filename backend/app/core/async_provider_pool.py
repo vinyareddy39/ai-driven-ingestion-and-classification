@@ -38,7 +38,7 @@ _groq_cooldown_until: float = 0.0
 
 
 def _get_concurrency() -> int:
-    return max(2, min(20, int(os.getenv("ASYNC_VISION_CONCURRENCY", "8") or 8)))
+    return max(2, min(20, int(os.getenv("ASYNC_VISION_CONCURRENCY", "5") or 5)))
 
 
 def _quick_tesseract_ocr(stored_path: str, page_nums: List[int]) -> str:
@@ -258,7 +258,8 @@ async def extract_single_pass_async(
         doc_prompt = _build_document_prompt({pnum: ""})
         ocr_text: Optional[str] = None
 
-        for wave in range(8):
+        max_waves = int(os.getenv("MAX_VISION_WAVES", "3") or "3")
+        for wave in range(max_waves):
             async with sem:
                 raw = await _call_gemini_json_async(doc_prompt, page_images)
             if raw is not None:
@@ -273,12 +274,12 @@ async def extract_single_pass_async(
                 if raw is not None:
                     return pnum, raw
 
-            # Wait outside semaphore for the shortest provider cooldown to expire before retrying
-            if wave < 7:
+            # Wait briefly outside semaphore before retrying
+            if wave < max_waves - 1:
                 now_m = time.monotonic()
                 gem_wait = max(0.0, min((_model_cooldown_until.get(m, 0.0) for m in ("gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.8-flash")), default=0.0) - now_m)
                 groq_wait = max(0.0, _groq_cooldown_until - now_m) if ocr_text else 999.0
-                sleep_s = max(4.0, min(max(min(gem_wait, groq_wait) + 0.5, 4.0), 12.0))
+                sleep_s = max(2.0, min(max(min(gem_wait, groq_wait) + 0.5, 2.0), 5.0))
                 await asyncio.sleep(sleep_s)
 
         # If both external APIs remain rate-limited after all waves, return local OCR key-value/PII fallback instead of failing
