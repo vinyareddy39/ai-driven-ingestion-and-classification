@@ -119,7 +119,7 @@ PLACEHOLDER_VALUES = {
     "---",
 }
 
-CATCH_ALL_LABELS = {"title", "heading", "item", "field", "text", "value"}
+CATCH_ALL_LABELS = {"title", "heading", "item", "field", "text", "value", "document type", "doc type", "document_type", "page number", "page"}
 
 NON_PERSONAL_LABEL_PATTERNS = re.compile(
     r"^(?:job\s*title|role|position|designation|employer|company(?:\s*name)?|"
@@ -160,7 +160,7 @@ Extract EVERY detail on EVERY page in ONE pass. Return strict JSON with keys "do
 EXTRACTION RULES:
 1. Extract every key detail on every page as ONE label + ONE value.
 2. Keep related line-item entries / transactions / repeated tabular rows TOGETHER in "tables" (each row = one object), NOT split into separate fields.
-3. Do NOT extract section headings as fields; use them only in "section".
+3. Do NOT extract section headings, document-type banners (e.g. 'Document Type'), or page numbers as fields; use section headings only in "section".
 4. Copy values EXACTLY and COMPLETELY as written (full phone numbers including brackets/country code like "(555) 010-2000", complete addresses with city/state/postcode).
 5. If a single field contains two distinct values (e.g. "Emergency Contact: Jane Doe, (555) 010-3000"), output separate clean items ("Emergency Contact Name": "Jane Doe", "Emergency Contact Phone": "(555) 010-3000").
 

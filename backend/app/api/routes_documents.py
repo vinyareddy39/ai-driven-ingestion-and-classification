@@ -486,10 +486,36 @@ async def _process_fast_vision_async(file_id: str) -> None:
             f.page_count = len(fast_pages)
             f.provider_name = "fast_external_vision_async"
             f.page_condition = "vision_fast_path"
+            check_reasons_list = []
+            try:
+                from app.core.config_loader import ConfigLoader
+                tax_keys = {str(k).lower() for k in (ConfigLoader.get_instance().taxonomy or {}).keys()}
+                tax_titles = {str(v.get("title", "")).lower() for v in (ConfigLoader.get_instance().taxonomy or {}).values() if isinstance(v, dict)}
+                known_types = tax_keys | tax_titles
+            except Exception:
+                known_types = set()
+
+            if (doc_type or "").strip().lower() in ("", "document", "unknown", "general document"):
+                check_reasons_list.append("Document type is uncertain")
+            elif known_types and (doc_type or "").strip().lower() not in known_types:
+                check_reasons_list.append(f"Document type '{doc_type}' is not in standard taxonomy")
+            if vis_res.get("failed_pages"):
+                check_reasons_list.append(f"Failed pages: {vis_res.get('failed_pages')}")
+
+            low_conf_fields = [
+                str(it.get("label") or "field")
+                for it in fields_list
+                if it.get("review") or float(it.get("confidence", 0.90) or 0.90) < 0.90
+            ]
+            if low_conf_fields:
+                check_reasons_list.append(f"Low confidence or flagged fields: {', '.join(low_conf_fields[:4])}")
+            if not fields_list:
+                check_reasons_list.append("No fields extracted")
+
             f.stage = "Done"
-            f.status = "Done"
+            f.status = "Done, check" if check_reasons_list else "Done"
             f.error = None
-            f.check_reasons = None
+            f.check_reasons = "; ".join(check_reasons_list) if check_reasons_list else None
             f.tables_data = json.dumps(tables_list) if tables_list else None
 
             new_fields = []
