@@ -2206,7 +2206,6 @@ export default function App() {
                       <th>Uploaded files</th>
                       <th>Status</th>
                       <th>Created</th>
-                      <th>Retention</th>
                       <th>Took</th>
                       <th>Actions</th>
                     </tr>
@@ -2249,45 +2248,47 @@ export default function App() {
                           <td>
                             {pb.done_count ?? 0}/{pb.file_count} done
                             {(pb.failed_count ?? 0) > 0 ? ` (${pb.failed_count} failed)` : ''}
-                          </td>
-                          <td>{formatIST(pb.created_at)}</td>
-                          <td>
-                            <div style={{ fontSize: '12px' }}>{pb.kept_label || 'Kept until you delete it'}</div>
-                            {pb.expiry_warning_days != null && (
+                            {pb.expires_at && (
                               <div style={{ marginTop: '4px', padding: '4px 6px', borderRadius: '4px', backgroundColor: 'rgba(245,158,11,0.16)', color: '#fbbf24', fontSize: '11px' }}>
-                                ⚠ Expires in ≤ {pb.expiry_warning_days}d!{' '}
-                                <button
-                                  type="button"
-                                  className="link"
-                                  style={{ fontSize: '11px', textDecoration: 'underline' }}
-                                  onClick={() => window.open(api.getDownloadUrl(pb.id), '_blank')}
-                                >
-                                  Export ZIP
-                                </button>
-                                {pb.allow_user_extend && (
+                                Expires on {formatIST(pb.expires_at)}
+                                {pb.expiry_warning_days != null && (
                                   <>
                                     {' · '}
                                     <button
                                       type="button"
                                       className="link"
                                       style={{ fontSize: '11px', textDecoration: 'underline' }}
-                                      onClick={async () => {
-                                        try {
-                                          await api.extendBatchRetention(pb.id);
-                                          await loadPastBatches();
-                                        } catch (e: any) {
-                                          alert(e?.message || 'Failed to extend');
-                                        }
-                                      }}
+                                      onClick={() => window.open(api.getDownloadUrl(pb.id), '_blank')}
                                     >
-                                      Extend
+                                      Export ZIP
                                     </button>
+                                    {pb.allow_user_extend && (
+                                      <>
+                                        {' · '}
+                                        <button
+                                          type="button"
+                                          className="link"
+                                          style={{ fontSize: '11px', textDecoration: 'underline' }}
+                                          onClick={async () => {
+                                            try {
+                                              await api.extendBatchRetention(pb.id);
+                                              await loadPastBatches();
+                                            } catch (e: any) {
+                                              alert(e?.message || 'Failed to extend');
+                                            }
+                                          }}
+                                        >
+                                          Extend
+                                        </button>
+                                      </>
+                                    )}
                                   </>
                                 )}
                               </div>
                             )}
                           </td>
-                          <td style={{ fontWeight: 600 }}>{pb.duration_sec != null ? formatDuration(pb.duration_sec) : '—'}</td>
+                          <td style={{ whiteSpace: 'nowrap' }}>{formatIST(pb.created_at)}</td>
+                          <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{pb.duration_sec != null ? formatDuration(pb.duration_sec) : '—'}</td>
                           <td style={{ whiteSpace: 'nowrap', verticalAlign: 'middle' }}>
                             <div style={{ display: 'inline-flex', gap: '12px', alignItems: 'center' }}>
                               <button
@@ -2897,9 +2898,11 @@ export default function App() {
             <div className="toolbar">
               <div>
                 <h1 style={{ margin: 0 }}>Results</h1>
-                <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '2px' }}>
-                  {(batch as any).kept_label || 'Kept until you delete it'}
-                </div>
+                {(batch as any).expires_at && (
+                  <div style={{ fontSize: '12px', color: '#fbbf24', marginTop: '2px' }}>
+                    Expires on {formatIST((batch as any).expires_at)}
+                  </div>
+                )}
               </div>
               <span className="sp"></span>
               {(() => {
