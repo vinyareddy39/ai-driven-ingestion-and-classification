@@ -3782,11 +3782,15 @@ def _render_preview_fallback_png(f: FileModel, stored_path: Optional[str]) -> by
                 pass
 
         if raw_txt.strip():
+            import textwrap
             lines.append(f"Document: {f.original_name}")
             lines.append("-" * 60)
             for raw_line in raw_txt.splitlines():
-                wrapped = raw_line[:95]
-                lines.append(wrapped)
+                wrapped_parts = textwrap.wrap(raw_line, width=90) or [""]
+                for wpart in wrapped_parts:
+                    lines.append(wpart)
+                    if len(lines) >= 48:
+                        break
                 if len(lines) >= 48:
                     break
         else:
@@ -3798,14 +3802,17 @@ def _render_preview_fallback_png(f: FileModel, stored_path: Optional[str]) -> by
                 f"Note: {f.error or f.check_reasons or 'Could not render page image.'}",
             ]
 
-    height = max(420, min(1200, 80 + len(lines) * 22))
+    height = max(420, min(1400, 80 + len(lines) * 24))
     img = Image.new("RGB", (900, height), (255, 255, 255))
     draw = ImageDraw.Draw(img)
-    font = ImageFont.load_default()
+    try:
+        font = ImageFont.load_default(size=15)
+    except TypeError:
+        font = ImageFont.load_default()
     y = 32
     for ln in lines:
         draw.text((32, y), ln, fill=(15, 23, 42), font=font)
-        y += 22
+        y += 24
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
@@ -3902,6 +3909,13 @@ def get_file_page_image(
                             media_type="image/jpeg",
                             headers={"Cache-Control": "private, max-age=3600"},
                         )
+            if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
+                png_bytes = _render_preview_fallback_png(f, f.stored_path)
+                return Response(
+                    content=png_bytes,
+                    media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=3600"},
+                )
             png_bytes = render_page_to_png_bytes(f.stored_path, page_num=page_num, dpi=150)
             return Response(
                 content=png_bytes,
