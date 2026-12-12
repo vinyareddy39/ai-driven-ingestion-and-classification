@@ -141,7 +141,7 @@ async def _call_gemini_json_async(
             models.append(m)
 
     parts: List[Dict[str, Any]] = [{"text": SINGLE_PASS_SYSTEM_PROMPT + "\n\n" + doc_prompt}]
-    for _pnum, mime, b64 in page_images[:4]:
+    for _pnum, mime, b64 in (page_images or [])[:4]:
         parts.append({"inline_data": {"mime_type": mime, "data": b64}})
 
     now = time.monotonic()
@@ -207,7 +207,7 @@ async def _call_groq_json_async(
 
     if page_images:
         user_content: Any = [{"type": "text", "text": doc_prompt}]
-        for _pnum, mime, b64 in page_images[:4]:
+        for _pnum, mime, b64 in (page_images or [])[:4]:
             user_content.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
     else:
         user_content = doc_prompt
@@ -373,7 +373,7 @@ async def extract_digital_text_async(
         if raw is not None:
             break
         async with sem:
-            raw = await _call_gemini_json_async(doc_prompt, None)
+            raw = await _call_gemini_json_async(doc_prompt, [])
         if raw is not None:
             break
         if wave == 0:
