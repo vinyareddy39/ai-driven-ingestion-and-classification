@@ -253,6 +253,29 @@ export const api = {
     return data;
   },
 
+  async googleLogin(credential: string, nonce: string) {
+    const res = await fetch(`${API_BASE}/auth/google`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credential, nonce }),
+    });
+    const data = await parseJsonSafe(res, 'Google sign-in failed');
+    if (!res.ok) throw new Error(data.detail || 'Google sign-in failed');
+    if (data.token) localStorage.setItem('token', data.token);
+    return data;
+  },
+
+  async linkGoogleAccount(current_password: string, credential: string, nonce: string) {
+    const res = await fetch(`${API_BASE}/auth/link-google`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ current_password, credential, nonce }),
+    });
+    const data = await parseJsonSafe(res, 'Failed to link Google account');
+    if (!res.ok) throw new Error(data.detail || 'Failed to link Google account');
+    return data;
+  },
+
   async login(email: string, pw: string) {
     const res = await fetch(`${API_BASE}/login`, {
       method: 'POST',
@@ -752,15 +775,66 @@ export const api = {
     return await parseJsonSafe(res, 'Failed to split category');
   },
 
+  async verifyRecipientEmail(
+    email: string,
+    forceRecheck: boolean = false
+  ): Promise<{
+    email: string;
+    status: 'deliverable' | 'undeliverable' | 'no_mx' | 'disposable' | 'unknown' | 'hard_bounced';
+    message: string;
+    reason: string;
+    suggestion?: string | null;
+    can_send: boolean;
+    requires_send_anyway: boolean;
+    provider: string;
+    cached?: boolean;
+  }> {
+    const res = await fetch(`${API_BASE}/email/verify`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, force_recheck: forceRecheck }),
+    });
+    const data = await parseJsonSafe(res, 'Failed to verify email address');
+    if (!res.ok) throw new Error(data.detail || 'Failed to verify email address');
+    return data;
+  },
+
+  async sendRecipientConfirmCode(batchId: string, email: string): Promise<{ ok: boolean; recipient: string; expires_in_minutes: number }> {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/send-confirm-code`, {
+      method: 'POST',
+      headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email }),
+    });
+    const data = await parseJsonSafe(res, 'Failed to send confirmation code');
+    if (!res.ok) throw new Error(data.detail || 'Failed to send confirmation code');
+    return data;
+  },
+
   async sendBatchPersonalPdf(
     batchId: string,
     email: string,
-    password: string
-  ): Promise<{ ok: boolean; recipient: string; item_count: number; pdf_size_bytes: number; sent_at: string; audit_id: string }> {
+    password: string,
+    opts?: { send_anyway?: boolean; require_confirm?: boolean; confirm_code?: string }
+  ): Promise<{
+    ok: boolean;
+    recipient: string;
+    item_count: number;
+    pdf_size_bytes: number;
+    sent_at: string;
+    audit_id: string;
+    delivery_status: string;
+    incomplete_files_count: number;
+  }> {
     const res = await fetch(`${API_BASE}/batches/${batchId}/send-personal-pdf`, {
       method: 'POST',
       headers: { ...getAuthHeader(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({
+        email,
+        password,
+        send_anyway: Boolean(opts?.send_anyway),
+        require_confirm: Boolean(opts?.require_confirm),
+        confirm_code: opts?.confirm_code || undefined,
+      }),
     });
     const data = await parseJsonSafe(res, 'Failed to send personal information PDF');
     if (!res.ok) throw new Error(data.detail || 'Failed to send personal information PDF');

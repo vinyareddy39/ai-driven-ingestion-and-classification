@@ -22,13 +22,14 @@ import uuid
 import zipfile
 import asyncio
 import hashlib
+import hmac
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("routes_documents")
 
 import openpyxl
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import or_
@@ -39,6 +40,9 @@ from app.core.jwt_auth import get_current_user, get_optional_user
 from app.models.db import (
     BatchModel,
     SendAuditModel,
+    EmailVerificationModel,
+    EmailWebhookEventModel,
+    RecipientConfirmCodeModel,
     CorrectionModel,
     FieldModel,
     FileModel,
@@ -2048,18 +2052,29 @@ def list_batches(
         if orig_name:
             names_map.setdefault(bid, []).append(orig_name)
 
-    last_sent_map: Dict[str, Tuple[str, str]] = {}
+    last_sent_map: Dict[str, Tuple[str, str, str, Optional[str], Optional[str]]] = {}
     try:
         audit_rows = (
-            db.query(SendAuditModel.batch_id, SendAuditModel.recipient_email, SendAuditModel.created_at)
+            db.query(
+                SendAuditModel.batch_id,
+                SendAuditModel.recipient_email,
+                SendAuditModel.created_at,
+                SendAuditModel.delivery_status,
+                SendAuditModel.delivery_detail,
+                SendAuditModel.delivered_at,
+            )
             .filter(SendAuditModel.batch_id.in_(batch_ids), SendAuditModel.status == "success")
             .order_by(SendAuditModel.created_at.desc())
             .all()
         )
-        for bid, rec_em, sat in audit_rows:
+        for bid, rec_em, sat, d_stat, d_det, d_at in audit_rows:
             if bid not in last_sent_map and sat is not None:
                 sat_dt = sat if sat.tzinfo else sat.replace(tzinfo=timezone.utc)
-                last_sent_map[bid] = (rec_em, sat_dt.isoformat())
+                dat_iso = None
+                if d_at is not None:
+                    dat_dt = d_at if d_at.tzinfo else d_at.replace(tzinfo=timezone.utc)
+                    dat_iso = dat_dt.isoformat()
+                last_sent_map[bid] = (rec_em, sat_dt.isoformat(), d_stat or "Accepted", d_det, dat_iso)
     except Exception:
         pass
 
@@ -2075,7 +2090,9 @@ def list_batches(
             if b.created_at is not None:
                 crt_dt = b.created_at if b.created_at.tzinfo else b.created_at.replace(tzinfo=timezone.utc)
                 duration_sec = round(max(0.0, (fin_dt - crt_dt).total_seconds()), 1)
-        last_to, last_at = last_sent_map.get(b.id, (None, None))
+        last_to, last_at, last_status, last_detail, last_deliv_at = last_sent_map.get(
+            b.id, (None, None, None, None, None)
+        )
         result.append({
             "id": b.id,
             "name": b.name,
@@ -2085,9 +2102,13 @@ def list_batches(
             "file_count": total,
             "done_count": done,
             "failed_count": failed,
+            "incomplete_files_count": max(0, total - done),
             "file_names": fnames,
             "last_sent_to": last_to,
             "last_sent_at": last_at,
+            "last_sent_status": last_status,
+            "last_sent_detail": last_detail,
+            "last_delivered_at": last_deliv_at,
         })
     return result
 
@@ -2099,9 +2120,98 @@ _send_user_hits: Dict[str, Any] = _dd_send(_dq_send)
 _send_addr_hits: Dict[str, Any] = _dd_send(_dq_send)
 
 
+class VerifyEmailRequest(BaseModel):
+    email: str
+    force_recheck: bool = False
+
+
+class SendConfirmCodeRequest(BaseModel):
+    email: str
+
+
 class SendPersonalPdfRequest(BaseModel):
     email: str
     password: str
+    send_anyway: bool = False
+    require_confirm: bool = False
+    confirm_code: Optional[str] = None
+
+
+@router.post("/email/verify")
+def verify_recipient_email(
+    payload: VerifyEmailRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Check whether a recipient email address exists using local checks + provider-neutral API."""
+    from app.core.email_verify import check_recipient_email
+
+    res, err = check_recipient_email(
+        payload.email,
+        user_id=user.id,
+        db=db,
+        force_recheck=payload.force_recheck,
+        apply_rate_limit=True,
+    )
+    if err:
+        code = 429 if "Too many" in err else 400
+        raise HTTPException(status_code=code, detail=err)
+    return res
+
+
+@router.post("/batches/{batch_id}/send-confirm-code")
+def send_recipient_confirmation_code(
+    batch_id: str,
+    payload: SendConfirmCodeRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Optional 6-digit recipient confirmation code (single use, 10-min expiry, max 5 tries, stored hashed)."""
+    import secrets
+    from datetime import timedelta
+    from app.core.email_verify import check_recipient_email
+    from app.core.personal_pdf import send_confirm_code_email
+
+    batch = db.query(BatchModel).filter(BatchModel.id == batch_id, BatchModel.user_id == user.id).first()
+    if not batch:
+        raise HTTPException(status_code=404, detail="Batch not found")
+
+    res, err = check_recipient_email(payload.email, user_id=user.id, db=db, apply_rate_limit=True)
+    if err:
+        raise HTTPException(status_code=429 if "Too many" in err else 400, detail=err)
+    if not res or not res.get("can_send"):
+        raise HTTPException(status_code=400, detail=res.get("message") if res else "Invalid recipient email.")
+
+    clean_email = res["email"]
+    now_utc = datetime.now(timezone.utc)
+    recent_count = (
+        db.query(RecipientConfirmCodeModel)
+        .filter(
+            RecipientConfirmCodeModel.user_id == user.id,
+            RecipientConfirmCodeModel.recipient_email == clean_email,
+            RecipientConfirmCodeModel.created_at >= now_utc - timedelta(minutes=5),
+        )
+        .count()
+    )
+    if recent_count >= 3:
+        raise HTTPException(status_code=429, detail="Too many confirmation code requests. Please wait a few minutes.")
+
+    raw_code = f"{secrets.randbelow(1000000):06d}"
+    code_hash = hashlib.sha256(raw_code.encode("utf-8")).hexdigest()
+    rec = RecipientConfirmCodeModel(
+        batch_id=batch.id,
+        user_id=user.id,
+        recipient_email=clean_email,
+        code_hash=code_hash,
+        expires_at=now_utc + timedelta(minutes=10),
+    )
+    db.add(rec)
+    safe_commit(db)
+
+    mail_err = send_confirm_code_email(clean_email, raw_code, batch.name)
+    if mail_err:
+        raise HTTPException(status_code=502, detail=mail_err)
+    return {"ok": True, "recipient": clean_email, "expires_in_minutes": 10}
 
 
 @router.post("/batches/{batch_id}/send-personal-pdf")
@@ -2112,6 +2222,7 @@ def send_batch_personal_pdf(
     db: Session = Depends(get_db),
 ):
     """Build an in-memory AES-256 encrypted Personal Information PDF and email it via SMTP."""
+    from app.core.email_verify import check_recipient_email
     from app.core.personal_pdf import (
         validate_send_inputs,
         build_encrypted_personal_pdf,
@@ -2125,6 +2236,52 @@ def send_batch_personal_pdf(
     clean_email, val_err = validate_send_inputs(payload.email, payload.password)
     if val_err:
         raise HTTPException(status_code=400, detail=val_err)
+
+    # Server-side re-verification so clients cannot bypass the email existence check
+    ver_res, ver_err = check_recipient_email(clean_email, user_id=user.id, db=db, apply_rate_limit=False)
+    if ver_err:
+        raise HTTPException(status_code=400, detail=ver_err)
+    if ver_res and not ver_res.get("can_send"):
+        raise HTTPException(status_code=400, detail=f"{ver_res.get('message')} ({ver_res.get('reason')})")
+    if ver_res and ver_res.get("requires_send_anyway") and not payload.send_anyway:
+        raise HTTPException(
+            status_code=400,
+            detail="Address could not be confirmed. Tick 'Send anyway' to proceed.",
+        )
+    clean_email = ver_res["email"] if ver_res else clean_email
+
+    # Optional recipient confirmation (6-digit code)
+    require_confirm_env = os.getenv("REQUIRE_RECIPIENT_CONFIRM", "false").strip().lower() == "true"
+    if payload.require_confirm or require_confirm_env:
+        code_in = (payload.confirm_code or "").strip()
+        if not code_in:
+            raise HTTPException(status_code=400, detail="Recipient 6-digit confirmation code is required.")
+        now_utc = datetime.now(timezone.utc)
+        rec = (
+            db.query(RecipientConfirmCodeModel)
+            .filter(
+                RecipientConfirmCodeModel.batch_id == batch.id,
+                RecipientConfirmCodeModel.user_id == user.id,
+                RecipientConfirmCodeModel.recipient_email == clean_email,
+                RecipientConfirmCodeModel.used == False,
+            )
+            .order_by(RecipientConfirmCodeModel.created_at.desc())
+            .first()
+        )
+        if not rec:
+            raise HTTPException(status_code=400, detail="No active confirmation code found. Send a new code first.")
+        exp_dt = rec.expires_at if rec.expires_at.tzinfo else rec.expires_at.replace(tzinfo=timezone.utc)
+        if now_utc > exp_dt:
+            raise HTTPException(status_code=400, detail="Confirmation code has expired. Request a new code.")
+        if rec.attempts >= 5:
+            raise HTTPException(status_code=400, detail="Maximum confirmation attempts exceeded. Request a new code.")
+        in_hash = hashlib.sha256(code_in.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(rec.code_hash, in_hash):
+            rec.attempts += 1
+            safe_commit(db)
+            raise HTTPException(status_code=400, detail="Incorrect confirmation code.")
+        rec.used = True
+        safe_commit(db)
 
     now = time.monotonic()
     uq = _send_user_hits[user.id]
@@ -2142,6 +2299,12 @@ def send_batch_personal_pdf(
     if total_items == 0:
         raise HTTPException(status_code=400, detail="This batch has no personal information to send.")
 
+    incomplete_files_count = (
+        db.query(FileModel)
+        .filter(FileModel.batch_id == batch.id, FileModel.stage != "Done")
+        .count()
+    )
+
     created_str = batch.created_at.strftime("%Y-%m-%d %H:%M UTC") if batch.created_at else datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     pdf_bytes, item_count = build_encrypted_personal_pdf(
         batch_name=batch.name,
@@ -2149,20 +2312,24 @@ def send_batch_personal_pdf(
         total_files=len(personal_files),
         personal_files=personal_files,
         password=payload.password,
+        incomplete_files_count=incomplete_files_count,
     )
 
     uq.append(now)
     aq.append(now)
 
     attach_name = f"personal_info_{batch.id[:8]}.pdf"
+    msg_id = f"<{uuid.uuid4()}@ecm-project.duckdns.org>"
     smtp_err = send_encrypted_pdf_email(
         recipient_email=clean_email,
         pdf_bytes=pdf_bytes,
         attachment_name=attach_name,
         batch_name=batch.name,
         created_at_str=created_str,
+        message_id=msg_id,
     )
 
+    delivery_status = "Failed" if smtp_err else "Accepted"
     audit = SendAuditModel(
         batch_id=batch.id,
         user_id=user.id,
@@ -2170,6 +2337,9 @@ def send_batch_personal_pdf(
         recipient_email=clean_email,
         item_count=item_count,
         status="failed" if smtp_err else "success",
+        delivery_status=delivery_status,
+        delivery_detail=smtp_err or "Accepted by mail server",
+        message_id=msg_id,
         error_message=smtp_err,
     )
     db.add(audit)
@@ -2186,7 +2356,86 @@ def send_batch_personal_pdf(
         "pdf_size_bytes": len(pdf_bytes),
         "sent_at": sent_at_iso,
         "audit_id": audit.id,
+        "delivery_status": delivery_status,
+        "message_id": msg_id,
+        "incomplete_files_count": incomplete_files_count,
     }
+
+
+@router.post("/webhooks/email-status")
+async def email_delivery_status_webhook(
+    request: Request,
+    x_webhook_signature: Optional[str] = Header(None),
+    x_webhook_timestamp: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """Signed webhook for real delivery/bounce/block/spam status updates."""
+    from app.core.email_verify import mark_address_hard_bounced, verify_webhook_signature
+
+    raw_body = await request.body()
+    ok, sig_err = verify_webhook_signature(raw_body, x_webhook_signature, x_webhook_timestamp)
+    if not ok:
+        raise HTTPException(status_code=401, detail=sig_err)
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+
+    event_id = str(payload.get("event_id") or "").strip()
+    event_raw = str(payload.get("event") or "").strip().lower()
+    message_id = str(payload.get("message_id") or "").strip()
+    recipient = str(payload.get("recipient") or "").strip().lower()
+    reason = str(payload.get("reason") or "").strip()
+
+    if not event_id or not event_raw:
+        raise HTTPException(status_code=400, detail="Missing event_id or event")
+
+    if db.query(EmailWebhookEventModel).filter(EmailWebhookEventModel.event_id == event_id).first():
+        return {"ok": True, "duplicate": True}
+
+    status_map = {
+        "accepted": "Accepted",
+        "delivered": "Delivered",
+        "soft_bounce": "Soft bounce",
+        "hard_bounce": "Hard bounce",
+        "blocked": "Blocked",
+        "spam_complaint": "Spam complaint",
+    }
+    norm_status = status_map.get(event_raw)
+    if not norm_status:
+        raise HTTPException(status_code=400, detail=f"Unsupported event '{event_raw}'")
+
+    db.add(
+        EmailWebhookEventModel(
+            event_id=event_id,
+            message_id=message_id or None,
+            event_type=norm_status,
+            recipient_email=recipient or None,
+        )
+    )
+
+    audit = None
+    if message_id:
+        audit = db.query(SendAuditModel).filter(SendAuditModel.message_id == message_id).first()
+    if not audit and recipient:
+        audit = (
+            db.query(SendAuditModel)
+            .filter(SendAuditModel.recipient_email == recipient)
+            .order_by(SendAuditModel.created_at.desc())
+            .first()
+        )
+    if audit:
+        audit.delivery_status = norm_status
+        audit.delivery_detail = reason or norm_status
+        if norm_status == "Delivered":
+            audit.delivered_at = datetime.now(timezone.utc)
+
+    if norm_status == "Hard bounce" and recipient:
+        mark_address_hard_bounced(db, recipient, reason or "Hard bounce: address not found")
+
+    safe_commit(db)
+    return {"ok": True, "delivery_status": norm_status}
 
 
 @router.get("/batches/{batch_id}/send-audits")
@@ -3470,10 +3719,15 @@ def get_workers_health(db: Session = Depends(get_db)):
         mem_snap = get_memory_snapshot()
     except Exception:
         pass
+    from app.core.email_verify import get_configured_provider_name
+    email_verify_provider = get_configured_provider_name()
     return {
         "status": "healthy" if pipeline_ok else "degraded",
         "external_ai_enabled": external_ai_enabled,
         "external_ai_warning": "WARNING: External AI is enabled. Document content, extracted text and images may be transmitted to third-party APIs (Google Gemini, Groq, Anthropic)." if external_ai_enabled else None,
+        "email_verify_provider": email_verify_provider,
+        "email_verify_privacy_note": f"Recipient email checks send only the email address to {email_verify_provider} (never document content or personal data).",
+        "google_client_id": os.getenv("GOOGLE_CLIENT_ID", "").strip() or None,
         "workers": {
             "status": "running",
             "mode": getattr(settings, "WORKER_MODE", "inprocess"),

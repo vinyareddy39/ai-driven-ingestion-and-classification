@@ -109,9 +109,12 @@ class UserModel(Base):
 
     id = Column(String(36), primary_key=True, default=gen_uuid)
     name = Column(String(255), nullable=True)
-    email = Column(String(255), unique=True, nullable=False, index=True)
+    email = Column(String(255), nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     role = Column(String(32), default="uploader", nullable=False)
+    google_sub = Column(String(255), unique=True, nullable=True, index=True)
+    auth_provider = Column(String(32), default="password", nullable=False)
+    email_verified = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     disabled = Column(Boolean, default=False)
 
@@ -142,8 +145,51 @@ class SendAuditModel(Base):
     recipient_email = Column(String(255), nullable=False, index=True)
     item_count = Column(Integer, default=0)
     status = Column(String(32), nullable=False)
+    delivery_status = Column(String(32), default="Sending", nullable=False)
+    delivery_detail = Column(Text, nullable=True)
+    message_id = Column(String(255), nullable=True, index=True)
+    delivered_at = Column(DateTime(timezone=True), nullable=True)
     error_message = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class EmailVerificationModel(Base):
+    """24-hour cache + hard-bounce tracking per normalized email address."""
+    __tablename__ = "email_verifications"
+
+    email = Column(String(255), primary_key=True)
+    status = Column(String(32), nullable=False)  # deliverable, undeliverable, no_mx, disposable, unknown, hard_bounced
+    reason = Column(Text, nullable=True)
+    suggestion = Column(String(255), nullable=True)
+    provider = Column(String(64), nullable=True)
+    hard_bounced = Column(Boolean, default=False, nullable=False)
+    checked_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class EmailWebhookEventModel(Base):
+    """Deduplication log for signed mail delivery webhook events."""
+    __tablename__ = "email_webhook_events"
+
+    event_id = Column(String(255), primary_key=True)
+    message_id = Column(String(255), nullable=True, index=True)
+    event_type = Column(String(64), nullable=False)
+    recipient_email = Column(String(255), nullable=True)
+    received_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class RecipientConfirmCodeModel(Base):
+    """Optional single-use 6-digit recipient confirmation code (stored hashed)."""
+    __tablename__ = "recipient_confirm_codes"
+
+    id = Column(String(36), primary_key=True, default=gen_uuid)
+    batch_id = Column(String(36), ForeignKey("batches.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    recipient_email = Column(String(255), nullable=False, index=True)
+    code_hash = Column(String(128), nullable=False)
+    attempts = Column(Integer, default=0, nullable=False)
+    used = Column(Boolean, default=False, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class FileModel(Base):
@@ -538,11 +584,36 @@ def init_db(db_url: str = None):
             with _engine.connect() as conn:
                 user_cols_to_add = [
                     ("role", "VARCHAR(32) DEFAULT 'uploader'"),
-                    ("disabled", "BOOLEAN DEFAULT 0"),
+                    ("disabled", "BOOLEAN DEFAULT FALSE"),
+                    ("google_sub", "VARCHAR(255)"),
+                    ("auth_provider", "VARCHAR(32) DEFAULT 'password'"),
+                    ("email_verified", "BOOLEAN DEFAULT FALSE"),
                 ]
                 for col_name, col_type in user_cols_to_add:
                     if col_name not in existing_user_cols:
                         conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_type}"))
+                try:
+                    conn.execute(text("ALTER TABLE users DROP CONSTRAINT IF EXISTS users_email_key"))
+                except Exception:
+                    pass
+                conn.commit()
+
+        if "send_audits" in insp.get_table_names():
+            existing_sa_cols = [c["name"] for c in insp.get_columns("send_audits")]
+            with _engine.connect() as conn:
+                sa_cols_to_add = [
+                    ("delivery_status", "VARCHAR(32) DEFAULT 'Accepted'"),
+                    ("delivery_detail", "TEXT"),
+                    ("message_id", "VARCHAR(255)"),
+                    ("delivered_at", "TIMESTAMP WITH TIME ZONE"),
+                ]
+                for col_name, col_type in sa_cols_to_add:
+                    if col_name not in existing_sa_cols:
+                        try:
+                            conn.execute(text(f"ALTER TABLE send_audits ADD COLUMN {col_name} {col_type}"))
+                        except Exception:
+                            if "TIMESTAMP" in col_type:
+                                conn.execute(text(f"ALTER TABLE send_audits ADD COLUMN {col_name} DATETIME"))
                 conn.commit()
 
         if "fields" in insp.get_table_names():

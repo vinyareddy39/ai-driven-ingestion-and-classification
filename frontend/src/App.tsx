@@ -139,13 +139,29 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [openingBatchId, setOpeningBatchId] = useState<string | null>(null);
   const [deletingBatchId, setDeletingBatchId] = useState<string | null>(null);
-  const [sendBatchTarget, setSendBatchTarget] = useState<{ id: string; name: string } | null>(null);
+  const [sendBatchTarget, setSendBatchTarget] = useState<{ id: string; name: string; incompleteCount?: number } | null>(null);
   const [sendEmail, setSendEmail] = useState('');
   const [sendPassword, setSendPassword] = useState('');
   const [sendShowPassword, setSendShowPassword] = useState(false);
   const [sendBusy, setSendBusy] = useState(false);
   const [sendError, setSendError] = useState('');
   const [sendSuccess, setSendSuccess] = useState('');
+  const [emailVerifyState, setEmailVerifyState] = useState<{
+    checking: boolean;
+    checkedEmail?: string;
+    status?: string;
+    message?: string;
+    reason?: string;
+    suggestion?: string | null;
+    can_send?: boolean;
+    requires_send_anyway?: boolean;
+    provider?: string;
+  } | null>(null);
+  const [sendAnyway, setSendAnyway] = useState(false);
+  const [sendRequireConfirm, setSendRequireConfirm] = useState(false);
+  const [sendConfirmCodeSent, setSendConfirmCodeSent] = useState(false);
+  const [sendConfirmCode, setSendConfirmCode] = useState('');
+  const [sendConfirmBusy, setSendConfirmBusy] = useState(false);
 
   // View / Edit Screen
   const [activeFileIndex, setActiveFileIndex] = useState(0);
@@ -167,6 +183,18 @@ export default function App() {
   const [showMoreDetails, setShowMoreDetails] = useState(false);
   const [workerStatus, setWorkerStatus] = useState<string>('Ready');
   const [externalAiWarning, setExternalAiWarning] = useState<string | null>(null);
+  const [googleClientId, setGoogleClientId] = useState<string>(
+    ((import.meta as any).env?.VITE_GOOGLE_CLIENT_ID || '').trim()
+  );
+  const [googleBlockedNote, setGoogleBlockedNote] = useState('');
+  const googleBtnRef = useRef<HTMLDivElement | null>(null);
+  const googleNonceRef = useRef<string>('');
+  const [linkGoogleOpen, setLinkGoogleOpen] = useState(false);
+  const [linkGooglePassword, setLinkGooglePassword] = useState('');
+  const [linkGoogleError, setLinkGoogleError] = useState('');
+  const [linkGoogleSuccess, setLinkGoogleSuccess] = useState('');
+  const linkGoogleBtnRef = useRef<HTMLDivElement | null>(null);
+  const linkGoogleNonceRef = useRef<string>('');
   const [isWakingUp, setIsWakingUp] = useState(false);
   const [wakingElapsed, setWakingElapsed] = useState(0);
   const [isExportingAccount, setIsExportingAccount] = useState(false);
@@ -394,6 +422,9 @@ export default function App() {
       api.getWorkerHealth().then((h: any) => {
         if (isMounted) {
           setWorkerStatus(h.status === 'healthy' ? 'Ready' : 'Degraded');
+          if (h.google_client_id && !googleClientId) {
+            setGoogleClientId(String(h.google_client_id).trim());
+          }
           if (h.external_ai_warning) {
             setExternalAiWarning(h.external_ai_warning);
           } else {
@@ -514,6 +545,109 @@ export default function App() {
     };
   }, [view, currentBatchId]);
 
+  useEffect(() => {
+    if (view !== 'auth' || authMode !== 'in' || !googleClientId) return;
+    let cancelled = false;
+    const arr = new Uint8Array(16);
+    window.crypto.getRandomValues(arr);
+    const nonce = Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+    googleNonceRef.current = nonce;
+
+    const initGis = () => {
+      if (cancelled) return;
+      const gis = (window as any).google?.accounts?.id;
+      if (!gis || !googleBtnRef.current) return false;
+      setGoogleBlockedNote('');
+      gis.initialize({
+        client_id: googleClientId,
+        nonce,
+        auto_select: false,
+        callback: async (resp: any) => {
+          if (!resp?.credential) {
+            setAuthError('Google sign-in was cancelled.');
+            return;
+          }
+          setAuthError('');
+          try {
+            const data = await api.googleLogin(resp.credential, googleNonceRef.current);
+            setUser(data.user);
+            setView('dash');
+            loadPastBatches();
+          } catch (err: any) {
+            setAuthError(err?.message || 'Google sign-in failed.');
+          }
+        },
+      });
+      googleBtnRef.current.innerHTML = '';
+      gis.renderButton(googleBtnRef.current, {
+        theme: 'outline',
+        size: 'large',
+        text: 'continue_with',
+        width: 320,
+      });
+      return true;
+    };
+
+    if (!initGis()) {
+      const timer = window.setInterval(() => {
+        if (initGis()) window.clearInterval(timer);
+      }, 300);
+      const failTimer = window.setTimeout(() => {
+        window.clearInterval(timer);
+        if (!cancelled && !(window as any).google?.accounts?.id) {
+          setGoogleBlockedNote('Google Sign-In script was blocked by your browser or network.');
+        }
+      }, 4500);
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+        window.clearTimeout(failTimer);
+      };
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [view, authMode, googleClientId]);
+
+  useEffect(() => {
+    if (!linkGoogleOpen || !googleClientId) return;
+    const arr = new Uint8Array(16);
+    window.crypto.getRandomValues(arr);
+    const nonce = Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+    linkGoogleNonceRef.current = nonce;
+    const gis = (window as any).google?.accounts?.id;
+    if (!gis || !linkGoogleBtnRef.current) return;
+    gis.initialize({
+      client_id: googleClientId,
+      nonce,
+      auto_select: false,
+      callback: async (resp: any) => {
+        if (!resp?.credential) return;
+        if (!linkGooglePassword) {
+          setLinkGoogleError('Enter your current password first before clicking Continue with Google.');
+          return;
+        }
+        setLinkGoogleError('');
+        setLinkGoogleSuccess('');
+        try {
+          const out = await api.linkGoogleAccount(linkGooglePassword, resp.credential, linkGoogleNonceRef.current);
+          setLinkGoogleSuccess(`Linked Google account: ${out.linked_email}`);
+          setLinkGooglePassword('');
+          setUser((u: any) => (u ? { ...u, google_linked: true } : u));
+        } catch (err: any) {
+          setLinkGoogleError(err?.message || 'Failed to link Google account.');
+        }
+      },
+    });
+    linkGoogleBtnRef.current.innerHTML = '';
+    gis.renderButton(linkGoogleBtnRef.current, {
+      theme: 'outline',
+      size: 'medium',
+      text: 'continue_with',
+      width: 280,
+    });
+  }, [linkGoogleOpen, googleClientId, linkGooglePassword]);
+
   // Auth Handlers
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -554,6 +688,11 @@ export default function App() {
   };
 
   const handleLogout = async () => {
+    try {
+      (window as any).google?.accounts?.id?.disableAutoSelect?.();
+    } catch {
+      // ignore
+    }
     await api.logout();
     setUser(null);
     clearLocalPreviewCaches();
@@ -1396,6 +1535,21 @@ export default function App() {
           Worker: {workerStatus}
         </span>
         <span className="who">{user ? user.email : ''}</span>
+        {user && (user as any).auth_provider === 'password' && !(user as any).google_linked && googleClientId && (
+          <button
+            type="button"
+            className="sec"
+            style={{ fontSize: '12px', padding: '4px 10px' }}
+            onClick={() => {
+              setLinkGoogleOpen(true);
+              setLinkGooglePassword('');
+              setLinkGoogleError('');
+              setLinkGoogleSuccess('');
+            }}
+          >
+            Link Google
+          </button>
+        )}
         {user && (
           <button id="out" onClick={handleLogout}>
             Sign out
@@ -1510,6 +1664,31 @@ export default function App() {
                 {authMode === 'reg' ? 'Register' : 'Sign in'}
               </button>
             </form>
+            {authMode === 'in' && (
+              <div style={{ marginTop: '14px', textAlign: 'center' }}>
+                <div style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '8px' }}>or</div>
+                {googleClientId ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
+                    <div id="google-signin-btn" ref={googleBtnRef} />
+                    {googleBlockedNote && (
+                      <div style={{ fontSize: '11px', color: '#f59e0b' }}>{googleBlockedNote}</div>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    id="google-signin-fallback"
+                    className="sec"
+                    style={{ width: '100%' }}
+                    onClick={() =>
+                      setAuthError('Google Sign-In is not configured yet (missing VITE_GOOGLE_CLIENT_ID / GOOGLE_CLIENT_ID).')
+                    }
+                  >
+                    Continue with Google
+                  </button>
+                )}
+              </div>
+            )}
             <p className="sub" style={{ margin: '14px 0 0', textAlign: 'center' }}>
               {authMode === 'reg' ? 'Already registered?' : 'New here?'}{' '}
               <button
@@ -2063,20 +2242,48 @@ export default function App() {
                                 className="link"
                                 type="button"
                                 onClick={() => {
-                                  setSendBatchTarget({ id: pb.id, name: pb.name });
+                                  const inc = typeof pb.incomplete_files_count === 'number'
+                                    ? pb.incomplete_files_count
+                                    : Math.max(0, (pb.file_count || 0) - (pb.done_count || 0));
+                                  setSendBatchTarget({ id: pb.id, name: pb.name, incompleteCount: inc });
                                   setSendEmail('');
                                   setSendPassword('');
                                   setSendShowPassword(false);
                                   setSendError('');
                                   setSendSuccess('');
+                                  setEmailVerifyState(null);
+                                  setSendAnyway(false);
+                                  setSendRequireConfirm(false);
+                                  setSendConfirmCodeSent(false);
+                                  setSendConfirmCode('');
                                 }}
                               >
                                 Send
                               </button>
                             </div>
                             {pb.last_sent_to && pb.last_sent_at && (
-                              <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '4px', whiteSpace: 'normal' }}>
-                                Last sent to {pb.last_sent_to} on {formatIST(pb.last_sent_at)}
+                              <div
+                                style={{
+                                  fontSize: '11px',
+                                  color:
+                                    pb.last_sent_status === 'Delivered'
+                                      ? '#22c55e'
+                                      : pb.last_sent_status === 'Hard bounce' || pb.last_sent_status === 'Blocked' || pb.last_sent_status === 'Spam complaint'
+                                        ? '#ef4444'
+                                        : pb.last_sent_status === 'Soft bounce'
+                                          ? '#f59e0b'
+                                          : 'var(--muted)',
+                                  marginTop: '4px',
+                                  whiteSpace: 'normal',
+                                }}
+                              >
+                                {pb.last_sent_status === 'Delivered'
+                                  ? `Delivered to ${pb.last_sent_to} on ${formatIST(pb.last_delivered_at || pb.last_sent_at)}`
+                                  : pb.last_sent_status === 'Hard bounce'
+                                    ? `Bounced: address not found (${pb.last_sent_to})`
+                                    : pb.last_sent_status && pb.last_sent_status !== 'Accepted'
+                                      ? `${pb.last_sent_status} (${pb.last_sent_to})${pb.last_sent_detail ? `: ${pb.last_sent_detail}` : ''}`
+                                      : `Accepted for ${pb.last_sent_to} on ${formatIST(pb.last_sent_at)}`}
                               </div>
                             )}
                           </td>
@@ -2113,9 +2320,24 @@ export default function App() {
                   onClick={(e) => e.stopPropagation()}
                 >
                   <h3 style={{ marginTop: 0, marginBottom: '6px' }}>Send Personal Information PDF</h3>
-                  <div style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '14px' }}>
+                  <div style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '10px' }}>
                     {sendBatchTarget.name}
                   </div>
+                  {(sendBatchTarget.incompleteCount || 0) > 0 && (
+                    <div
+                      style={{
+                        backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                        border: '1px solid rgba(245, 158, 11, 0.45)',
+                        color: '#fbbf24',
+                        borderRadius: '6px',
+                        padding: '8px 10px',
+                        fontSize: '12px',
+                        marginBottom: '12px',
+                      }}
+                    >
+                      ⚠ {sendBatchTarget.incompleteCount} {sendBatchTarget.incompleteCount === 1 ? 'file' : 'files'} could not be read, so this report is incomplete.
+                    </div>
+                  )}
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                     <div>
                       <label className="f" htmlFor="send-pdf-email">Email address</label>
@@ -2126,9 +2348,104 @@ export default function App() {
                         autoComplete="off"
                         placeholder="recipient@example.com"
                         value={sendEmail}
-                        onChange={(e) => setSendEmail(e.target.value)}
+                        onChange={(e) => {
+                          setSendEmail(e.target.value);
+                          setEmailVerifyState(null);
+                          setSendAnyway(false);
+                          setSendConfirmCodeSent(false);
+                        }}
+                        onBlur={async () => {
+                          const em = sendEmail.trim();
+                          if (!em) return;
+                          setEmailVerifyState({ checking: true, checkedEmail: em });
+                          setSendError('');
+                          try {
+                            const vr = await api.verifyRecipientEmail(em);
+                            setEmailVerifyState({ checking: false, checkedEmail: em, ...vr });
+                          } catch (err: any) {
+                            setEmailVerifyState({
+                              checking: false,
+                              checkedEmail: em,
+                              status: 'undeliverable',
+                              message: err?.message || 'Enter a valid email address.',
+                              can_send: false,
+                            });
+                          }
+                        }}
                         disabled={sendBusy}
                       />
+                      {emailVerifyState && (
+                        <div style={{ marginTop: '5px', fontSize: '12px' }}>
+                          {emailVerifyState.checking ? (
+                            <span style={{ color: 'var(--muted)' }}>Checking…</span>
+                          ) : (
+                            <div>
+                              <div
+                                style={{
+                                  fontWeight: 600,
+                                  color:
+                                    emailVerifyState.status === 'deliverable'
+                                      ? '#22c55e'
+                                      : emailVerifyState.status === 'unknown'
+                                        ? '#f59e0b'
+                                        : '#ef4444',
+                                }}
+                              >
+                                {emailVerifyState.message}
+                              </div>
+                              {emailVerifyState.reason && emailVerifyState.status !== 'deliverable' && (
+                                <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '2px' }}>
+                                  {emailVerifyState.reason}
+                                </div>
+                              )}
+                              {emailVerifyState.suggestion && (
+                                <div style={{ marginTop: '4px', color: '#38bdf8' }}>
+                                  Did you mean{' '}
+                                  <button
+                                    type="button"
+                                    className="link"
+                                    style={{ fontSize: '12px', textDecoration: 'underline' }}
+                                    onClick={async () => {
+                                      const fixed = emailVerifyState.suggestion!;
+                                      setSendEmail(fixed);
+                                      setSendAnyway(false);
+                                      setEmailVerifyState({ checking: true, checkedEmail: fixed });
+                                      try {
+                                        const vr = await api.verifyRecipientEmail(fixed);
+                                        setEmailVerifyState({ checking: false, checkedEmail: fixed, ...vr });
+                                      } catch (err: any) {
+                                        setEmailVerifyState({
+                                          checking: false,
+                                          checkedEmail: fixed,
+                                          status: 'undeliverable',
+                                          message: err?.message || 'Invalid email.',
+                                          can_send: false,
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    {emailVerifyState.suggestion}
+                                  </button>
+                                  ?
+                                </div>
+                              )}
+                              {emailVerifyState.requires_send_anyway && (
+                                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px', cursor: 'pointer', color: 'var(--fg)' }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={sendAnyway}
+                                    onChange={(e) => setSendAnyway(e.target.checked)}
+                                  />
+                                  Send anyway
+                                </label>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '4px' }}>
+                        Privacy: Only the email address is sent to the verification service ({emailVerifyState?.provider || 'Abstract API'}) to confirm delivery.
+                      </div>
                     </div>
                     <div>
                       <label className="f" htmlFor="send-pdf-password">Password</label>
@@ -2166,6 +2483,53 @@ export default function App() {
                         {' · '}Tell the recipient the password separately; it is not in the email.
                       </div>
                     </div>
+                    <div style={{ borderTop: '1px solid var(--border)', paddingTop: '8px' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={sendRequireConfirm}
+                          onChange={(e) => {
+                            setSendRequireConfirm(e.target.checked);
+                            setSendConfirmCodeSent(false);
+                            setSendConfirmCode('');
+                          }}
+                          disabled={sendBusy}
+                        />
+                        Require recipient to confirm with a 6-digit code
+                      </label>
+                      {sendRequireConfirm && (
+                        <div style={{ display: 'flex', gap: '8px', marginTop: '8px', alignItems: 'center' }}>
+                          <button
+                            type="button"
+                            className="sec"
+                            disabled={sendConfirmBusy || sendBusy || !sendEmail.trim()}
+                            onClick={async () => {
+                              setSendConfirmBusy(true);
+                              setSendError('');
+                              try {
+                                await api.sendRecipientConfirmCode(sendBatchTarget.id, sendEmail.trim());
+                                setSendConfirmCodeSent(true);
+                              } catch (err: any) {
+                                setSendError(err?.message || 'Failed to send confirmation code.');
+                              } finally {
+                                setSendConfirmBusy(false);
+                              }
+                            }}
+                          >
+                            {sendConfirmBusy ? 'Sending code…' : sendConfirmCodeSent ? 'Resend code' : 'Email 6-digit code'}
+                          </button>
+                          <input
+                            type="text"
+                            maxLength={6}
+                            placeholder="6-digit code"
+                            value={sendConfirmCode}
+                            onChange={(e) => setSendConfirmCode(e.target.value)}
+                            disabled={sendBusy}
+                            style={{ width: '130px' }}
+                          />
+                        </div>
+                      )}
+                    </div>
                     {sendError && <div className="err">{sendError}</div>}
                     {sendSuccess && (
                       <div style={{ color: '#22c55e', fontSize: '13px', fontWeight: 600 }}>{sendSuccess}</div>
@@ -2186,7 +2550,14 @@ export default function App() {
                         type="button"
                         id="send-pdf-submit"
                         className="pri"
-                        disabled={sendBusy}
+                        disabled={
+                          sendBusy ||
+                          Boolean(emailVerifyState?.checking) ||
+                          sendPassword.length < 8 ||
+                          emailVerifyState?.can_send === false ||
+                          Boolean(emailVerifyState?.requires_send_anyway && !sendAnyway) ||
+                          (sendRequireConfirm && sendConfirmCode.trim().length !== 6)
+                        }
                         onClick={async () => {
                           if (sendBusy) return;
                           const em = sendEmail.trim();
@@ -2207,13 +2578,32 @@ export default function App() {
                           setSendSuccess('');
                           const pwForRequest = sendPassword;
                           try {
-                            const res = await api.sendBatchPersonalPdf(sendBatchTarget.id, em, pwForRequest);
-                            setSendSuccess(`Sent to ${res.recipient}`);
+                            const vr = await api.verifyRecipientEmail(em);
+                            setEmailVerifyState({ checking: false, checkedEmail: em, ...vr });
+                            if (!vr.can_send) {
+                              setSendError(`${vr.message}${vr.reason ? ` (${vr.reason})` : ''}`);
+                              return;
+                            }
+                            if (vr.requires_send_anyway && !sendAnyway) {
+                              setSendError("Address could not be confirmed. Tick 'Send anyway' to proceed.");
+                              return;
+                            }
+                            const res = await api.sendBatchPersonalPdf(sendBatchTarget.id, em, pwForRequest, {
+                              send_anyway: sendAnyway,
+                              require_confirm: sendRequireConfirm,
+                              confirm_code: sendRequireConfirm ? sendConfirmCode.trim() : undefined,
+                            });
+                            setSendSuccess(`Accepted for delivery to ${res.recipient}`);
                             setSendPassword('');
                             setPastBatches((prev) =>
                               prev.map((pb) =>
                                 pb.id === sendBatchTarget.id
-                                  ? { ...pb, last_sent_to: res.recipient, last_sent_at: res.sent_at }
+                                  ? {
+                                      ...pb,
+                                      last_sent_to: res.recipient,
+                                      last_sent_at: res.sent_at,
+                                      last_sent_status: res.delivery_status || 'Accepted',
+                                    }
                                   : pb
                               )
                             );
@@ -4028,6 +4418,61 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {linkGoogleOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            backgroundColor: 'rgba(15, 23, 42, 0.72)',
+            zIndex: 9999,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px',
+          }}
+          onClick={() => {
+            setLinkGoogleOpen(false);
+            setLinkGooglePassword('');
+          }}
+        >
+          <div className="card" style={{ width: '100%', maxWidth: '420px', padding: '20px' }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0, marginBottom: '6px' }}>Link Google Account</h3>
+            <p className="sub" style={{ marginBottom: '12px' }}>
+              Confirm your current password, then click Continue with Google to link your verified Google account.
+            </p>
+            <label className="f" htmlFor="link-google-pw">Current password</label>
+            <input
+              id="link-google-pw"
+              type="password"
+              autoComplete="current-password"
+              value={linkGooglePassword}
+              onChange={(e) => setLinkGooglePassword(e.target.value)}
+            />
+            <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'center' }}>
+              <div ref={linkGoogleBtnRef} />
+            </div>
+            {linkGoogleError && <div className="err" style={{ marginTop: '10px' }}>{linkGoogleError}</div>}
+            {linkGoogleSuccess && (
+              <div style={{ color: '#22c55e', fontSize: '13px', fontWeight: 600, marginTop: '10px' }}>
+                {linkGoogleSuccess}
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '14px' }}>
+              <button
+                type="button"
+                className="sec"
+                onClick={() => {
+                  setLinkGoogleOpen(false);
+                  setLinkGooglePassword('');
+                }}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -44,12 +44,23 @@ def build_encrypted_personal_pdf(
     total_files: int,
     personal_files: List[Dict[str, Any]],
     password: str,
+    incomplete_files_count: int = 0,
 ) -> Tuple[bytes, int]:
     """
     Build a clean, paginated Personal Information PDF purely in memory and lock it with AES-256.
     Returns (encrypted_pdf_bytes, total_item_count). Never touches disk and never stores password.
     """
     total_items = sum(len(fl.get("items") or []) for fl in personal_files)
+
+    incomplete_banner = ""
+    if incomplete_files_count > 0:
+        noun = "file" if incomplete_files_count == 1 else "files"
+        incomplete_banner = (
+            f"<div style='background-color:#fef3c7;border:1pt solid #f59e0b;color:#92400e;"
+            f"padding:6pt 9pt;margin-bottom:10pt;font-weight:bold;font-size:9.5pt;'>"
+            f"Warning: {incomplete_files_count} {noun} could not be read, so this report is incomplete."
+            f"</div>"
+        )
 
     html_parts = [
         """<style>
@@ -74,6 +85,7 @@ def build_encrypted_personal_pdf(
             f"<strong>Items:</strong> {total_items}"
             f"</div>"
         ),
+        incomplete_banner,
     ]
 
     for fl in personal_files:
@@ -150,6 +162,7 @@ def send_encrypted_pdf_email(
     attachment_name: str,
     batch_name: str,
     created_at_str: str,
+    message_id: Optional[str] = None,
 ) -> Optional[str]:
     """
     Send the AES-256 PDF via verified-TLS SMTP. Returns None on success, or a plain-English error string.
@@ -173,6 +186,8 @@ def send_encrypted_pdf_email(
     msg["Subject"] = f"Password-protected Personal Information PDF — {batch_name} ({created_at_str})"
     msg["From"] = formataddr((from_name, from_email))
     msg["To"] = recipient_email
+    if message_id:
+        msg["Message-ID"] = message_id
     msg.set_content(
         f"Hello,\n\n"
         f"Attached is a password-protected PDF containing the personal information summary for:\n"
@@ -218,3 +233,45 @@ def send_encrypted_pdf_email(
         except Exception:
             return "Mail delivery failed due to a mail server error."
     return last_err
+
+
+def send_confirm_code_email(recipient_email: str, code: str, batch_name: str) -> Optional[str]:
+    """Email a single-use 6-digit confirmation code to the recipient (no password, no personal values)."""
+    host = os.getenv("SMTP_HOST", "").strip()
+    port = int(os.getenv("SMTP_PORT", "587") or "587")
+    user = os.getenv("SMTP_USER", "").strip()
+    smtp_pw = os.getenv("SMTP_PASSWORD", "")
+    from_email = os.getenv("SMTP_FROM_EMAIL", "").strip() or user
+    from_name = os.getenv("SMTP_FROM_NAME", "Document Reader").strip()
+    if not host or not from_email:
+        return "Email service is not configured on the server."
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Confirmation code to receive Personal Information PDF — {batch_name}"
+    msg["From"] = formataddr((from_name, from_email))
+    msg["To"] = recipient_email
+    msg.set_content(
+        f"Hello,\n\n"
+        f"Please share this 6-digit confirmation code with the sender so they can send you "
+        f"the Personal Information PDF for '{batch_name}':\n\n"
+        f"  Code: {code}\n\n"
+        f"This code expires in 10 minutes and can only be used once.\n"
+    )
+    tls_ctx = ssl.create_default_context()
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=15, context=tls_ctx) as srv:
+                if user and smtp_pw:
+                    srv.login(user, smtp_pw)
+                srv.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as srv:
+                srv.ehlo()
+                srv.starttls(context=tls_ctx)
+                srv.ehlo()
+                if user and smtp_pw:
+                    srv.login(user, smtp_pw)
+                srv.send_message(msg)
+        return None
+    except Exception:
+        return "Failed to send recipient confirmation code."
