@@ -4612,6 +4612,9 @@ def get_file_page_image(
                 ".bmp": "image/bmp",
             }
             try:
+                from PIL import Image
+                with Image.open(f.stored_path) as chk_img:
+                    chk_img.verify()
                 with open(f.stored_path, "rb") as img_fp:
                     raw_bytes = img_fp.read()
                 return Response(
@@ -4620,7 +4623,12 @@ def get_file_page_image(
                     headers={"Cache-Control": "private, max-age=3600"},
                 )
             except Exception:
-                pass
+                png_bytes = _render_preview_fallback_png(f, f.stored_path)
+                return Response(
+                    content=png_bytes,
+                    media_type="image/png",
+                    headers={"Cache-Control": "private, max-age=3600"},
+                )
 
         if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
             png_bytes = _render_preview_fallback_png(f, f.stored_path)

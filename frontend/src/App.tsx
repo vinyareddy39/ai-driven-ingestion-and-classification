@@ -99,25 +99,44 @@ async function fetchAndCacheServerPreview(fileId: string, page: number, signal?:
   const existing = serverPreviewCache.get(key);
   if (existing) return existing;
   const token = localStorage.getItem('token');
-  const resp = await fetch(`${API_BASE}/files/${fileId}/page/${page}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-    signal,
-  });
-  if (!resp.ok) {
-    const errData = await resp.json().catch(() => ({}));
-    throw new Error(errData.detail || `Preview unavailable (HTTP ${resp.status})`);
+  let lastErr: Error = new Error('Preview unavailable');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    try {
+      const resp = await fetch(`${API_BASE}/files/${fileId}/page/${page}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal,
+      });
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        lastErr = new Error(errData.detail || `Preview unavailable (HTTP ${resp.status})`);
+        if (resp.status >= 500 && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          continue;
+        }
+        throw lastErr;
+      }
+      const blob = await resp.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error('Empty preview image returned');
+      }
+      const objUrl = URL.createObjectURL(blob);
+      if (serverPreviewCache.size > 80) {
+        const firstKey = serverPreviewCache.keys().next().value;
+        if (firstKey) serverPreviewCache.delete(firstKey);
+      }
+      serverPreviewCache.set(key, objUrl);
+      return objUrl;
+    } catch (err: any) {
+      if (signal?.aborted || err?.name === 'AbortError') throw err;
+      lastErr = err instanceof Error ? err : new Error('Preview unavailable');
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        continue;
+      }
+    }
   }
-  const blob = await resp.blob();
-  if (!blob || blob.size === 0) {
-    throw new Error('Empty preview image returned');
-  }
-  const objUrl = URL.createObjectURL(blob);
-  if (serverPreviewCache.size > 80) {
-    const firstKey = serverPreviewCache.keys().next().value;
-    if (firstKey) serverPreviewCache.delete(firstKey);
-  }
-  serverPreviewCache.set(key, objUrl);
-  return objUrl;
+  throw lastErr;
 }
 
 export default function App() {
@@ -282,29 +301,44 @@ export default function App() {
         console.timeEnd(`preview:blob-ready:${tag}`);
 
         const renderPromise = (async () => {
+          let renderedLocally = false;
           if (localFile && isImageFile(localFile) && (activeFile.page_count || 1) <= 1) {
-            const { fullUrl, thumbUrl } = await getOrCreateImagePreview(activeFileId, localFile);
-            if (controller.signal.aborted) return;
-            if (thumbUrl) {
-              setPreviewObjectUrl(thumbUrl);
-              setPreviewLoading(false);
+            try {
+              const { fullUrl, thumbUrl } = await getOrCreateImagePreview(activeFileId, localFile);
+              if (controller.signal.aborted) return;
+              if (thumbUrl) {
+                setPreviewObjectUrl(thumbUrl);
+                setPreviewLoading(false);
+              }
+              setPreviewObjectUrl(fullUrl);
+              renderedLocally = true;
+              console.timeEnd(`preview:decoded-or-rendered:${tag}`);
+            } catch {
+              // Fall back to server-rendered preview if local browser image decode fails
             }
-            setPreviewObjectUrl(fullUrl);
-            console.timeEnd(`preview:decoded-or-rendered:${tag}`);
           } else if (localFile && isPdfFile(localFile)) {
-            const pdfUrl = await renderPdfPageToUrl(
-              activeFileId,
-              localFile,
-              previewPage,
-              (task) => {
-                activeRenderTask = task;
-              },
-              controller.signal
-            );
-            if (controller.signal.aborted) return;
-            setPreviewObjectUrl(pdfUrl);
-            console.timeEnd(`preview:decoded-or-rendered:${tag}`);
-          } else {
+            try {
+              const pdfUrl = await renderPdfPageToUrl(
+                activeFileId,
+                localFile,
+                previewPage,
+                (task) => {
+                  activeRenderTask = task;
+                },
+                controller.signal
+              );
+              if (controller.signal.aborted) return;
+              setPreviewObjectUrl(pdfUrl);
+              renderedLocally = true;
+              console.timeEnd(`preview:decoded-or-rendered:${tag}`);
+            } catch (localErr: any) {
+              if (controller.signal.aborted || localErr?.name === 'AbortError' || localErr?.name === 'RenderingCancelledException') {
+                throw localErr;
+              }
+              // Fall back to server-rendered preview (e.g. password-protected, truncated, or heavy PDF)
+            }
+          }
+          if (!renderedLocally) {
             const objUrl = await fetchAndCacheServerPreview(activeFileId, previewPage, controller.signal);
             if (controller.signal.aborted) return;
             setPreviewObjectUrl(objUrl);
@@ -4322,8 +4356,18 @@ export default function App() {
                               src={previewObjectUrl}
                               alt={`Original document ${f.name} page ${previewPage}`}
                               style={{ display: 'block', width: '100%', height: 'auto' }}
-                              onError={() => {
-                                setPreviewError('Preview failed');
+                              onError={async () => {
+                                const cached = serverPreviewCache.get(`${f.id}:${previewPage}`);
+                                if (cached && previewObjectUrl === cached) {
+                                  setPreviewError('Preview failed');
+                                  return;
+                                }
+                                try {
+                                  const fallbackUrl = await fetchAndCacheServerPreview(f.id, previewPage);
+                                  setPreviewObjectUrl(fallbackUrl);
+                                } catch {
+                                  setPreviewError('Preview failed');
+                                }
                               }}
                             />
                             {highlightedBbox && (
