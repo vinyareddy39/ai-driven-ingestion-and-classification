@@ -162,10 +162,17 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
     try:
         if provider == "abstract":
             resp = httpx.get(
-                "https://emailvalidation.abstractapi.com/v1/",
+                "https://emailreputation.abstractapi.com/v1/",
                 params={"api_key": api_key, "email": email},
                 timeout=6.0,
             )
+            if resp.status_code in (401, 403):
+                # Fallback to legacy Abstract Email Validation endpoint if key is for that product
+                resp = httpx.get(
+                    "https://emailvalidation.abstractapi.com/v1/",
+                    params={"api_key": api_key, "email": email},
+                    timeout=6.0,
+                )
             if resp.status_code in (402, 429):
                 _record_diag("rate_limited", f"Abstract API returned HTTP {resp.status_code} (free/plan quota reached).")
                 return "unknown", f"Abstract API HTTP {resp.status_code} (quota/rate limit reached).", True
@@ -177,11 +184,18 @@ def _call_external_provider(email: str, provider: str, api_key: str) -> Tuple[st
                 return "unknown", f"Abstract API server error (HTTP {resp.status_code}).", True
             resp.raise_for_status()
             data = resp.json()
-            if (data.get("is_disposable_email") or {}).get("value") is True:
+            if "email_deliverability" in data:
+                qual = data.get("email_quality") or {}
+                is_disp = bool(qual.get("is_disposable"))
+                is_catchall = bool(qual.get("is_catchall"))
+                deliv = str((data.get("email_deliverability") or {}).get("status") or "").upper()
+            else:
+                is_disp = (data.get("is_disposable_email") or {}).get("value") is True
+                is_catchall = (data.get("is_catchall_email") or {}).get("value") is True
+                deliv = str(data.get("deliverability") or "").upper()
+            if is_disp:
                 _record_diag("ok", "Healthy")
                 return "disposable", "Disposable domain", False
-            deliv = str(data.get("deliverability") or "").upper()
-            is_catchall = (data.get("is_catchall_email") or {}).get("value") is True
             _record_diag("ok", "Healthy")
             if deliv == "UNDELIVERABLE":
                 return "undeliverable", "Abstract API reported UNDELIVERABLE.", False
