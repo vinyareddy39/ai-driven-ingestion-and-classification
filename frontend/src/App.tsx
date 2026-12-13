@@ -1883,7 +1883,7 @@ export default function App() {
                 </button>
               </div>
               <div style={{ marginTop: '10px', fontSize: '11px', color: 'var(--muted)', lineHeight: 1.5 }}>
-                <strong>Accepted types:</strong> PDF, JPG/JPEG, PNG, TIF/TIFF, HEIC, WEBP, BMP, DOCX, DOC, RTF, ODT, XLSX, XLS, CSV, TSV, ODS, TXT, MD, EML, MSG, PPTX, PPT, HTML, XML, JSON, ZIP (max 50 MB/file, 200 files/batch, 500 MB total).
+                <strong>Accepted types:</strong> PDF, JPG/JPEG, PNG, TIF/TIFF, HEIC, WEBP, BMP, DOCX, DOC, RTF, ODT, XLSX, XLS, CSV, TSV, ODS, TXT, MD, EML, MSG, PPTX, PPT, HTML, XML, JSON, ZIP (max 50 MB/file, 500 files/batch, 500 MB total).
               </div>
             </div>
 

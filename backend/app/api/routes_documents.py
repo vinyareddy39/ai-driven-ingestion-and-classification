@@ -510,8 +510,8 @@ async def _process_fast_vision_async(file_id: str) -> None:
                 f.doc_type = vis_res.get("document_type") or "Could not read"
                 f.stage = "Failed"
                 f.status = "Failed"
-                f.error = "Vision API rate limit or unreadable page; click Do again to retry."
-                f.check_reasons = "Vision API rate limit or unreadable page"
+                f.error = "No readable text found on this page."
+                f.check_reasons = "No readable text found on this page"
                 safe_commit(db)
             finally:
                 db.close()

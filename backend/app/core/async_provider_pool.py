@@ -258,7 +258,7 @@ async def extract_single_pass_async(
         doc_prompt = _build_document_prompt({pnum: ""})
         ocr_text: Optional[str] = None
 
-        max_waves = int(os.getenv("MAX_VISION_WAVES", "3") or "3")
+        max_waves = int(os.getenv("MAX_VISION_WAVES", "6") or "6")
         for wave in range(max_waves):
             async with sem:
                 raw = await _call_gemini_json_async(doc_prompt, page_images)
@@ -274,16 +274,16 @@ async def extract_single_pass_async(
                 if raw is not None:
                     return pnum, raw
 
-            # Wait briefly outside semaphore before retrying
+            # Wait outside semaphore before retrying so rate-limit cooldowns can clear
             if wave < max_waves - 1:
                 now_m = time.monotonic()
                 gem_wait = max(0.0, min((_model_cooldown_until.get(m, 0.0) for m in ("gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.8-flash")), default=0.0) - now_m)
                 groq_wait = max(0.0, _groq_cooldown_until - now_m) if ocr_text else 999.0
-                sleep_s = max(2.0, min(max(min(gem_wait, groq_wait) + 0.5, 2.0), 5.0))
+                sleep_s = max(2.0, min(max(min(gem_wait, groq_wait) + 0.5, 2.0), 15.0))
                 await asyncio.sleep(sleep_s)
 
         # If both external APIs remain rate-limited after all waves, return local OCR key-value/PII fallback instead of failing
-        if ocr_text and len(ocr_text.strip()) >= 15:
+        if ocr_text and len(ocr_text.strip()) >= 3:
             fallback_fields: List[Dict[str, Any]] = []
             try:
                 from app.core.extraction.pii_extractor import get_pii_extractor
@@ -380,9 +380,23 @@ async def extract_digital_text_async(
             await asyncio.sleep(2.0)
 
     if raw is None:
-        # Local deterministic key-value + PII fallback in <10ms
+        # Local deterministic key-value + PII fallback in <10ms (never fails on rate limit)
         joined = "\n".join(trimmed_pages[p] for p in target_pages)
         fb_fields: List[Dict[str, Any]] = []
+        try:
+            from app.core.extraction.pii_extractor import get_pii_extractor
+            pii_res = get_pii_extractor().extract_and_enrich([], joined, None, "digital_doc")
+            for pf in pii_res.get("personal_fields", []) or []:
+                fb_fields.append({
+                    "label": pf.get("label") or pf.get("type") or "Detail",
+                    "value": pf.get("value") or "",
+                    "confidence": float(pf.get("confidence", 0.78) or 0.78),
+                    "is_personal": True,
+                    "is_sensitive": bool(pf.get("is_sensitive", False)),
+                    "review": True,
+                })
+        except Exception:
+            pass
         for line in joined.splitlines():
             if ":" in line:
                 k, v = line.split(":", 1)
@@ -391,6 +405,8 @@ async def extract_digital_text_async(
                     fb_fields.append({"label": k, "value": v, "confidence": 0.78, "review": True})
                     if len(fb_fields) >= 25:
                         break
+        if not fb_fields and joined.strip():
+            fb_fields.append({"label": "Document Summary", "value": joined.strip()[:500], "confidence": 0.72, "review": True})
         return {
             "document_type": "Document",
             "fields": fb_fields,
