@@ -919,8 +919,17 @@ export default function App() {
     if (view !== 'past' || !user) return;
     const hasRunning = pastBatches.some((pb) => !pb.completed_at && ((pb.done_count ?? 0) + (pb.failed_count ?? 0) < (pb.file_count ?? 0)));
     if (!hasRunning) return;
+    let failures = 0;
     const id = setInterval(() => {
-      api.listBatches().then(setPastBatches).catch(() => {});
+      api.listBatches()
+        .then((list) => {
+          failures = 0;
+          setPastBatches(list);
+        })
+        .catch(() => {
+          failures += 1;
+          if (failures >= 3) clearInterval(id);
+        });
     }, 5000);
     return () => clearInterval(id);
   }, [view, user, pastBatches]);
@@ -2690,6 +2699,8 @@ export default function App() {
                     <div style={{ borderTop: '1px solid var(--border)', paddingTop: '8px' }}>
                       <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer' }}>
                         <input
+                          id="send-require-confirm"
+                          name="sendRequireConfirm"
                           type="checkbox"
                           checked={sendRequireConfirm}
                           onChange={(e) => {
@@ -2723,6 +2734,8 @@ export default function App() {
                             {sendConfirmBusy ? 'Sending code…' : sendConfirmCodeSent ? 'Resend code' : 'Email 6-digit code'}
                           </button>
                           <input
+                            id="send-confirm-code"
+                            name="sendConfirmCode"
                             type="text"
                             maxLength={6}
                             placeholder="6-digit code"
@@ -3456,6 +3469,8 @@ export default function App() {
                                     }}
                                   >
                                     <input
+                                      id="personal-doc-add-label"
+                                      name="addLabel"
                                       type="text"
                                       placeholder="Label (e.g. Mobile Number)"
                                       value={addLabel}
@@ -3463,6 +3478,8 @@ export default function App() {
                                       style={{ flex: '1 1 160px', padding: '6px 8px', fontSize: '13px' }}
                                     />
                                     <input
+                                      id="personal-doc-add-value"
+                                      name="addValue"
                                       type="text"
                                       placeholder="Value"
                                       value={addValue}
@@ -3599,12 +3616,16 @@ export default function App() {
                                                           {isEditingThis ? (
                                                             <div style={{ display: 'flex', gap: '6px', flex: 1, flexWrap: 'wrap', alignItems: 'center' }}>
                                                               <input
+                                                                id="personal-override-edit-label"
+                                                                name="editOverrideLabel"
                                                                 type="text"
                                                                 value={editingOverride.label}
                                                                 onChange={(e) => setEditingOverride({ ...editingOverride, label: e.target.value })}
                                                                 style={{ flex: '1 1 130px', padding: '4px 8px', fontSize: '12px' }}
                                                               />
                                                               <input
+                                                                id="personal-override-edit-value"
+                                                                name="editOverrideValue"
                                                                 type="text"
                                                                 value={editingOverride.value}
                                                                 onChange={(e) => setEditingOverride({ ...editingOverride, value: e.target.value })}
@@ -3816,6 +3837,8 @@ export default function App() {
                                   }}
                                 >
                                   <input
+                                    id="personal-ind-add-label"
+                                    name="addIndLabel"
                                     type="text"
                                     placeholder="Label (e.g. Mobile Number)"
                                     value={addLabel}
@@ -3823,6 +3846,8 @@ export default function App() {
                                     style={{ flex: '1 1 160px', padding: '6px 8px', fontSize: '13px' }}
                                   />
                                   <input
+                                    id="personal-ind-add-value"
+                                    name="addIndValue"
                                     type="text"
                                     placeholder="Value"
                                     value={addValue}
@@ -4522,6 +4547,8 @@ export default function App() {
                                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '10px' }}>
                                     <span style={{ fontSize: '12px', color: 'var(--muted)' }}>Filter by page:</span>
                                     <select
+                                      id="detail-page-filter"
+                                      name="pageFilter"
                                       value={pageFilter}
                                       onChange={(e) => setPageFilter(e.target.value === 'all' ? 'all' : Number(e.target.value))}
                                       style={{ padding: '4px 8px', fontSize: '12px', borderRadius: '6px', border: '1px solid var(--line)', background: 'var(--bg)', color: 'var(--fg)' }}
@@ -4703,6 +4730,8 @@ export default function App() {
               <div style={{ display: 'flex', gap: '12px', alignItems: 'center' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
                   <input
+                    id="admin-retention-until-deleted"
+                    name="adminRetentionMode"
                     type="radio"
                     checked={adminRetentionMode === 'until_deleted'}
                     onChange={() => setAdminRetentionMode('until_deleted')}
@@ -4711,6 +4740,8 @@ export default function App() {
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
                   <input
+                    id="admin-retention-days-mode"
+                    name="adminRetentionMode"
                     type="radio"
                     checked={adminRetentionMode === 'days'}
                     onChange={() => setAdminRetentionMode('days')}
@@ -4719,6 +4750,8 @@ export default function App() {
                 </label>
                 {adminRetentionMode === 'days' && (
                   <input
+                    id="admin-retention-days"
+                    name="adminRetentionDays"
                     type="number"
                     min={1}
                     max={3650}
@@ -4730,6 +4763,8 @@ export default function App() {
               </div>
               <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px' }}>
                 <input
+                  id="admin-allow-extend"
+                  name="adminAllowExtend"
                   type="checkbox"
                   checked={adminAllowExtend}
                   onChange={(e) => setAdminAllowExtend(e.target.checked)}
