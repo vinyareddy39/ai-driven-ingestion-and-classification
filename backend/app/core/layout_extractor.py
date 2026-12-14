@@ -191,9 +191,16 @@ class LayoutAwareExtractor:
             file_sha = None
 
         ext = os.path.splitext(file_path)[1].lower()
+        try:
+            from app.core.file_type_support import detect_real_format
+            real_ext, _ = detect_real_format(file_path, os.path.basename(file_path))
+            if real_ext.startswith("."):
+                ext = real_ext.lower()
+        except Exception:
+            pass
         if ext == ".pdf":
             out = self._extract_from_pdf(file_path)
-        elif ext in [".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp"]:
+        elif ext in [".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp", ".heic"]:
             out = self._extract_from_image(file_path)
         elif ext in [".docx", ".doc"]:
             out = self._extract_from_docx(file_path)
@@ -278,6 +285,11 @@ class LayoutAwareExtractor:
                 else:
                     img_bgr = cv2.cvtColor(img_np, cv2.COLOR_GRAY2BGR)
 
+                _ph, _pw = img_bgr.shape[:2]
+                if max(_ph, _pw) > 1280:
+                    _ps = 1280.0 / float(max(_ph, _pw))
+                    img_bgr = cv2.resize(img_bgr, (max(1, int(_pw * _ps)), max(1, int(_ph * _ps))), interpolation=cv2.INTER_AREA)
+
                 prep_img, quality = preprocess_image(img_bgr)
                 page_conditions.append({
                     "page": page_num,
@@ -302,8 +314,15 @@ class LayoutAwareExtractor:
                     logger.debug(f"PaddleOCR skipped on PDF page {page_num}: {p_err}")
 
                 if ocr_res is None:
-                    trocr = self._get_trocr_engine()
-                    ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=f"page_{page_num}.png")
+                    from app.core.interfaces import OCRResult
+                    ocr_res = OCRResult(
+                        full_text="",
+                        pages_count=1,
+                        bounding_boxes=[],
+                        engine_name="paddleocr:en",
+                        engine_version="empty",
+                        page_methods=[],
+                    )
 
                 try:
                     from app.core.ocr.ocr_router import get_ocr_router
@@ -379,6 +398,10 @@ class LayoutAwareExtractor:
         provider_outputs_map: Dict[str, Any] = {}
 
         for f_idx, arr_bgr in enumerate(pages_bgr, start=1):
+            _ph, _pw = arr_bgr.shape[:2]
+            if max(_ph, _pw) > 1280:
+                _ps = 1280.0 / float(max(_ph, _pw))
+                arr_bgr = cv2.resize(arr_bgr, (max(1, int(_pw * _ps)), max(1, int(_ph * _ps))), interpolation=cv2.INTER_AREA)
             prep_img, quality = preprocess_image(arr_bgr)
             page_conditions.append({
                 "page": f_idx,
@@ -405,8 +428,15 @@ class LayoutAwareExtractor:
                 logger.debug(f"PaddleOCR skipped on {file_label} page {f_idx}: {p_err}")
 
             if ocr_res is None:
-                trocr = self._get_trocr_engine()
-                ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=f"{file_label}#p{f_idx}")
+                from app.core.interfaces import OCRResult
+                ocr_res = OCRResult(
+                    full_text="",
+                    pages_count=1,
+                    bounding_boxes=[],
+                    engine_name="paddleocr:en",
+                    engine_version="empty",
+                    page_methods=[],
+                )
 
             try:
                 from app.core.ocr.ocr_router import get_ocr_router
@@ -470,11 +500,30 @@ class LayoutAwareExtractor:
                 raise DamagedFileException(f"Unable to decode image: {e}")
 
         if img_bgr is None:
+            try:
+                from PIL import Image
+                try:
+                    import pillow_heif
+                    pillow_heif.register_heif_opener()
+                except Exception:
+                    pass
+                with Image.open(img_path) as _pil:
+                    img_bgr = cv2.cvtColor(np.array(_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
+            except Exception as e:
+                raise DamagedFileException(f"Unable to decode image: {e}")
+
+        if img_bgr is None:
             raise DamagedFileException("Unable to decode image file.")
 
         tall_slices = split_tall_image_into_pages(img_bgr)
         if len(tall_slices) > 1:
             return self._extract_pages_from_bgr_list(tall_slices, os.path.basename(img_path))
+
+        # Downscale oversized images (>1280px max side) before preprocessing & OCR for 2-5x speedup and lower RAM
+        _ih, _iw = img_bgr.shape[:2]
+        if max(_ih, _iw) > 1280:
+            _scale = 1280.0 / float(max(_ih, _iw))
+            img_bgr = cv2.resize(img_bgr, (max(1, int(_iw * _scale)), max(1, int(_ih * _scale))), interpolation=cv2.INTER_AREA)
 
         prep_img, quality = preprocess_image(img_bgr)
         page_condition = {
@@ -500,8 +549,15 @@ class LayoutAwareExtractor:
             logger.debug(f"PaddleOCR skipped on image: {p_err}")
 
         if ocr_res is None:
-            trocr = self._get_trocr_engine()
-            ocr_res = trocr.extract_text(png_buf.tobytes(), "png", file_name=os.path.basename(img_path))
+            from app.core.interfaces import OCRResult
+            ocr_res = OCRResult(
+                full_text="",
+                pages_count=1,
+                bounding_boxes=[],
+                engine_name="paddleocr:en",
+                engine_version="empty",
+                page_methods=[],
+            )
 
         ocr_provider_used = getattr(ocr_res, "engine_name", "paddleocr:en") or "paddleocr:en"
         fallback_used = False

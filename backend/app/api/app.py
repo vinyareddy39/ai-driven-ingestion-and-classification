@@ -58,7 +58,24 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
 
+    def _prewarm_local_engines():
+        import time
+        time.sleep(1.0)
+        try:
+            from app.core.settings import get_app_settings
+            s = get_app_settings()
+            if s.APP_ENV.lower() != "production":
+                from app.core.ocr.paddle_provider import PaddleOCRProvider
+                PaddleOCRProvider.get_singleton(lang="en")._ensure_loaded()
+                from app.api.routes_documents import _get_pipeline
+                _get_pipeline()
+                from app.core.extraction.gliner_provider import GLiNERProvider
+                GLiNERProvider.get_singleton()._ensure_loaded()
+        except Exception:
+            pass
+
     threading.Thread(target=_recover_orphaned_files, name="startup_recovery", daemon=True).start()
+    threading.Thread(target=_prewarm_local_engines, name="startup_prewarm", daemon=True).start()
     yield
     # Gracefully close shared HTTP client
     await close_shared_client()
@@ -104,7 +121,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.add_middleware(GZipMiddleware, minimum_size=1000)
+    app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=4)
 
     app.include_router(auth_router)
     app.include_router(documents_router)

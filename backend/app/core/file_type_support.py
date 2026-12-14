@@ -69,6 +69,13 @@ def detect_real_format(file_path: str, claimed_name: str = "") -> Tuple[str, Opt
 
     # Images & PDF
     if head.startswith(b"%PDF-"):
+        try:
+            import fitz
+            with fitz.open(file_path) as _pdf:
+                if not _pdf.needs_pass and len(_pdf) == 0:
+                    return "damaged", "This file is damaged"
+        except Exception:
+            return "damaged", "This file is damaged"
         return ".pdf", None
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
         return ".png", None

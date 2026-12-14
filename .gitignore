@@ -70,6 +70,9 @@ docs/unsorted/scratch/
 Thumbs.db
 desktop.ini
 
+# Private interview preparation guide
+INTERVIEW_GUIDE.md
+
 # Compiled Binaries
 *.exe
 *.dll

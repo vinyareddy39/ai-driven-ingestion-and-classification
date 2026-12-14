@@ -58,6 +58,9 @@ def create_token(payload: Dict[str, Any], expires_in_seconds: int = 86400 * 7) -
     return f"{header_b64}.{body_b64}.{sig_b64}"
 
 
+create_jwt_token = create_token
+
+
 def decode_token(token: str) -> Dict[str, Any]:
     """Verify and decode an HS256 JWT token."""
     parts = token.split(".")
@@ -99,8 +102,6 @@ def get_current_user(
         token = authorization[7:].strip()
     elif "access_token" in request.cookies:
         token = request.cookies.get("access_token")
-    elif "token" in request.query_params:
-        token = request.query_params.get("token")
 
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
@@ -128,8 +129,6 @@ def get_optional_user(
         token = authorization[7:].strip()
     elif "access_token" in request.cookies:
         token = request.cookies.get("access_token")
-    elif "token" in request.query_params:
-        token = request.query_params.get("token")
 
     if not token:
         return None

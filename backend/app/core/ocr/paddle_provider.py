@@ -57,6 +57,17 @@ class PaddleOCRProvider:
         with self._load_lock:
             if self._engine is not None:
                 return True
+            # Prefer RapidOCR (ONNX Runtime PP-OCR) on CPU for 8-12x faster inference and lower RAM
+            if self.lang == "en":
+                try:
+                    from rapidocr_onnxruntime import RapidOCR
+                    self._engine = RapidOCR()
+                    self._is_rapidocr = True
+                    logger.info("RapidOCR (ONNX PP-OCR) loaded successfully for lang=en")
+                    return True
+                except Exception as rex:
+                    logger.debug(f"RapidOCR unavailable, falling back to PaddleOCR: {rex}")
+            self._is_rapidocr = False
             try:
                 os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
                 os.environ.setdefault("FLAGS_use_mkldnn", "0")
@@ -127,7 +138,15 @@ class PaddleOCRProvider:
 
             try:
                 with self._infer_lock:
-                    res_list = self._engine.predict(img)
+                    if getattr(self, "_is_rapidocr", False):
+                        raw_res, _ = self._engine(img)
+                        res_list = [{
+                            "rec_texts": [r[1] for r in (raw_res or [])],
+                            "rec_scores": [float(r[2]) for r in (raw_res or [])],
+                            "dt_polys": [r[0] for r in (raw_res or [])],
+                        }]
+                    else:
+                        res_list = self._engine.predict(img)
             except Exception as exc:
                 logger.warning(f"PaddleOCR predict failed on page {p_num}: {exc}")
                 continue

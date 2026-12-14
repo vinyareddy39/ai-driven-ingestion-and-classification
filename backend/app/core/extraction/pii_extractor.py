@@ -96,8 +96,23 @@ class HybridPIIExtractor:
             ocr_provider=ocr_provider,
             ocr_confidence=ocr_confidence,
         )
+        # Deduplicate against non_personal fields that share the same normalized value (e.g. Email appearing in both)
+        personal_vals = {
+            re.sub(r"\s+", " ", str(p.get("value") or "").strip()).lower(): p
+            for p in enriched_personal
+            if str(p.get("value") or "").strip()
+        }
+        filtered_non_personal: List[Dict[str, Any]] = []
+        for np_f in non_personal:
+            nv = re.sub(r"\s+", " ", str(np_f.get("value") or "").strip()).lower()
+            if nv and nv in personal_vals:
+                # Preserve existing label if more specific, and let the enriched_personal item represent it once
+                if np_f.get("label") and personal_vals[nv].get("source") == "pattern_unlabeled":
+                    personal_vals[nv]["label"] = np_f["label"]
+                continue
+            filtered_non_personal.append(np_f)
         groups = group_entities_by_person_and_role(enriched_personal)
-        return {"fields": non_personal + enriched_personal, "personal_fields": enriched_personal, "entity_groups": groups}
+        return {"fields": filtered_non_personal + enriched_personal, "personal_fields": enriched_personal, "entity_groups": groups}
 
 
 _extractor_singleton: Optional[HybridPIIExtractor] = None

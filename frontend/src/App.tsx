@@ -2297,7 +2297,7 @@ export default function App() {
                                       type="button"
                                       className="link"
                                       style={{ fontSize: '11px', textDecoration: 'underline' }}
-                                      onClick={() => window.open(api.getDownloadUrl(pb.id), '_blank')}
+                                      onClick={() => api.downloadBatchZip(pb.id, `${pb.name || 'batch'}.zip`).catch((e) => alert(e?.message || 'Download failed'))}
                                     >
                                       Export ZIP
                                     </button>
@@ -2997,13 +2997,13 @@ export default function App() {
               >
                 View Personal Information ({batch.personal_file_count ?? personalData?.files_with_personal_count ?? 0})
               </button>
-              <a
-                href={api.getDownloadUrl(batch.id)}
-                download
-                style={{ textDecoration: 'none', marginRight: '8px' }}
+              <button
+                type="button"
+                style={{ marginRight: '8px' }}
+                onClick={() => api.downloadBatchZip(batch.id, `${batch.name || 'batch'}.zip`).catch((e) => alert(e?.message || 'Download failed'))}
               >
-                <button type="button">Download ZIP</button>
-              </a>
+                Download ZIP
+              </button>
               <button
                 id="again"
                 type="button"
@@ -4604,7 +4604,7 @@ export default function App() {
                               type="button"
                               className="btn"
                               onClick={() => {
-                                window.open(api.getCorrectionsExportUrl('csv'), '_blank');
+                                api.downloadCorrections('csv').catch((e) => alert(e?.message || 'Export failed'));
                               }}
                               title="Export all user-reviewed corrections as CSV"
                             >
@@ -4614,7 +4614,7 @@ export default function App() {
                               type="button"
                               className="btn"
                               onClick={() => {
-                                window.open(api.getCorrectionsExportUrl('json'), '_blank');
+                                api.downloadCorrections('json').catch((e) => alert(e?.message || 'Export failed'));
                               }}
                               title="Export all user-reviewed corrections as JSON"
                             >

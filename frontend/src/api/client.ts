@@ -645,18 +645,47 @@ export const api = {
   },
 
   getPageImageUrl(fileId: string, pageNum: number = 1, view: string = 'cleaned'): string {
-    const token = localStorage.getItem('token') || '';
-    return `${API_BASE}/files/${fileId}/page/${pageNum}?view=${encodeURIComponent(view)}&token=${encodeURIComponent(token)}`;
+    return `${API_BASE}/files/${fileId}/page/${pageNum}?view=${encodeURIComponent(view)}`;
   },
 
   getDownloadUrl(batchId: string): string {
-    const token = localStorage.getItem('token') || '';
-    return `${API_BASE}/batches/${batchId}/download?token=${encodeURIComponent(token)}`;
+    return `${API_BASE}/batches/${batchId}/download`;
+  },
+
+  async downloadBatchZip(batchId: string, filename: string = 'batch_results.zip'): Promise<void> {
+    const res = await fetch(`${API_BASE}/batches/${batchId}/download`, {
+      headers: getAuthHeader(),
+    });
+    if (!res.ok) throw new Error('Failed to download batch ZIP');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
   getCorrectionsExportUrl(format: 'json' | 'csv' = 'csv'): string {
-    const token = localStorage.getItem('token') || '';
-    return `${API_BASE}/corrections/export?format=${format}&token=${encodeURIComponent(token)}`;
+    return `${API_BASE}/corrections/export?format=${format}`;
+  },
+
+  async downloadCorrections(format: 'json' | 'csv' = 'csv'): Promise<void> {
+    const res = await fetch(`${API_BASE}/corrections/export?format=${format}`, {
+      headers: getAuthHeader(),
+    });
+    if (!res.ok) throw new Error('Failed to export corrections');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `corrections.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
   async exportCorrections(format: 'json' | 'csv' = 'json') {

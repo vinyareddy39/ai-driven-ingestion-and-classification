@@ -466,17 +466,38 @@ class PipelineJobModel(Base):
 class DownloadModel(Base):
     __tablename__ = "downloads"
     id = Column(String(64), primary_key=True)
+    user_id = Column(String(64), ForeignKey("users.id"), nullable=True, index=True)
+    batch_id = Column(String(64), ForeignKey("batches.id"), nullable=True, index=True)
+    file_path = Column(String(1024), nullable=True)
+    format = Column(String(32), default="zip", nullable=False)
+    status = Column(String(32), default="READY", nullable=False)
+    expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class MultipartUploadModel(Base):
     __tablename__ = "multipart_uploads"
     id = Column(String(64), primary_key=True)
+    user_id = Column(String(64), ForeignKey("users.id"), nullable=True, index=True)
+    batch_id = Column(String(64), ForeignKey("batches.id"), nullable=True, index=True)
+    filename = Column(String(512), nullable=True)
+    upload_id = Column(String(256), nullable=True)
+    status = Column(String(32), default="INITIATED", nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 class NotificationModel(Base):
     __tablename__ = "notifications"
     id = Column(String(64), primary_key=True)
+    user_id = Column(String(64), ForeignKey("users.id"), nullable=True, index=True)
+    batch_id = Column(String(64), ForeignKey("batches.id"), nullable=True, index=True)
+    notification_type = Column(String(64), default="info", nullable=False)
+    channel = Column(String(32), default="email", nullable=False)
+    recipient = Column(String(255), nullable=True)
+    subject = Column(String(512), nullable=True)
+    status = Column(String(32), default="PENDING", nullable=False)
+    sent_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 # ---------------------------------------------------------------------------

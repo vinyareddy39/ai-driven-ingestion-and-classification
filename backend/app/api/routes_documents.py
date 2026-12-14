@@ -744,18 +744,6 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
         last_error = None
 
         local_proc_path, is_temp_dl = _resolve_local_processing_path(f.stored_path, f.original_name)
-        if _is_blank_document(local_proc_path):
-            f.stage = "Failed"
-            f.status = "Failed"
-            f.doc_type = "Blank page"
-            f.page_condition = "blank"
-            f.error = "Blank page — no readable text or content found."
-            f.check_reasons = "Blank page"
-            f.finished_at = datetime.now(timezone.utc)
-            safe_commit(db)
-            logger.info(f"File {f.original_name} detected as Blank page in <15ms.")
-            return
-
         timeout_sec = max(30, int(getattr(get_app_settings(), "OCR_TASK_TIMEOUT_SEC", 120) or 120))
         _fname_l = f.original_name.lower()
         if _fname_l.endswith(".heic"):
@@ -769,6 +757,17 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
         if _fmt_err:
             error_category = "empty" if "empty" in _fmt_err.lower() else ("damaged" if "damaged" in _fmt_err.lower() else "unsupported")
             pipe_res = {"failed": True, "error": _fmt_err, "fields": []}
+        elif _is_blank_document(local_proc_path):
+            f.stage = "Failed"
+            f.status = "Failed"
+            f.doc_type = "Blank page"
+            f.page_condition = "blank"
+            f.error = "Blank page — no readable text or content found."
+            f.check_reasons = "Blank page"
+            f.finished_at = datetime.now(timezone.utc)
+            safe_commit(db)
+            logger.info(f"File {f.original_name} detected as Blank page in <15ms.")
+            return
         elif _real_ext in (
             ".docx", ".doc", ".rtf", ".odt",
             ".xlsx", ".xls", ".csv", ".tsv", ".ods",
@@ -808,17 +807,76 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                     _dispatch_files_to_pool(_att_ids)
 
                 _ptxt = _fmt_res["pages_text"]
+                _full_fmt_txt = "\n\n".join(str(v) for _, v in sorted(_ptxt.items()))
+                _fmt_tables = _fmt_res.get("tables", [])
+                _fmt_fields: List[Dict[str, Any]] = []
+                _seen_kv = set()
+                for _ln in _full_fmt_txt.splitlines():
+                    _s = _ln.strip()
+                    if ":" in _s and not _s.lower().startswith(("http:", "https:")):
+                        _k, _v = _s.split(":", 1)
+                        _k = _k.strip()
+                        _v = _v.strip()
+                        if _k and _v and len(_k) <= 60 and (_k.lower(), _v.lower()) not in _seen_kv:
+                            _seen_kv.add((_k.lower(), _v.lower()))
+                            _fmt_fields.append({
+                                "label": _k,
+                                "value": _v,
+                                "confidence": 0.94,
+                                "page": 1,
+                                "section": "Extracted Details",
+                                "structure_type": "label_value_pair",
+                                "source": "text_layer",
+                            })
+                for _tbl in _fmt_tables:
+                    _hdrs = _tbl.get("headers") or []
+                    if len(_hdrs) == 2:
+                        for _row in (_tbl.get("rows") or []):
+                            if isinstance(_row, dict):
+                                _vals = list(_row.values())
+                                if len(_vals) == 2:
+                                    _k = str(_vals[0] or "").strip()
+                                    _v = str(_vals[1] or "").strip()
+                                    if _k and _v and len(_k) <= 60 and (_k.lower(), _v.lower()) not in _seen_kv:
+                                        _seen_kv.add((_k.lower(), _v.lower()))
+                                        _fmt_fields.append({
+                                            "label": _k,
+                                            "value": _v,
+                                            "confidence": 0.94,
+                                            "page": 1,
+                                            "section": "Table Key-Value",
+                                            "structure_type": "label_value_pair",
+                                            "source": "table_kv",
+                                        })
+                _fmt_doc_type = "Email / Message / Letter" if _real_ext in (".eml", ".msg") else "Document"
+                _fmt_conf = 0.85
+                _fmt_needs_rev = False
+                _fmt_reasons: List[str] = []
+                try:
+                    from app.core.document_classifier import GeneralizedDocumentClassifier
+                    _cls_res = GeneralizedDocumentClassifier().classify(
+                        full_text=_full_fmt_txt,
+                        fields=_fmt_fields,
+                        table_rows=_fmt_tables,
+                    )
+                    if _cls_res.get("type"):
+                        _fmt_doc_type = _cls_res["type"]
+                        _fmt_conf = float(_cls_res.get("type_confidence") or 0.85)
+                        _fmt_needs_rev = bool(_cls_res.get("needs_review", False))
+                        _fmt_reasons = list(_cls_res.get("review_reasons") or [])
+                except Exception:
+                    pass
                 pipe_res = {
                     "failed": False,
-                    "status": "Done",
-                    "needs_review": False,
-                    "review_reasons": [],
-                    "type": "Email / Message / Letter" if _real_ext in (".eml", ".msg") else "Document",
-                    "type_confidence": 0.85,
-                    "fields": [],
-                    "tables": _fmt_res.get("tables", []),
+                    "status": "Done, check" if _fmt_needs_rev else "Done",
+                    "needs_review": _fmt_needs_rev,
+                    "review_reasons": _fmt_reasons,
+                    "type": _fmt_doc_type,
+                    "type_confidence": _fmt_conf,
+                    "fields": _fmt_fields,
+                    "tables": _fmt_tables,
                     "raw_text_by_page": _ptxt,
-                    "full_text": "\n\n".join(str(v) for _, v in sorted(_ptxt.items())),
+                    "full_text": _full_fmt_txt,
                     "page_quality": "clean (text layer)",
                     "page_conditions": [{"page": p, "condition": "clean (text layer)"} for p in sorted(_ptxt.keys())],
                 }
@@ -1574,6 +1632,9 @@ def create_batch(
                 continue
 
             safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", upload.filename or "doc")
+            if len(safe_filename) > 100:
+                _stem, _sext = os.path.splitext(safe_filename)
+                safe_filename = f"{_stem[:85]}{_sext[:15]}"
             clean_original_name = re.sub(r"\.\.+", "", os.path.basename(filename or safe_filename)).lstrip("._") or "document.pdf"
             file_id = str(uuid.uuid4())
             stored_path = os.path.join(STORAGE_DIR, f"{file_id}_{safe_filename}")
@@ -1763,6 +1824,9 @@ def append_files_to_batch(
                 continue
 
             safe_filename = re.sub(r"[^a-zA-Z0-9_.-]", "_", upload.filename or "doc")
+            if len(safe_filename) > 100:
+                _stem, _sext = os.path.splitext(safe_filename)
+                safe_filename = f"{_stem[:85]}{_sext[:15]}"
             clean_original_name = re.sub(r"\.\.+", "", os.path.basename(filename or safe_filename)).lstrip("._") or "document.pdf"
             file_id = str(uuid.uuid4())
             stored_path = os.path.join(STORAGE_DIR, f"{file_id}_{safe_filename}")
@@ -1919,6 +1983,10 @@ def presign_batch_file_upload(
     if not batch:
         raise HTTPException(status_code=404, detail="Batch not found")
 
+    settings = get_app_settings()
+    if getattr(settings, "STORAGE_BACKEND", "local").lower() not in ("s3", "minio"):
+        return {"direct_upload": False}
+
     ext = os.path.splitext(payload.filename or "")[1].lower()
     if ext not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Unsupported file type: {ext or 'unknown'}")
@@ -1930,10 +1998,6 @@ def presign_batch_file_upload(
     cumulative_bytes = _get_batch_existing_bytes(db, batch.id)
     if cumulative_bytes + payload.size_bytes > max_batch_bytes:
         raise HTTPException(status_code=413, detail="Combined batch size exceeds the 500 MB limit.")
-
-    settings = get_app_settings()
-    if getattr(settings, "STORAGE_BACKEND", "local").lower() not in ("s3", "minio"):
-        return {"direct_upload": False}
 
     from app.adapters.storage import S3Storage
 
@@ -2569,21 +2633,40 @@ def get_batch(
 
     files_list = (
         db.query(FileModel)
-        .options(defer(FileModel.preview_data), defer(FileModel.file_blob), defer(FileModel.regions_data))
+        .options(defer(FileModel.preview_data), defer(FileModel.file_blob))
         .filter(FileModel.batch_id == batch.id)
         .all()
     )
     file_ids = [f.id for f in files_list]
-    fields_by_file: Dict[str, List[FieldModel]] = {}
+    fields_by_file: Dict[str, List[Any]] = {}
     if file_ids:
-        for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
-            fields_by_file.setdefault(fld.file_id, []).append(fld)
+        from collections import namedtuple
+        _FldRow = namedtuple("_FldRow", [
+            "id", "file_id", "label", "original_label", "value", "original_value",
+            "confidence", "position", "source", "page", "bbox", "is_sensitive",
+            "detector_tag", "is_edited", "meta_info",
+        ])
+        for row in db.query(
+            FieldModel.id, FieldModel.file_id, FieldModel.label, FieldModel.original_label,
+            FieldModel.value, FieldModel.original_value, FieldModel.confidence,
+            FieldModel.position, FieldModel.source, FieldModel.page, FieldModel.bbox,
+            FieldModel.is_sensitive, FieldModel.detector_tag, FieldModel.is_edited, FieldModel.meta_info,
+        ).filter(FieldModel.file_id.in_(file_ids)).all():
+            fields_by_file.setdefault(row[1], []).append(_FldRow(*row))
     all_overrides = (
         db.query(PersonalOverrideModel)
         .filter(PersonalOverrideModel.user_id == user.id)
         .order_by(PersonalOverrideModel.updated_at.asc())
         .all()
     )
+    ov_by_file_id: Dict[str, List[PersonalOverrideModel]] = {}
+    ov_by_sha: Dict[str, List[PersonalOverrideModel]] = {}
+    for _ov in all_overrides:
+        if _ov.file_id:
+            ov_by_file_id.setdefault(_ov.file_id, []).append(_ov)
+        if _ov.file_sha256:
+            ov_by_sha.setdefault(_ov.file_sha256, []).append(_ov)
+    from app.core.personal_details import deduplicate_personal_list, merge_personal_items_with_overrides
 
     total_files = len(files_list)
     done_files = sum(1 for f in files_list if f.stage == "Done")
@@ -2749,14 +2832,16 @@ def get_batch(
 
         # Merge AI personal-information flags + persisted user overrides (survives reprocess & re-upload)
         try:
-            from app.core.personal_details import deduplicate_personal_list, merge_personal_items_with_overrides
             ai_pd_items = timings_dict.get("personal_details_cache_v3")
             if not isinstance(ai_pd_items, list):
                 ai_pd_items = []
-            ov_rows = [
-                ov for ov in all_overrides
-                if ov.file_id == f.id or (f.sha256 and ov.file_sha256 == f.sha256)
-            ]
+            ov_rows = list(ov_by_file_id.get(f.id, []))
+            if f.sha256:
+                _seen_ov = {o.id for o in ov_rows}
+                for _o in ov_by_sha.get(f.sha256, []):
+                    if _o.id not in _seen_ov:
+                        ov_rows.append(_o)
+                        _seen_ov.add(_o.id)
             merged_pd, personal_keys = merge_personal_items_with_overrides(ai_pd_items, fields_data, ov_rows)
             merged_pd = deduplicate_personal_list(merged_pd)
             ov_by_key = {
@@ -2857,7 +2942,7 @@ def get_batch(
             "model": f.model_name or timings_dict.get("model", "default"),
             "is_fallback": f.is_fallback or timings_dict.get("is_fallback", False),
             "fallback_triggered": bool(timings_dict.get("fallback_triggered") or f.is_fallback),
-            "timings": timings_dict,
+            "timings": {k: v for k, v in timings_dict.items() if k != "personal_details_cache_v3"},
             "fields": fields_data,
             "tables": json.loads(f.tables_data) if getattr(f, "tables_data", None) else [],
             "regions": json.loads(f.regions_data) if getattr(f, "regions_data", None) else [],
@@ -2876,7 +2961,7 @@ def get_batch(
 
     total_batch_time_ms = 0.0
     if batch.created_at:
-        finished_times = [f.finished_at for f in batch.files if f.finished_at]
+        finished_times = [f.finished_at for f in files_list if f.finished_at]
         if finished_times:
             latest_finish = max(finished_times)
             b_created = batch.created_at if batch.created_at.tzinfo else batch.created_at.replace(tzinfo=timezone.utc)
@@ -2952,12 +3037,28 @@ def get_batch_personal_details(
     grouped_files = []
     cache_updated = False
 
-    files = db.query(FileModel).filter(FileModel.batch_id == batch.id).all()
+    from sqlalchemy.orm import defer
+    files = (
+        db.query(FileModel)
+        .options(
+            defer(FileModel.preview_data),
+            defer(FileModel.file_blob),
+            defer(FileModel.regions_data),
+            defer(FileModel.tables_data),
+        )
+        .filter(FileModel.batch_id == batch.id)
+        .all()
+    )
     file_ids = [f.id for f in files]
-    fields_by_file: Dict[str, List[FieldModel]] = {}
+    from collections import namedtuple
+    _PdfFld = namedtuple("_PdfFld", ["id", "file_id", "label", "value", "page", "confidence", "is_sensitive", "meta_info"])
+    fields_by_file: Dict[str, List[Any]] = {}
     if file_ids:
-        for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
-            fields_by_file.setdefault(fld.file_id, []).append(fld)
+        for row in db.query(
+            FieldModel.id, FieldModel.file_id, FieldModel.label, FieldModel.value,
+            FieldModel.page, FieldModel.confidence, FieldModel.is_sensitive, FieldModel.meta_info,
+        ).filter(FieldModel.file_id.in_(file_ids)).all():
+            fields_by_file.setdefault(row[1], []).append(_PdfFld(*row))
 
     all_overrides = (
         db.query(PersonalOverrideModel)
@@ -2965,6 +3066,13 @@ def get_batch_personal_details(
         .order_by(PersonalOverrideModel.updated_at.asc())
         .all()
     )
+    ov_by_file_id: Dict[str, List[PersonalOverrideModel]] = {}
+    ov_by_sha: Dict[str, List[PersonalOverrideModel]] = {}
+    for _ov in all_overrides:
+        if _ov.file_id:
+            ov_by_file_id.setdefault(_ov.file_id, []).append(_ov)
+        if _ov.file_sha256:
+            ov_by_sha.setdefault(_ov.file_sha256, []).append(_ov)
 
     for f in files:
         try:
@@ -3031,10 +3139,13 @@ def get_batch_personal_details(
                 )
                 cache_updated = True
 
-        ov_rows = [
-            ov for ov in all_overrides
-            if ov.file_id == f.id or (f.sha256 and ov.file_sha256 == f.sha256)
-        ]
+        ov_rows = list(ov_by_file_id.get(f.id, []))
+        if f.sha256:
+            _seen_ov = {o.id for o in ov_rows}
+            for _o in ov_by_sha.get(f.sha256, []):
+                if _o.id not in _seen_ov:
+                    ov_rows.append(_o)
+                    _seen_ov.add(_o.id)
         items, _ = merge_personal_items_with_overrides(ai_items, fields_list, ov_rows)
         items = deduplicate_personal_list(items)
 
@@ -3099,21 +3210,40 @@ def get_batch_categories(
 
     files_list = (
         db.query(FileModel)
-        .options(defer(FileModel.preview_data), defer(FileModel.file_blob), defer(FileModel.regions_data))
+        .options(defer(FileModel.preview_data), defer(FileModel.file_blob))
         .filter(FileModel.batch_id == batch.id)
         .all()
     )
     file_ids = [f.id for f in files_list]
-    fields_by_file: Dict[str, List[FieldModel]] = {}
+    fields_by_file: Dict[str, List[Any]] = {}
     if file_ids:
-        for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
-            fields_by_file.setdefault(fld.file_id, []).append(fld)
+        from collections import namedtuple
+        _FldRow = namedtuple("_FldRow", [
+            "id", "file_id", "label", "original_label", "value", "original_value",
+            "confidence", "position", "source", "page", "bbox", "is_sensitive",
+            "detector_tag", "is_edited", "meta_info",
+        ])
+        for row in db.query(
+            FieldModel.id, FieldModel.file_id, FieldModel.label, FieldModel.original_label,
+            FieldModel.value, FieldModel.original_value, FieldModel.confidence,
+            FieldModel.position, FieldModel.source, FieldModel.page, FieldModel.bbox,
+            FieldModel.is_sensitive, FieldModel.detector_tag, FieldModel.is_edited, FieldModel.meta_info,
+        ).filter(FieldModel.file_id.in_(file_ids)).all():
+            fields_by_file.setdefault(row[1], []).append(_FldRow(*row))
     all_overrides = (
         db.query(PersonalOverrideModel)
         .filter(PersonalOverrideModel.user_id == user.id)
         .order_by(PersonalOverrideModel.updated_at.asc())
         .all()
     )
+    ov_by_file_id: Dict[str, List[PersonalOverrideModel]] = {}
+    ov_by_sha: Dict[str, List[PersonalOverrideModel]] = {}
+    for _ov in all_overrides:
+        if _ov.file_id:
+            ov_by_file_id.setdefault(_ov.file_id, []).append(_ov)
+        if _ov.file_sha256:
+            ov_by_sha.setdefault(_ov.file_sha256, []).append(_ov)
+    from app.core.personal_details import deduplicate_personal_list, merge_personal_items_with_overrides
 
     docs_payload = []
     for f in files_list:
@@ -4460,21 +4590,40 @@ def bulk_verify_clean(
 
     files_list = (
         db.query(FileModel)
-        .options(defer(FileModel.preview_data), defer(FileModel.file_blob), defer(FileModel.regions_data))
+        .options(defer(FileModel.preview_data), defer(FileModel.file_blob))
         .filter(FileModel.batch_id == batch.id)
         .all()
     )
     file_ids = [f.id for f in files_list]
-    fields_by_file: Dict[str, List[FieldModel]] = {}
+    fields_by_file: Dict[str, List[Any]] = {}
     if file_ids:
-        for fld in db.query(FieldModel).filter(FieldModel.file_id.in_(file_ids)).all():
-            fields_by_file.setdefault(fld.file_id, []).append(fld)
+        from collections import namedtuple
+        _FldRow = namedtuple("_FldRow", [
+            "id", "file_id", "label", "original_label", "value", "original_value",
+            "confidence", "position", "source", "page", "bbox", "is_sensitive",
+            "detector_tag", "is_edited", "meta_info",
+        ])
+        for row in db.query(
+            FieldModel.id, FieldModel.file_id, FieldModel.label, FieldModel.original_label,
+            FieldModel.value, FieldModel.original_value, FieldModel.confidence,
+            FieldModel.position, FieldModel.source, FieldModel.page, FieldModel.bbox,
+            FieldModel.is_sensitive, FieldModel.detector_tag, FieldModel.is_edited, FieldModel.meta_info,
+        ).filter(FieldModel.file_id.in_(file_ids)).all():
+            fields_by_file.setdefault(row[1], []).append(_FldRow(*row))
     all_overrides = (
         db.query(PersonalOverrideModel)
         .filter(PersonalOverrideModel.user_id == user.id)
         .order_by(PersonalOverrideModel.updated_at.asc())
         .all()
     )
+    ov_by_file_id: Dict[str, List[PersonalOverrideModel]] = {}
+    ov_by_sha: Dict[str, List[PersonalOverrideModel]] = {}
+    for _ov in all_overrides:
+        if _ov.file_id:
+            ov_by_file_id.setdefault(_ov.file_id, []).append(_ov)
+        if _ov.file_sha256:
+            ov_by_sha.setdefault(_ov.file_sha256, []).append(_ov)
+    from app.core.personal_details import deduplicate_personal_list, merge_personal_items_with_overrides
     for f in files_list:
         if f.status in ["Done, check", "Done"] and f.stage == "Done":
             all_clean = all(
@@ -4630,7 +4779,7 @@ def get_file_page_image(
                     headers={"Cache-Control": "private, max-age=3600"},
                 )
 
-        if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
+        if ext in (".txt", ".csv", ".tsv", ".eml", ".msg", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".xls", ".rtf", ".odt", ".ods", ".pptx", ".ppt", ".html", ".xml"):
             png_bytes = _render_preview_fallback_png(f, f.stored_path)
             return Response(
                 content=png_bytes,
@@ -4695,7 +4844,7 @@ def get_file_page_image(
                             media_type="image/jpeg",
                             headers={"Cache-Control": "private, max-age=3600"},
                         )
-            if ext in (".txt", ".csv", ".eml", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".rtf"):
+            if ext in (".txt", ".csv", ".tsv", ".eml", ".msg", ".json", ".md", ".log", ".docx", ".xlsx", ".doc", ".xls", ".rtf", ".odt", ".ods", ".pptx", ".ppt", ".html", ".xml"):
                 png_bytes = _render_preview_fallback_png(f, f.stored_path)
                 return Response(
                     content=png_bytes,
@@ -4998,10 +5147,19 @@ def download_batch_zip(
                     ws_line_items.append(li_row)
                     line_items_csv_rows.append(li_row)
 
+        def _safe_csv_cell(v):
+            s = "" if v is None else str(v)
+            if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+                return "'" + s
+            return s
+
+        def _safe_csv_row(r):
+            return [_safe_csv_cell(c) for c in r]
+
         li_csv_buf = io.StringIO()
         li_writer = csv.writer(li_csv_buf, quoting=csv.QUOTE_MINIMAL)
         for r in line_items_csv_rows:
-            li_writer.writerow(r)
+            li_writer.writerow(_safe_csv_row(r))
         zf.writestr("line_items.csv", li_csv_buf.getvalue().encode("utf-8-sig"))
 
         # 3b. Structured Details sheet
@@ -5026,7 +5184,7 @@ def download_batch_zip(
                 if val_clean in ("-", '"-"', "'-'", "--", "N/A"):
                     val_clean = ""
                 row_item = [f.original_name, fld.page or 1, sec, fld.label, val_clean, stype, order]
-                struct_csv_writer.writerow(row_item)
+                struct_csv_writer.writerow(_safe_csv_row(row_item))
                 ws_struct.append(row_item)
 
         zf.writestr("structured_details.csv", struct_csv_buf.getvalue().encode("utf-8-sig"))
@@ -5052,11 +5210,11 @@ def download_batch_zip(
 
             type_csv_buf = io.StringIO()
             type_csv_writer = csv.writer(type_csv_buf, quoting=csv.QUOTE_MINIMAL)
-            type_csv_writer.writerow(sheet_header)
+            type_csv_writer.writerow(_safe_csv_row(sheet_header))
 
             # Global CSV header for section
-            global_csv_writer.writerow([f"=== {doc_type} ({len(group_files)} files) ==="])
-            global_csv_writer.writerow(sheet_header)
+            global_csv_writer.writerow(_safe_csv_row([f"=== {doc_type} ({len(group_files)} files) ==="]))
+            global_csv_writer.writerow(_safe_csv_row(sheet_header))
 
             for f in group_files:
                 field_map = {}
