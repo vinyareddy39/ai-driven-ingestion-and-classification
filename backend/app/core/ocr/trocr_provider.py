@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import logging
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -93,10 +95,22 @@ class TrOCRProvider(HuggingFaceProviderBase):
         pages: Dict[int, np.ndarray],
         batch_size: Optional[int] = None,
     ) -> OCRResult:
-        """Preprocess pages, crop text lines, run batched TrOCR inference, and preserve bounding boxes."""
+        """Preprocess pages, crop text lines, run batched TrOCR inference (or HF Inference API), and preserve bounding boxes."""
         settings = get_app_settings()
         bs = batch_size or settings.OCR_BATCH_SIZE or 8
-        if not settings.HF_OCR_ENABLED or not settings.HF_TROCR_ENABLED or not self._ensure_loaded():
+        if not settings.HF_OCR_ENABLED or not settings.HF_TROCR_ENABLED:
+            return OCRResult(
+                full_text="",
+                pages_count=len(pages),
+                bounding_boxes=[],
+                engine_name=f"trocr:{self.model_id}",
+                engine_version="unavailable",
+                page_methods=[],
+            )
+        if not self._ensure_loaded():
+            hf_token = (os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN") or "").strip()
+            if hf_token:
+                return self._recognize_via_inference_api(pages, hf_token)
             return OCRResult(
                 full_text="",
                 pages_count=len(pages),
@@ -162,5 +176,83 @@ class TrOCRProvider(HuggingFaceProviderBase):
             bounding_boxes=bboxes,
             engine_name=f"trocr:{self.model_id}",
             engine_version="1.0.0",
+            page_methods=page_methods,
+        )
+
+    def _recognize_via_inference_api(self, pages: Dict[int, np.ndarray], hf_token: str) -> OCRResult:
+        """Call Hugging Face Inference API for TrOCR when local PyTorch/Transformers are not installed."""
+        import httpx
+
+        urls = [
+            f"https://router.huggingface.co/hf-inference/models/{self.model_id}",
+            f"https://api-inference.huggingface.co/models/{self.model_id}",
+        ]
+        headers = {
+            "Authorization": f"Bearer {hf_token}",
+            "Content-Type": "image/png",
+            "x-wait-for-model": "true",
+        }
+        all_lines: List[str] = []
+        bboxes: List[BoundingBox] = []
+        page_methods: List[str] = []
+
+        with httpx.Client(timeout=30.0) as client:
+            for p_num in sorted(pages.keys()):
+                raw_img = pages[p_num]
+                prep_img, _ = preprocess_image(raw_img)
+                boxes = detect_line_crops(prep_img)[:40]
+                if not boxes:
+                    h, w = prep_img.shape[:2]
+                    boxes = [(0, 0, w, h)]
+
+                for x, y, cw, ch in boxes:
+                    crop_bgr = prep_img[y : y + ch, x : x + cw]
+                    crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+                    buf = io.BytesIO()
+                    Image.fromarray(crop_rgb).save(buf, format="PNG")
+                    img_bytes = buf.getvalue()
+
+                    txt = ""
+                    for url in urls:
+                        try:
+                            resp = client.post(url, headers=headers, content=img_bytes)
+                            if resp.status_code in (404, 410):
+                                continue
+                            if resp.status_code == 200:
+                                payload = resp.json()
+                                if isinstance(payload, list) and payload:
+                                    txt = str(payload[0].get("generated_text") or "").strip()
+                                elif isinstance(payload, dict):
+                                    txt = str(payload.get("generated_text") or "").strip()
+                            else:
+                                logger.warning(f"HF Inference API status={resp.status_code} model={self.model_id}")
+                            break
+                        except Exception as api_err:
+                            logger.warning(f"HF Inference API error for {self.model_id}: {api_err}")
+                            break
+
+                    if txt:
+                        all_lines.append(txt)
+                        bboxes.append(
+                            BoundingBox(
+                                text=txt,
+                                x0=float(x),
+                                y0=float(y),
+                                x1=float(x + cw),
+                                y1=float(y + ch),
+                                page=p_num,
+                                confidence=0.85,
+                            )
+                        )
+                page_methods.append(f"trocr_api:{self.model_id.split('/')[-1]}")
+
+        full_text = "\n".join(all_lines)
+        logger.info(f"HF Inference API TrOCR complete: model={self.model_id} crops={len(bboxes)} chars={len(full_text)}")
+        return OCRResult(
+            full_text=full_text,
+            pages_count=len(pages),
+            bounding_boxes=bboxes,
+            engine_name=f"trocr_api:{self.model_id}",
+            engine_version="hf-inference-api",
             page_methods=page_methods,
         )
