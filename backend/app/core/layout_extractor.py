@@ -36,6 +36,116 @@ from app.core.comprehensive_extractor import (
 logger = logging.getLogger(__name__)
 
 
+def _tesseract_ocr_page(page_num: int, img: np.ndarray) -> Optional[Any]:
+    """Run pytesseract on a single page image and return an OCRResult with line-grouped text."""
+    try:
+        import pytesseract
+        from app.core.interfaces import BoundingBox, OCRResult
+
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB) if img.ndim == 3 else img
+        data = pytesseract.image_to_data(rgb, config="--psm 6", output_type=pytesseract.Output.DICT)
+        n = len(data.get("text", []))
+        boxes: List[BoundingBox] = []
+        lines: Dict[Tuple[int, int, int], List[str]] = {}
+
+        for i in range(n):
+            txt = str(data["text"][i] or "").strip()
+            if not txt:
+                continue
+            try:
+                conf_raw = float(data["conf"][i])
+            except Exception:
+                conf_raw = -1.0
+            conf = max(0.0, min(1.0, conf_raw / 100.0)) if conf_raw >= 0 else 0.75
+            x0 = float(data["left"][i])
+            y0 = float(data["top"][i])
+            x1 = x0 + float(data["width"][i])
+            y1 = y0 + float(data["height"][i])
+            boxes.append(
+                BoundingBox(
+                    text=txt,
+                    x0=x0,
+                    y0=y0,
+                    x1=x1,
+                    y1=y1,
+                    page=page_num,
+                    confidence=conf,
+                )
+            )
+            key = (
+                int(data.get("block_num", [0] * n)[i]),
+                int(data.get("par_num", [0] * n)[i]),
+                int(data.get("line_num", [0] * n)[i]),
+            )
+            lines.setdefault(key, []).append(txt)
+
+        full_text = "\n".join(" ".join(words) for _, words in sorted(lines.items())).strip()
+        if not full_text:
+            return None
+        return OCRResult(
+            full_text=full_text,
+            pages_count=1,
+            bounding_boxes=boxes,
+            engine_name="tesseract",
+            engine_version="pytesseract",
+            page_methods=[f"page_{page_num}:tesseract"],
+        )
+    except Exception as tess_err:
+        logger.debug(f"Tesseract fallback skipped on page {page_num}: {tess_err}")
+        return None
+
+
+def _run_page_ocr_with_fallback(
+    page_num: int,
+    prep_img: np.ndarray,
+    raw_img: Optional[np.ndarray] = None,
+    label: str = "page",
+) -> Tuple[Any, str, bool, Dict[str, Any]]:
+    """Run PaddleOCR -> pytesseract fallback -> IntelligentOCRRouter for a single page image."""
+    from app.core.interfaces import OCRResult
+
+    ocr_res = None
+    try:
+        from app.core.ocr.paddle_provider import PaddleOCRProvider
+
+        paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({page_num: prep_img})
+        if paddle_res.full_text.strip():
+            ocr_res = paddle_res
+    except Exception as p_err:
+        logger.debug(f"PaddleOCR skipped on {label} {page_num}: {p_err}")
+
+    if ocr_res is None:
+        ocr_res = _tesseract_ocr_page(page_num, prep_img)
+    if ocr_res is None and raw_img is not None:
+        ocr_res = _tesseract_ocr_page(page_num, raw_img)
+
+    if ocr_res is None:
+        ocr_res = OCRResult(
+            full_text="",
+            pages_count=1,
+            bounding_boxes=[],
+            engine_name="paddleocr:en",
+            engine_version="empty",
+            page_methods=[],
+        )
+
+    ocr_provider_used = getattr(ocr_res, "engine_name", "paddleocr:en") or "paddleocr:en"
+    fallback_used = False
+    provider_outputs_map: Dict[str, Any] = {}
+    try:
+        from app.core.ocr.ocr_router import get_ocr_router
+
+        routed = get_ocr_router().enhance_if_needed(ocr_res, {page_num: prep_img})
+        ocr_res = routed["selected"]
+        ocr_provider_used = routed["ocr_provider"]
+        fallback_used = bool(routed["fallback_triggered"])
+        provider_outputs_map = routed["provider_outputs"]
+    except Exception as router_err:
+        logger.warning(f"OCR router skipped on {label} {page_num}: {router_err}")
+
+    return ocr_res, ocr_provider_used, fallback_used, provider_outputs_map
+
+
 def split_tall_image_into_pages(img_bgr: np.ndarray) -> List[np.ndarray]:
     """Split a tall vertically stacked multi-page image into page-sized slices along whitespace gutters."""
     if img_bgr is None or img_bgr.size == 0:
@@ -303,36 +413,13 @@ class LayoutAwareExtractor:
                 })
 
                 _, png_buf = cv2.imencode(".png", prep_img)
-                ocr_res = None
-                try:
-                    from app.core.ocr.paddle_provider import PaddleOCRProvider
-
-                    paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({page_num: prep_img})
-                    if paddle_res.full_text.strip():
-                        ocr_res = paddle_res
-                except Exception as p_err:
-                    logger.debug(f"PaddleOCR skipped on PDF page {page_num}: {p_err}")
-
-                if ocr_res is None:
-                    from app.core.interfaces import OCRResult
-                    ocr_res = OCRResult(
-                        full_text="",
-                        pages_count=1,
-                        bounding_boxes=[],
-                        engine_name="paddleocr:en",
-                        engine_version="empty",
-                        page_methods=[],
-                    )
-
-                try:
-                    from app.core.ocr.ocr_router import get_ocr_router
-
-                    routed = get_ocr_router().enhance_if_needed(ocr_res, {page_num: prep_img})
-                    ocr_res = routed["selected"]
-                    if routed["fallback_triggered"]:
-                        pdf_fallback = True
-                    pdf_providers.append(routed["ocr_provider"])
-                    pdf_provider_outputs.update(routed["provider_outputs"])
+                ocr_res, _prov, _fb, _pout = _run_page_ocr_with_fallback(
+                    page_num, prep_img, raw_img=img_bgr, label="PDF page"
+                )
+                if _fb:
+                    pdf_fallback = True
+                pdf_providers.append(_prov)
+                pdf_provider_outputs.update(_pout)
                 except Exception as router_err:
                     logger.warning(f"OCR router skipped on PDF page {page_num}: {router_err}")
                 penalty = quality["confidence_penalty"]
@@ -417,36 +504,13 @@ class LayoutAwareExtractor:
             if first_preview is None:
                 first_preview = png_buf.tobytes()
 
-            ocr_res = None
-            try:
-                from app.core.ocr.paddle_provider import PaddleOCRProvider
-
-                paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({f_idx: prep_img})
-                if paddle_res.full_text.strip():
-                    ocr_res = paddle_res
-            except Exception as p_err:
-                logger.debug(f"PaddleOCR skipped on {file_label} page {f_idx}: {p_err}")
-
-            if ocr_res is None:
-                from app.core.interfaces import OCRResult
-                ocr_res = OCRResult(
-                    full_text="",
-                    pages_count=1,
-                    bounding_boxes=[],
-                    engine_name="paddleocr:en",
-                    engine_version="empty",
-                    page_methods=[],
-                )
-
-            try:
-                from app.core.ocr.ocr_router import get_ocr_router
-
-                routed = get_ocr_router().enhance_if_needed(ocr_res, {f_idx: prep_img})
-                ocr_res = routed["selected"]
-                if routed["fallback_triggered"]:
-                    any_fallback = True
-                providers_seen.append(routed["ocr_provider"])
-                provider_outputs_map.update(routed["provider_outputs"])
+            ocr_res, _prov, _fb, _pout = _run_page_ocr_with_fallback(
+                f_idx, prep_img, raw_img=arr_bgr, label=f"{file_label} page"
+            )
+            if _fb:
+                any_fallback = True
+            providers_seen.append(_prov)
+            provider_outputs_map.update(_pout)
             except Exception as router_err:
                 logger.warning(f"OCR router skipped on {file_label} page {f_idx}: {router_err}")
 
@@ -538,40 +602,9 @@ class LayoutAwareExtractor:
         }
 
         _, png_buf = cv2.imencode(".png", prep_img)
-        ocr_res = None
-        try:
-            from app.core.ocr.paddle_provider import PaddleOCRProvider
-
-            paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({1: prep_img})
-            if paddle_res.full_text.strip():
-                ocr_res = paddle_res
-        except Exception as p_err:
-            logger.debug(f"PaddleOCR skipped on image: {p_err}")
-
-        if ocr_res is None:
-            from app.core.interfaces import OCRResult
-            ocr_res = OCRResult(
-                full_text="",
-                pages_count=1,
-                bounding_boxes=[],
-                engine_name="paddleocr:en",
-                engine_version="empty",
-                page_methods=[],
-            )
-
-        ocr_provider_used = getattr(ocr_res, "engine_name", "paddleocr:en") or "paddleocr:en"
-        fallback_used = False
-        provider_outputs_map: Dict[str, Any] = {}
-        try:
-            from app.core.ocr.ocr_router import get_ocr_router
-
-            routed = get_ocr_router().enhance_if_needed(ocr_res, {1: prep_img})
-            ocr_res = routed["selected"]
-            ocr_provider_used = routed["ocr_provider"]
-            fallback_used = bool(routed["fallback_triggered"])
-            provider_outputs_map = routed["provider_outputs"]
-        except Exception as router_err:
-            logger.warning(f"OCR router skipped on image: {router_err}")
+        ocr_res, ocr_provider_used, fallback_used, provider_outputs_map = _run_page_ocr_with_fallback(
+            1, prep_img, raw_img=img_bgr, label="image"
+        )
         penalty = quality["confidence_penalty"]
         page_dims = {1: (float(prep_img.shape[1]), float(prep_img.shape[0]))}
 
