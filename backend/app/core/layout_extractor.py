@@ -509,9 +509,9 @@ class LayoutAwareExtractor:
                 build_page_read_entry(
                     page_num=p_n,
                     real_file_type=real_ft,
-                    has_text_layer=is_digital_overall or not cond_by_p.get(p_n),
-                    page_kind="digital_text" if (is_digital_overall or not cond_by_p.get(p_n)) else "printed_scan",
-                    reader_used="pymupdf_digital" if (is_digital_overall or not cond_by_p.get(p_n)) else out.ocr_provider,
+                    has_text_layer=(len((out.pages_text.get(p_n) or "").strip()) >= 20) or not cond_by_p.get(p_n),
+                    page_kind="digital_text" if ((len((out.pages_text.get(p_n) or "").strip()) >= 20) or not cond_by_p.get(p_n)) else "printed_scan",
+                    reader_used="pymupdf_digital" if ((len((out.pages_text.get(p_n) or "").strip()) >= 20) or not cond_by_p.get(p_n)) else out.ocr_provider,
                     quality=cond_by_p.get(p_n),
                     text=out.pages_text.get(p_n, ""),
                     escalated=bool(pdf_fallback),

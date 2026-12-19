@@ -47,7 +47,7 @@ class GeneralizedDocumentPipeline:
 
         # Rule 4 & 5: Empty reading after trying every orientation & contrast attempt
         # Blank page or unreadable noise page with no valid labelled fields
-        if total_words == 0 or (len(valid_fields) == 0 and (total_words < 15 or has_noise_level)):
+        if total_words == 0 or (len(valid_fields) == 0 and (total_words < 3 or has_noise_level)):
             page_qual = "clean"
             if extraction.page_conditions:
                 conds = [c.get("condition", "clean") for c in extraction.page_conditions]
