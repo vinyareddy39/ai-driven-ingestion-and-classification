@@ -2941,6 +2941,7 @@ def get_batch(
             "failed_pages": timings_dict.get("failed_pages", []),
             "remaining_pages": timings_dict.get("remaining_pages", []),
             "page_limit_notice": timings_dict.get("page_limit_notice"),
+            "page_read_info": timings_dict.get("page_read_info", []),
             "taking_longer": taking_longer,
             "type": doc_type_val,
             "type_confidence": timings_dict.get("type_confidence", 0.95),

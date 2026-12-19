@@ -4651,7 +4651,7 @@ export default function App() {
                           💡 Tip: Select any text on page to fill into the active field. Use `[` and `]` to navigate files, `Enter` to accept suggestions, `Delete` to remove.
                         </span>
                         {(() => {
-                          const readList = ((f as any).stage_timings?.page_read_info || []) as Array<Record<string, any>>;
+                          const readList = ((f as any).page_read_info || (f as any).stage_timings?.page_read_info || []) as Array<Record<string, any>>;
                           const pInfo = readList.find((x) => Number(x.page) === previewPage) || readList[0];
                           if (!pInfo) return null;
                           return (
