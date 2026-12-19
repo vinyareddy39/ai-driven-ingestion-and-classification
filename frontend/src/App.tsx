@@ -4650,6 +4650,39 @@ export default function App() {
                         <span style={{ display: 'block', fontSize: '11px', color: 'var(--muted)', marginTop: '2px' }}>
                           💡 Tip: Select any text on page to fill into the active field. Use `[` and `]` to navigate files, `Enter` to accept suggestions, `Delete` to remove.
                         </span>
+                        {(() => {
+                          const readList = ((f as any).stage_timings?.page_read_info || []) as Array<Record<string, any>>;
+                          const pInfo = readList.find((x) => Number(x.page) === previewPage) || readList[0];
+                          if (!pInfo) return null;
+                          return (
+                            <div
+                              id="how-this-was-read-card"
+                              style={{
+                                marginTop: '10px',
+                                padding: '10px 12px',
+                                borderRadius: '8px',
+                                background: '#0f172a',
+                                border: '1px solid #334155',
+                                color: '#e2e8f0',
+                                fontSize: '12px',
+                                lineHeight: 1.5,
+                              }}
+                            >
+                              <div style={{ fontWeight: 700, color: '#38bdf8', marginBottom: '4px' }}>
+                                How this was read (Page {pInfo.page || previewPage})
+                              </div>
+                              <div>
+                                <strong>Content type:</strong> {pInfo.real_file_type} · <strong>Text layer:</strong> {pInfo.has_text_layer ? 'Yes' : 'No'} · <strong>Page kind:</strong> {pInfo.page_kind}
+                              </div>
+                              <div>
+                                <strong>Reader:</strong> {pInfo.reader_used}{pInfo.escalated ? ' (escalated)' : ''} · <strong>Quality:</strong> {Math.round((pInfo.image_quality_score ?? 1) * 100)}% · <strong>Language:</strong> {pInfo.language || 'unknown'}
+                              </div>
+                              <div style={{ color: '#cbd5e1' }}>
+                                <strong>Orientation:</strong> {pInfo.before_after || `Before: ${pInfo.rotation_degrees ?? 0}° rotated -> After: 0° upright`}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     </div>
 

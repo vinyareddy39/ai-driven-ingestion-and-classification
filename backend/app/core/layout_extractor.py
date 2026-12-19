@@ -100,37 +100,68 @@ def _run_page_ocr_with_fallback(
     prep_img: np.ndarray,
     raw_img: Optional[np.ndarray] = None,
     label: str = "page",
+    quality: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Any, str, bool, Dict[str, Any]]:
-    """Run PaddleOCR -> pytesseract fallback -> IntelligentOCRRouter for a single page image."""
+    """Cost-aware cascade: skip blank -> Tesseract (155ms) -> escalate to RapidOCR (1s) if low conf or table/form."""
     from app.core.interfaces import OCRResult
+    from app.core.page_cascade import classify_visual_page_kind
 
-    ocr_res = None
-    try:
-        from app.core.ocr.paddle_provider import PaddleOCRProvider
+    gray = cv2.cvtColor(prep_img, cv2.COLOR_BGR2GRAY) if prep_img.ndim == 3 else prep_img
+    if float(np.std(gray)) < 5.0 or (float(np.mean(gray)) > 251.0 and float(np.std(gray)) < 12.0):
+        blank_res = OCRResult(
+            full_text="",
+            pages_count=1,
+            bounding_boxes=[],
+            engine_name="skipped_blank",
+            engine_version="cascade",
+            page_methods=[f"page_{page_num}:skipped_blank"],
+        )
+        return blank_res, "skipped_blank", False, {}
 
-        paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({page_num: prep_img})
-        if paddle_res.full_text.strip():
-            ocr_res = paddle_res
-    except Exception as p_err:
-        logger.debug(f"PaddleOCR skipped on {label} {page_num}: {p_err}")
+    # Step 1: Fast classic OCR (Tesseract ~155ms)
+    tess_res = _tesseract_ocr_page(page_num, prep_img)
+    if tess_res is None and raw_img is not None:
+        tess_res = _tesseract_ocr_page(page_num, raw_img)
 
-    if ocr_res is None:
-        ocr_res = _tesseract_ocr_page(page_num, prep_img)
-    if ocr_res is None and raw_img is not None:
-        ocr_res = _tesseract_ocr_page(page_num, raw_img)
+    tess_txt = (tess_res.full_text.strip() if tess_res else "")
+    tess_confs = [float(getattr(b, "confidence", 0.0)) for b in (tess_res.bounding_boxes if tess_res else [])]
+    tess_avg_conf = (sum(tess_confs) / len(tess_confs)) if tess_confs else 0.0
+    prelim_kind = classify_visual_page_kind(prep_img, tess_txt, quality)
+
+    need_rapidocr = (
+        tess_res is None
+        or len(tess_txt) < 25
+        or tess_avg_conf < 0.72
+        or prelim_kind in ("table", "form", "photograph", "handwriting", "printed_plus_handwriting")
+    )
+
+    ocr_res = tess_res
+    escalated = False
+    if need_rapidocr:
+        try:
+            from app.core.ocr.paddle_provider import PaddleOCRProvider
+
+            paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({page_num: prep_img})
+            if paddle_res.full_text.strip():
+                # Pick RapidOCR if Tesseract failed/was short or RapidOCR extracted more/cleaner text
+                if tess_res is None or len(paddle_res.full_text.strip()) >= len(tess_txt) * 0.85:
+                    ocr_res = paddle_res
+                    escalated = tess_res is not None
+        except Exception as p_err:
+            logger.debug(f"RapidOCR escalation skipped on {label} {page_num}: {p_err}")
 
     if ocr_res is None:
         ocr_res = OCRResult(
             full_text="",
             pages_count=1,
             bounding_boxes=[],
-            engine_name="paddleocr:en",
+            engine_name="tesseract",
             engine_version="empty",
             page_methods=[],
         )
 
-    ocr_provider_used = getattr(ocr_res, "engine_name", "paddleocr:en") or "paddleocr:en"
-    fallback_used = False
+    ocr_provider_used = getattr(ocr_res, "engine_name", "tesseract") or "tesseract"
+    fallback_used = escalated
     provider_outputs_map: Dict[str, Any] = {}
     try:
         from app.core.ocr.ocr_router import get_ocr_router
@@ -138,7 +169,7 @@ def _run_page_ocr_with_fallback(
         routed = get_ocr_router().enhance_if_needed(ocr_res, {page_num: prep_img})
         ocr_res = routed["selected"]
         ocr_provider_used = routed["ocr_provider"]
-        fallback_used = bool(routed["fallback_triggered"])
+        fallback_used = escalated or bool(routed["fallback_triggered"])
         provider_outputs_map = routed["provider_outputs"]
     except Exception as router_err:
         logger.warning(f"OCR router skipped on {label} {page_num}: {router_err}")
@@ -243,6 +274,7 @@ class ExtractionOutput:
     fallback_triggered: bool = False
     provider_outputs: Dict[str, Any] = field(default_factory=dict)
     ocr_result: Optional[Any] = None
+    page_read_info: List[Dict[str, Any]] = field(default_factory=list)
 
 
 DATE_REGEX = re.compile(
@@ -469,6 +501,25 @@ class LayoutAwareExtractor:
         out.ocr_provider = pdf_providers[-1] if (not is_digital_overall and pdf_providers) else "pymupdf_digital"
         out.fallback_triggered = bool(pdf_fallback)
         out.provider_outputs = pdf_provider_outputs
+        try:
+            from app.core.page_cascade import build_page_read_entry, detect_real_file_type
+            real_ft = detect_real_file_type(pdf_path)
+            cond_by_p = {c.get("page"): c for c in page_conditions if isinstance(c, dict)}
+            out.page_read_info = [
+                build_page_read_entry(
+                    page_num=p_n,
+                    real_file_type=real_ft,
+                    has_text_layer=is_digital_overall or not cond_by_p.get(p_n),
+                    page_kind="digital_text" if (is_digital_overall or not cond_by_p.get(p_n)) else "printed_scan",
+                    reader_used="pymupdf_digital" if (is_digital_overall or not cond_by_p.get(p_n)) else out.ocr_provider,
+                    quality=cond_by_p.get(p_n),
+                    text=out.pages_text.get(p_n, ""),
+                    escalated=bool(pdf_fallback),
+                )
+                for p_n in range(1, page_count + 1)
+            ]
+        except Exception:
+            pass
         return out
 
     def _extract_pages_from_bgr_list(self, pages_bgr: List[np.ndarray], file_label: str) -> ExtractionOutput:
@@ -631,6 +682,24 @@ class LayoutAwareExtractor:
         out.fallback_triggered = fallback_used
         out.provider_outputs = provider_outputs_map
         out.ocr_result = ocr_res
+        try:
+            from app.core.page_cascade import build_page_read_entry, classify_visual_page_kind, detect_real_file_type
+            p_kind = classify_visual_page_kind(prep_img, getattr(ocr_res, "full_text", ""), page_condition)
+            out.page_read_info = [
+                build_page_read_entry(
+                    page_num=1,
+                    real_file_type=detect_real_file_type(img_path),
+                    has_text_layer=False,
+                    page_kind=p_kind,
+                    reader_used=ocr_provider_used,
+                    quality=page_condition,
+                    text=getattr(ocr_res, "full_text", ""),
+                    escalated=fallback_used,
+                    needs_review=(p_kind in ("blank", "not_a_document", "handwriting")),
+                )
+            ]
+        except Exception:
+            pass
         return out
 
     def _extract_from_docx(self, docx_path: str) -> ExtractionOutput:

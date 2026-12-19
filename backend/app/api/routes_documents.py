@@ -281,6 +281,12 @@ def _dispatch_files_to_pool(file_ids: List[str]) -> None:
     from app.core.privacy import is_external_ai_allowed
 
     max_workers = max(1, int(getattr(settings, "BATCH_WORKERS", 4) or 4))
+    try:
+        import psutil
+        if psutil.virtual_memory().available < int(1.8 * 1024 * 1024 * 1024):
+            max_workers = min(max_workers, 2)
+    except Exception:
+        pass
     fast_vision_enabled = (
         os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
         and is_external_ai_allowed()
@@ -1451,6 +1457,7 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                     "failed_pages": failed_pages_list,
                     "remaining_pages": remaining_pages_list,
                     "page_limit_notice": page_limit_notice,
+                    "page_read_info": pipe_res.get("page_read_info", []),
                     "stage_breakdown_ms": {
                         "render_ocr_ms": ocr_ms,
                         "extract_ms": locals().get("extract_ms", 0.0),

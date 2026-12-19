@@ -79,6 +79,7 @@ class GeneralizedDocumentPipeline:
                 "preview_bytes": extraction.preview_bytes,
                 "page_count": extraction.page_count,
                 "page_conditions": extraction.page_conditions,
+                "page_read_info": getattr(extraction, "page_read_info", []),
                 "pipeline_version": pipeline_version,
                 "registry_version": registry_version,
             }
@@ -441,4 +442,5 @@ class GeneralizedDocumentPipeline:
             "fallback_triggered": bool(getattr(extraction, "fallback_triggered", False)),
             "provider_outputs": getattr(extraction, "provider_outputs", {}),
             "ocr_result": getattr(extraction, "ocr_result", None),
+            "page_read_info": getattr(extraction, "page_read_info", []),
         }
