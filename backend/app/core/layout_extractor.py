@@ -420,8 +420,6 @@ class LayoutAwareExtractor:
                     pdf_fallback = True
                 pdf_providers.append(_prov)
                 pdf_provider_outputs.update(_pout)
-                except Exception as router_err:
-                    logger.warning(f"OCR router skipped on PDF page {page_num}: {router_err}")
                 penalty = quality["confidence_penalty"]
                 page_blocks = self._parse_ocr_into_blocks(ocr_res, page_num, prep_img.shape[0], penalty)
                 all_blocks.extend(page_blocks)
@@ -511,8 +509,6 @@ class LayoutAwareExtractor:
                 any_fallback = True
             providers_seen.append(_prov)
             provider_outputs_map.update(_pout)
-            except Exception as router_err:
-                logger.warning(f"OCR router skipped on {file_label} page {f_idx}: {router_err}")
 
             page_dims[f_idx] = (float(prep_img.shape[1]), float(prep_img.shape[0]))
             p_blocks = self._parse_ocr_into_blocks(ocr_res, f_idx, prep_img.shape[0], quality["confidence_penalty"])
