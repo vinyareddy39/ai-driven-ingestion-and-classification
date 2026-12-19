@@ -109,19 +109,27 @@ def create_app() -> FastAPI:
             if orig_clean and orig_clean not in origins:
                 origins.append(orig_clean)
 
-    regex_pattern = r"^https?://(localhost|127\.0\.0\.1|.*\.vercel\.app|.*\.trycloudflare\.com|.*\.pages\.dev|.*\.onrender\.com)(:\d+)?$"
+    allow_origin_regex = None
     if cors_origins_raw == "*":
-        regex_pattern = r"^https?://.*$"
+        allow_origin_regex = r"^https?://.*$"
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=origins if cors_origins_raw != "*" else [],
-        allow_origin_regex=regex_pattern,
+        allow_origin_regex=allow_origin_regex,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
     app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=4)
+
+    @app.middleware("http")
+    async def add_security_headers(request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        return response
 
     app.include_router(auth_router)
     app.include_router(documents_router)

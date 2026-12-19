@@ -4437,7 +4437,12 @@ export default function App() {
 
                     {((f as any).type_confidence != null || (f as any).best_guess?.score != null) && (
                       <span className="badge" style={{ fontSize: '12px', background: 'var(--badge-bg, rgba(59,130,246,0.1))', color: 'var(--badge-color, #2563eb)', padding: '2px 8px', borderRadius: '4px' }}>
-                        {Math.round(((f as any).type_confidence || (f as any).best_guess?.score || 0.95) * 100)}% match
+                        {(() => {
+                      const rawScore = (f as any).type_confidence ?? (f as any).best_guess?.score;
+                      return typeof rawScore === 'number' && rawScore > 0
+                        ? `${Math.round(rawScore * 100)}% match`
+                        : 'Confidence N/A';
+                    })()}
                       </span>
                     )}
 
