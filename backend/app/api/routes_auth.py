@@ -6,6 +6,8 @@ import re
 import secrets
 import time
 from collections import defaultdict, deque
+import json
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -21,6 +23,30 @@ from app.core.jwt_auth import (
 from app.models.db import AuditEventModel, UserModel, get_db
 
 router = APIRouter(prefix="/api", tags=["auth"])
+
+
+def _parse_json_dict(raw: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _serialize_user(user: UserModel) -> Dict[str, Any]:
+    return {
+        "id": user.id,
+        "name": user.name,
+        "email": user.email,
+        "role": user.role,
+        "auth_provider": user.auth_provider,
+        "google_linked": bool(user.google_sub),
+        "allow_external_ai": user.allow_external_ai,
+        "tour_state": _parse_json_dict(getattr(user, "tour_state", None)),
+        "tips_seen": _parse_json_dict(getattr(user, "tips_seen", None)) or {},
+    }
 
 
 def _record_auth_audit(db: Session, user_id: str, email: str, method: str, action: str, detail: str = "") -> None:
@@ -198,14 +224,7 @@ def login(req: LoginRequest, response: Response, db: Session = Depends(get_db)):
 
     return {
         "token": token,
-        "user": {
-            "id": user.id,
-            "name": user.name,
-            "email": user.email,
-            "role": user.role,
-            "auth_provider": user.auth_provider,
-            "google_linked": bool(user.google_sub),
-        },
+        "user": _serialize_user(user),
     }
 
 
@@ -266,14 +285,7 @@ def google_login(req: GoogleLoginRequest, request: Request, response: Response, 
 
     return {
         "token": token,
-        "user": {
-            "id": user.id,
-            "name": user.name,
-            "email": user.email,
-            "role": user.role,
-            "auth_provider": user.auth_provider,
-            "google_linked": True,
-        },
+        "user": _serialize_user(user),
     }
 
 
@@ -310,14 +322,44 @@ def logout(response: Response):
 
 @router.get("/me")
 def get_me(user: UserModel = Depends(get_current_user)):
+    return _serialize_user(user)
+
+
+class OnboardingStateRequest(BaseModel):
+    tour_name: Optional[str] = "welcome_tour"
+    tour_version: Optional[int] = 1
+    tour_status: Optional[str] = None  # "completed" | "skipped"
+    tip_key: Optional[str] = None
+    reset_tips: Optional[bool] = False
+
+
+@router.put("/me/onboarding")
+def update_my_onboarding(
+    req: OnboardingStateRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if req.tour_status in ("completed", "skipped"):
+        state = {
+            "tour_name": req.tour_name or "welcome_tour",
+            "version": int(req.tour_version or 1),
+            "status": req.tour_status,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        user.tour_state = json.dumps(state)
+
+    if req.reset_tips:
+        user.tips_seen = json.dumps({})
+    elif req.tip_key:
+        current_tips = _parse_json_dict(getattr(user, "tips_seen", None)) or {}
+        current_tips[str(req.tip_key)] = True
+        user.tips_seen = json.dumps(current_tips)
+
+    db.commit()
     return {
-        "id": user.id,
-        "name": user.name,
-        "email": user.email,
-        "role": user.role,
-        "auth_provider": user.auth_provider,
-        "google_linked": bool(user.google_sub),
-        "allow_external_ai": user.allow_external_ai,
+        "ok": True,
+        "tour_state": _parse_json_dict(user.tour_state),
+        "tips_seen": _parse_json_dict(user.tips_seen) or {},
     }
 
 

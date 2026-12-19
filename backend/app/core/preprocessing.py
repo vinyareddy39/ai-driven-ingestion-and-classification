@@ -95,8 +95,8 @@ def detect_orientation_angle(img_bgr: np.ndarray) -> int:
             # Higher score for more readable words with higher confidence
             scores[ang] = float(cnt) * (avg_c / 100.0)
 
-            # Optimization: If angle 0 has very strong reading (>= 25 clear words, avg_conf >= 85), page is upright
-            if ang == 0 and cnt >= 25 and avg_c >= 85.0:
+            # Optimization: If angle 0 has reasonable reading (>= 8 clear words, avg_conf >= 65), page is upright
+            if ang == 0 and cnt >= 8 and avg_c >= 65.0:
                 return 0
 
         best_ang = max(scores, key=lambda k: scores[k])
@@ -418,9 +418,57 @@ def load_document_pages(file_path: str) -> List[np.ndarray]:
 
     # 4. Standard Images (PNG, JPG, BMP)
     else:
-        bgr = cv2.imread(file_path)
+        bgr = load_image_bgr(file_path)
         if bgr is not None:
             prep, _ = preprocess_image(bgr)
             pages_bgr.append(prep)
 
     return pages_bgr
+
+
+def _composite_bgra_on_white(img: np.ndarray) -> np.ndarray:
+    """Composite a 4-channel BGRA image onto a white background so transparent text stays visible."""
+    if img is None or img.ndim != 3 or img.shape[2] != 4:
+        return img
+    alpha = img[:, :, 3:4].astype(np.float32) / 255.0
+    bgr = img[:, :, :3].astype(np.float32) * alpha + 255.0 * (1.0 - alpha)
+    return np.clip(bgr, 0, 255).astype(np.uint8)
+
+
+def load_image_bgr(img_path: str) -> Optional[np.ndarray]:
+    """Load an image as BGR, applying EXIF orientation and compositing alpha onto white."""
+    try:
+        from PIL import Image, ImageOps
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except Exception:
+            pass
+
+        with Image.open(img_path) as pil_img:
+            pil_img = ImageOps.exif_transpose(pil_img)
+            if pil_img.mode in ("RGBA", "LA") or (pil_img.mode == "P" and "transparency" in pil_img.info):
+                rgba = pil_img.convert("RGBA")
+                white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                composited = Image.alpha_composite(white_bg, rgba).convert("RGB")
+                return cv2.cvtColor(np.array(composited), cv2.COLOR_RGB2BGR)
+            rgb = pil_img.convert("RGB")
+            return cv2.cvtColor(np.array(rgb), cv2.COLOR_RGB2BGR)
+    except Exception:
+        pass
+
+    img = cv2.imread(img_path, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        try:
+            with open(img_path, "rb") as f:
+                nparr = np.frombuffer(f.read(), np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
+        except Exception:
+            return None
+    if img is None:
+        return None
+    if img.ndim == 2:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if img.shape[2] == 4:
+        return _composite_bgra_on_white(img)
+    return img

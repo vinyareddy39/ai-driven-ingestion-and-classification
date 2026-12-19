@@ -116,6 +116,8 @@ class UserModel(Base):
     auth_provider = Column(String(32), default="password", nullable=False)
     email_verified = Column(Boolean, default=False, nullable=False)
     allow_external_ai = Column(Boolean, nullable=True, default=None)
+    tour_state = Column(Text, nullable=True, default=None)
+    tips_seen = Column(Text, nullable=True, default=None)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     disabled = Column(Boolean, default=False)
 
@@ -655,6 +657,8 @@ def init_db(db_url: str = None):
                     ("auth_provider", "VARCHAR(32) DEFAULT 'password'"),
                     ("email_verified", "BOOLEAN DEFAULT FALSE"),
                     ("allow_external_ai", "BOOLEAN"),
+                    ("tour_state", "TEXT"),
+                    ("tips_seen", "TEXT"),
                 ]
                 for col_name, col_type in user_cols_to_add:
                     if col_name not in existing_user_cols:

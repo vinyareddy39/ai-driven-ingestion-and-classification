@@ -250,20 +250,57 @@ export default function App() {
 
   const needsPrivacyChoice = Boolean(user && (user.allow_external_ai === null || user.allow_external_ai === undefined));
 
+  const isTourSeenForUser = (u: User | null): boolean => {
+    if (!u) return true;
+    const st = u.tour_state;
+    if (st && st.version === 1 && (st.status === 'completed' || st.status === 'skipped')) {
+      return true;
+    }
+    return Boolean(localStorage.getItem(`ecm_tour_done_${u.id}`));
+  };
+
   useEffect(() => {
-    if (!user || needsPrivacyChoice || view !== 'dash') return;
-    const key = `ecm_tour_done_${user.id}`;
-    if (!localStorage.getItem(key)) {
+    if (!user || needsPrivacyChoice || view !== 'dash' || isUploading) return;
+    if (!isTourSeenForUser(user)) {
       setTourStepIdx(0);
       setTourActive(true);
     }
-  }, [user, needsPrivacyChoice, view]);
+  }, [user, needsPrivacyChoice, view, isUploading]);
 
-  const closeTour = () => {
-    if (user) {
-      localStorage.setItem(`ecm_tour_done_${user.id}`, '1');
+  useEffect(() => {
+    if (isUploading && tourActive) {
+      setTourActive(false);
     }
+  }, [isUploading, tourActive]);
+
+  useEffect(() => {
+    if (!user) return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === `ecm_tour_done_${user.id}` && e.newValue) {
+        setTourActive(false);
+      }
+      if (e.key === `ecm_tips_seen_${user.id}`) {
+        setTipsVersion((v) => v + 1);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [user]);
+
+  const completeTour = (status: 'completed' | 'skipped') => {
     setTourActive(false);
+    if (!user) return;
+    localStorage.setItem(`ecm_tour_done_${user.id}`, status);
+    const nextState = {
+      tour_name: 'welcome_tour',
+      version: 1,
+      status,
+      updated_at: new Date().toISOString(),
+    };
+    setUser((prev) => (prev ? { ...prev, tour_state: nextState } : prev));
+    api.updateOnboarding({ tour_status: status, tour_version: 1 }).catch(() => {
+      // keep local fallback if server is temporarily unreachable
+    });
   };
 
   const handleSavePrivacy = async (allowExternalAi: boolean) => {
@@ -281,10 +318,12 @@ export default function App() {
 
   const getSeenTips = (): Record<string, boolean> => {
     if (!user) return {};
+    const serverTips = user.tips_seen || {};
     try {
-      return JSON.parse(localStorage.getItem(`ecm_tips_seen_${user.id}`) || '{}');
+      const localTips = JSON.parse(localStorage.getItem(`ecm_tips_seen_${user.id}`) || '{}');
+      return { ...localTips, ...serverTips };
     } catch {
-      return {};
+      return { ...serverTips };
     }
   };
 
@@ -293,7 +332,11 @@ export default function App() {
     const seen = getSeenTips();
     seen[tipKey] = true;
     localStorage.setItem(`ecm_tips_seen_${user.id}`, JSON.stringify(seen));
+    setUser((prev) => (prev ? { ...prev, tips_seen: { ...(prev.tips_seen || {}), [tipKey]: true } } : prev));
     setTipsVersion((v) => v + 1);
+    api.updateOnboarding({ tip_key: tipKey }).catch(() => {
+      // keep local fallback if server is temporarily unreachable
+    });
   };
 
   const duplicateFileNames = useMemo(() => {
@@ -2300,8 +2343,8 @@ export default function App() {
                 marginTop: '32px',
                 padding: '16px 20px',
                 borderRadius: '8px',
-                backgroundColor: 'var(--card, #111827)',
-                border: '1px solid var(--border, #2a3441)',
+                backgroundColor: '#0f172a',
+                border: '1px solid #334155',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
@@ -2310,11 +2353,11 @@ export default function App() {
               }}
             >
               <div style={{ maxWidth: '680px' }}>
-                <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--ink, #f1f5f9)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ fontWeight: 600, fontSize: '14px', color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <span>💾</span>
                   <span>Account Backup & Free PostgreSQL 30-Day Notice</span>
                 </div>
-                <div style={{ fontSize: '13px', color: 'var(--muted, #94a3b8)', marginTop: '4px', lineHeight: 1.4 }}>
+                <div style={{ fontSize: '13px', color: '#cbd5e1', marginTop: '4px', lineHeight: 1.4 }}>
                   Render free PostgreSQL databases expire and reset 30 days after creation. Export all your batches, documents, and reviewed fields in structured JSON and tabular CSV to keep a permanent local backup.
                 </div>
               </div>
@@ -5026,7 +5069,9 @@ export default function App() {
           }}
           onResetTips={() => {
             localStorage.removeItem(`ecm_tips_seen_${user.id}`);
+            setUser((prev) => (prev ? { ...prev, tips_seen: {} } : prev));
             setTipsVersion((v) => v + 1);
+            api.updateOnboarding({ reset_tips: true }).catch(() => {});
             setSettingsOpen(false);
           }}
           onClose={() => setSettingsOpen(false)}
@@ -5039,7 +5084,8 @@ export default function App() {
           stepIndex={Math.min(tourStepIdx, visibleTourSteps.length - 1)}
           onNext={() => setTourStepIdx((i) => Math.min(visibleTourSteps.length - 1, i + 1))}
           onPrev={() => setTourStepIdx((i) => Math.max(0, i - 1))}
-          onClose={closeTour}
+          onSkip={() => completeTour('skipped')}
+          onFinish={() => completeTour('completed')}
         />
       )}
 

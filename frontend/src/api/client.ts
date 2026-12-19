@@ -10,6 +10,13 @@ function getAuthHeader(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+export interface TourState {
+  tour_name?: string;
+  version?: number;
+  status?: 'completed' | 'skipped';
+  updated_at?: string;
+}
+
 export interface User {
   id: string;
   name: string;
@@ -18,6 +25,8 @@ export interface User {
   auth_provider?: string;
   google_linked?: boolean;
   allow_external_ai?: boolean | null;
+  tour_state?: TourState | null;
+  tips_seen?: Record<string, boolean>;
 }
 
 export interface EvidenceRecord {
@@ -295,6 +304,21 @@ export const api = {
       body: JSON.stringify({ allow_external_ai }),
     });
     if (!res.ok) throw new Error('Failed to save privacy preference.');
+    return res.json();
+  },
+
+  async updateOnboarding(payload: {
+    tour_status?: 'completed' | 'skipped';
+    tour_version?: number;
+    tip_key?: string;
+    reset_tips?: boolean;
+  }): Promise<{ ok: boolean; tour_state: TourState | null; tips_seen: Record<string, boolean> }> {
+    const res = await fetch(`${API_BASE}/me/onboarding`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+      body: JSON.stringify({ tour_name: 'welcome_tour', tour_version: 1, ...payload }),
+    });
+    if (!res.ok) throw new Error('Failed to save onboarding state.');
     return res.json();
   },
 

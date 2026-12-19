@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 export interface TourStepDef {
   id: string;
@@ -80,18 +80,61 @@ export const GuidedTourOverlay: React.FC<{
   stepIndex: number;
   onNext: () => void;
   onPrev: () => void;
-  onClose: () => void;
-}> = ({ steps, stepIndex, onNext, onPrev, onClose }) => {
+  onSkip: () => void;
+  onFinish: () => void;
+}> = ({ steps, stepIndex, onNext, onPrev, onSkip, onFinish }) => {
   const [rect, setRect] = useState<DOMRect | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const current = steps[stepIndex];
+  const isLast = stepIndex === steps.length - 1;
+
+  useEffect(() => {
+    const prevFocus = document.activeElement as HTMLElement | null;
+    cardRef.current?.focus();
+    return () => {
+      prevFocus?.focus?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onSkip();
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (isLast) onFinish();
+        else onNext();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (stepIndex > 0) onPrev();
+      } else if (e.key === 'Tab' && cardRef.current) {
+        const focusables = Array.from(
+          cardRef.current.querySelectorAll<HTMLElement>('button:not([disabled])')
+        );
+        if (focusables.length === 0) return;
+        const idx = focusables.indexOf(document.activeElement as HTMLElement);
+        if (e.shiftKey) {
+          if (idx <= 0) {
+            e.preventDefault();
+            focusables[focusables.length - 1].focus();
+          }
+        } else if (idx === focusables.length - 1 || idx === -1) {
+          e.preventDefault();
+          focusables[0].focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isLast, stepIndex, onNext, onPrev, onSkip, onFinish]);
 
   useEffect(() => {
     if (!current) return;
     const updateRect = () => {
       const el = document.querySelector(current.selector);
       if (el) {
-        const r = el.getBoundingClientRect();
-        setRect(r);
+        setRect(el.getBoundingClientRect());
       } else {
         setRect(null);
       }
@@ -99,9 +142,9 @@ export const GuidedTourOverlay: React.FC<{
 
     const el = document.querySelector(current.selector);
     if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      el.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
     }
-    const t = window.setTimeout(updateRect, 180);
+    const t = window.setTimeout(updateRect, 120);
     window.addEventListener('resize', updateRect);
     window.addEventListener('scroll', updateRect, true);
     return () => {
@@ -136,11 +179,12 @@ export const GuidedTourOverlay: React.FC<{
       role="dialog"
       aria-modal="true"
       aria-label="Guided tour"
+      onClick={onSkip}
       style={{
         position: 'fixed',
         inset: 0,
         zIndex: 1200,
-        background: 'rgba(2, 6, 23, 0.62)',
+        background: 'rgba(2, 6, 23, 0.65)',
         pointerEvents: 'auto',
       }}
     >
@@ -156,22 +200,26 @@ export const GuidedTourOverlay: React.FC<{
             border: '2px solid #38bdf8',
             boxShadow: '0 0 0 9999px rgba(2, 6, 23, 0.52), 0 0 24px rgba(56, 189, 248, 0.45)',
             pointerEvents: 'none',
-            transition: 'all 0.2s ease',
           }}
         />
       )}
       <div
-        className="card"
+        ref={cardRef}
+        tabIndex={-1}
+        onClick={(e) => e.stopPropagation()}
         style={{
           position: 'fixed',
           top,
           left,
           width: cardWidth,
           padding: '16px 18px',
-          background: 'var(--card, #0f172a)',
+          borderRadius: '10px',
+          background: '#0f172a',
+          color: '#f8fafc',
           border: '1px solid #38bdf8',
-          boxShadow: '0 18px 40px rgba(0,0,0,0.55)',
+          boxShadow: '0 18px 40px rgba(0,0,0,0.65)',
           zIndex: 1201,
+          outline: 'none',
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
@@ -181,35 +229,38 @@ export const GuidedTourOverlay: React.FC<{
           <button
             type="button"
             className="sec"
-            style={{ fontSize: '11px', padding: '2px 8px', minHeight: '24px' }}
-            onClick={onClose}
+            aria-label="Skip guided tour"
+            style={{ fontSize: '11px', padding: '2px 8px', minHeight: '24px', color: '#f8fafc', background: '#1e293b', borderColor: '#475569' }}
+            onClick={onSkip}
           >
             Skip
           </button>
         </div>
-        <div style={{ fontSize: '15px', fontWeight: 700, color: 'var(--ink, #f8fafc)', marginBottom: '6px' }}>
+        <div style={{ fontSize: '15px', fontWeight: 700, color: '#f8fafc', marginBottom: '6px' }}>
           {current.title}
         </div>
-        <div style={{ fontSize: '13px', color: 'var(--muted, #cbd5e1)', lineHeight: 1.45, marginBottom: '14px' }}>
+        <div style={{ fontSize: '13px', color: '#cbd5e1', lineHeight: 1.45, marginBottom: '14px' }}>
           {current.body}
         </div>
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: '8px' }}>
           <button
             type="button"
             className="sec"
+            aria-label="Previous tour step"
             disabled={stepIndex === 0}
             onClick={onPrev}
-            style={{ fontSize: '12px', padding: '5px 12px' }}
+            style={{ fontSize: '12px', padding: '5px 12px', color: '#f8fafc', background: '#1e293b', borderColor: '#475569' }}
           >
             Back
           </button>
           <button
             type="button"
             className="pri"
-            onClick={stepIndex === steps.length - 1 ? onClose : onNext}
+            aria-label={isLast ? 'Finish tour' : 'Next tour step'}
+            onClick={isLast ? onFinish : onNext}
             style={{ fontSize: '12px', padding: '5px 14px' }}
           >
-            {stepIndex === steps.length - 1 ? 'Finish' : 'Next'}
+            {isLast ? 'Finish' : 'Next'}
           </button>
         </div>
       </div>
@@ -231,12 +282,13 @@ export const OneTimeTipBanner: React.FC<{
         right: '18px',
         bottom: '18px',
         maxWidth: '360px',
-        zIndex: 1150,
-        background: 'var(--card, #0f172a)',
+        zIndex: 1350,
+        background: '#0f172a',
+        color: '#f8fafc',
         border: '1px solid #22d3ee',
         borderRadius: '10px',
         padding: '12px 14px',
-        boxShadow: '0 14px 32px rgba(0, 0, 0, 0.45)',
+        boxShadow: '0 14px 32px rgba(0, 0, 0, 0.55)',
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
@@ -244,13 +296,14 @@ export const OneTimeTipBanner: React.FC<{
         <button
           type="button"
           className="sec"
+          aria-label={`Dismiss ${tip.title}`}
           onClick={onDismiss}
-          style={{ fontSize: '11px', padding: '2px 10px', minHeight: '24px' }}
+          style={{ fontSize: '11px', padding: '2px 10px', minHeight: '24px', color: '#f8fafc', background: '#1e293b', borderColor: '#475569' }}
         >
           Got it
         </button>
       </div>
-      <div style={{ fontSize: '12.5px', color: 'var(--ink, #e2e8f0)', lineHeight: 1.45 }}>
+      <div style={{ fontSize: '12.5px', color: '#e2e8f0', lineHeight: 1.45 }}>
         {tip.body}
       </div>
     </div>
@@ -276,14 +329,25 @@ export const PrivacyChoiceModal: React.FC<{
       padding: '16px',
     }}
   >
-    <div className="card" style={{ width: '100%', maxWidth: '480px', padding: '22px' }}>
+    <div
+      style={{
+        width: '100%',
+        maxWidth: '480px',
+        padding: '22px',
+        borderRadius: '12px',
+        background: '#0f172a',
+        color: '#f8fafc',
+        border: '1px solid #334155',
+        boxShadow: '0 20px 44px rgba(0,0,0,0.6)',
+      }}
+    >
       <div style={{ fontSize: '11px', fontWeight: 700, color: '#38bdf8', marginBottom: '6px' }}>
         ONE-TIME PRIVACY CHOICE
       </div>
-      <h2 style={{ marginTop: 0, marginBottom: '8px', fontSize: '18px' }}>
+      <h2 style={{ marginTop: 0, marginBottom: '8px', fontSize: '18px', color: '#f8fafc' }}>
         How should your documents be processed?
       </h2>
-      <p className="sub" style={{ marginBottom: '16px', lineHeight: 1.5 }}>
+      <p style={{ marginBottom: '16px', lineHeight: 1.5, fontSize: '13.5px', color: '#cbd5e1' }}>
         Choose whether outside AI services may assist with handwriting and complex layouts, or if all files must stay strictly on this server. You can change this anytime in Settings.
       </p>
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
@@ -295,8 +359,8 @@ export const PrivacyChoiceModal: React.FC<{
           style={{ textAlign: 'left', padding: '12px 14px', height: 'auto' }}
         >
           <div style={{ fontWeight: 700, fontSize: '14px' }}>Allow outside AI services</div>
-          <div style={{ fontSize: '12px', opacity: 0.9, marginTop: '3px', fontWeight: 400 }}>
-            Best for handwriting and messy scans. Uses Gemini / Groq / Hugging Face when needed.
+          <div style={{ fontSize: '12px', opacity: 0.92, marginTop: '3px', fontWeight: 400 }}>
+            Best for handwriting and messy scans when enabled on the server.
           </div>
         </button>
         <button
@@ -304,10 +368,10 @@ export const PrivacyChoiceModal: React.FC<{
           className="sec"
           disabled={busy}
           onClick={() => onChoose(false)}
-          style={{ textAlign: 'left', padding: '12px 14px', height: 'auto' }}
+          style={{ textAlign: 'left', padding: '12px 14px', height: 'auto', background: '#1e293b', color: '#f8fafc', borderColor: '#475569' }}
         >
           <div style={{ fontWeight: 700, fontSize: '14px' }}>Server-only (local only)</div>
-          <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '3px', fontWeight: 400 }}>
+          <div style={{ fontSize: '12px', color: '#cbd5e1', marginTop: '3px', fontWeight: 400 }}>
             Uses only on-server OCR and local rules. Nothing is ever sent to outside AI services.
           </div>
         </button>
@@ -332,7 +396,7 @@ export const SettingsModal: React.FC<{
     style={{
       position: 'fixed',
       inset: 0,
-      background: 'rgba(2, 6, 23, 0.7)',
+      background: 'rgba(2, 6, 23, 0.72)',
       zIndex: 1200,
       display: 'flex',
       alignItems: 'center',
@@ -340,9 +404,21 @@ export const SettingsModal: React.FC<{
       padding: '16px',
     }}
   >
-    <div className="card" style={{ width: '100%', maxWidth: '460px', padding: '20px' }} onClick={(e) => e.stopPropagation()}>
-      <h3 style={{ marginTop: 0, marginBottom: '6px' }}>Settings</h3>
-      <p className="sub" style={{ marginBottom: '14px' }}>
+    <div
+      style={{
+        width: '100%',
+        maxWidth: '460px',
+        padding: '20px',
+        borderRadius: '12px',
+        background: '#0f172a',
+        color: '#f8fafc',
+        border: '1px solid #334155',
+        boxShadow: '0 20px 44px rgba(0,0,0,0.6)',
+      }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <h3 style={{ marginTop: 0, marginBottom: '6px', color: '#f8fafc' }}>Settings</h3>
+      <p style={{ marginBottom: '14px', fontSize: '13px', color: '#cbd5e1' }}>
         Manage your document processing privacy and onboarding helpers.
       </p>
 
@@ -350,12 +426,12 @@ export const SettingsModal: React.FC<{
         style={{
           padding: '12px 14px',
           borderRadius: '8px',
-          border: '1px solid var(--border, #2a3441)',
-          background: 'var(--panel, #0b1220)',
+          border: '1px solid #334155',
+          background: '#1e293b',
           marginBottom: '14px',
         }}
       >
-        <div style={{ fontWeight: 600, fontSize: '13.5px', marginBottom: '8px' }}>
+        <div style={{ fontWeight: 600, fontSize: '13.5px', marginBottom: '8px', color: '#f8fafc' }}>
           Document AI Privacy
         </div>
         <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', cursor: 'pointer', marginBottom: '8px' }}>
@@ -368,9 +444,9 @@ export const SettingsModal: React.FC<{
             style={{ width: 'auto', marginTop: '3px' }}
           />
           <div>
-            <div style={{ fontSize: '13px', fontWeight: 600 }}>Allow outside AI services</div>
-            <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
-              Uses external AI models for handwriting and complex documents.
+            <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc' }}>Allow outside AI services</div>
+            <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
+              Uses external AI models for handwriting and complex documents when available.
             </div>
           </div>
         </label>
@@ -384,8 +460,8 @@ export const SettingsModal: React.FC<{
             style={{ width: 'auto', marginTop: '3px' }}
           />
           <div>
-            <div style={{ fontSize: '13px', fontWeight: 600 }}>Server-only (local only)</div>
-            <div style={{ fontSize: '12px', color: 'var(--muted)' }}>
+            <div style={{ fontSize: '13px', fontWeight: 600, color: '#f8fafc' }}>Server-only (local only)</div>
+            <div style={{ fontSize: '12px', color: '#cbd5e1' }}>
               Documents stay on this server only — nothing is sent outside.
             </div>
           </div>
@@ -393,10 +469,10 @@ export const SettingsModal: React.FC<{
       </div>
 
       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginBottom: '14px' }}>
-        <button type="button" className="sec" onClick={onReplayTour} style={{ fontSize: '12px' }}>
-          Replay Guided Tour
+        <button type="button" className="sec" onClick={onReplayTour} style={{ fontSize: '12px', color: '#f8fafc', background: '#1e293b', borderColor: '#475569' }}>
+          Take the tour
         </button>
-        <button type="button" className="sec" onClick={onResetTips} style={{ fontSize: '12px' }}>
+        <button type="button" className="sec" onClick={onResetTips} style={{ fontSize: '12px', color: '#f8fafc', background: '#1e293b', borderColor: '#475569' }}>
           Reset One-Time Tips
         </button>
       </div>

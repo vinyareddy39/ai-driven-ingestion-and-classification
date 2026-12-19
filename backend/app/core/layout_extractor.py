@@ -24,7 +24,7 @@ import fitz  # PyMuPDF
 import numpy as np
 
 from app.core.config_loader import ConfigLoader
-from app.core.preprocessing import preprocess_image
+from app.core.preprocessing import load_image_bgr, preprocess_image
 from app.core.learned_registry import LearnedRegistry
 from app.core.structure_analyzer import PageStructureAnalyzer, PageRegion
 from app.core.comprehensive_extractor import (
@@ -549,28 +549,9 @@ class LayoutAwareExtractor:
             except Exception as te:
                 logger.debug(f"Multi-frame image check fallback to single-frame: {te}")
 
-        img_bgr = cv2.imread(img_path)
+        img_bgr = load_image_bgr(img_path)
         if img_bgr is None:
-            try:
-                with open(img_path, "rb") as f:
-                    img_bytes = f.read()
-                nparr = np.frombuffer(img_bytes, np.uint8)
-                img_bgr = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            except Exception as e:
-                raise DamagedFileException(f"Unable to decode image: {e}")
-
-        if img_bgr is None:
-            try:
-                from PIL import Image
-                try:
-                    import pillow_heif
-                    pillow_heif.register_heif_opener()
-                except Exception:
-                    pass
-                with Image.open(img_path) as _pil:
-                    img_bgr = cv2.cvtColor(np.array(_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
-            except Exception as e:
-                raise DamagedFileException(f"Unable to decode image: {e}")
+            raise DamagedFileException("Unable to decode image.")
 
         if img_bgr is None:
             raise DamagedFileException("Unable to decode image file.")
