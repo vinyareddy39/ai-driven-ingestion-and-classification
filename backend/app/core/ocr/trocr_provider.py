@@ -108,8 +108,10 @@ class TrOCRProvider(HuggingFaceProviderBase):
                 page_methods=[],
             )
         if not self._ensure_loaded():
+            from app.core.privacy import is_external_ai_allowed
+
             hf_token = (os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN") or "").strip()
-            if hf_token:
+            if hf_token and is_external_ai_allowed():
                 return self._recognize_via_inference_api(pages, hf_token)
             return OCRResult(
                 full_text="",

@@ -83,7 +83,9 @@ def extract_document_text_llm(
     )
 
     # Check if external AI calls are permitted
-    external_ai_allowed = os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
+    from app.core.privacy import is_external_ai_allowed
+
+    external_ai_allowed = is_external_ai_allowed()
 
     # 1. Try Groq text model FIRST if external AI is explicitly enabled
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -828,7 +830,9 @@ def extract_document_vision(
     global _call_count
     _call_count += 1
 
-    external_ai_allowed = os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
+    from app.core.privacy import is_external_ai_allowed
+
+    external_ai_allowed = is_external_ai_allowed()
 
     groq_key = os.getenv("GROQ_API_KEY", "").strip() if external_ai_allowed else ""
     openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip() if external_ai_allowed else ""

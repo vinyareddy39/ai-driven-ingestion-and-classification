@@ -115,6 +115,7 @@ class UserModel(Base):
     google_sub = Column(String(255), unique=True, nullable=True, index=True)
     auth_provider = Column(String(32), default="password", nullable=False)
     email_verified = Column(Boolean, default=False, nullable=False)
+    allow_external_ai = Column(Boolean, nullable=True, default=None)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     disabled = Column(Boolean, default=False)
 
@@ -653,6 +654,7 @@ def init_db(db_url: str = None):
                     ("google_sub", "VARCHAR(255)"),
                     ("auth_provider", "VARCHAR(32) DEFAULT 'password'"),
                     ("email_verified", "BOOLEAN DEFAULT FALSE"),
+                    ("allow_external_ai", "BOOLEAN"),
                 ]
                 for col_name, col_type in user_cols_to_add:
                     if col_name not in existing_user_cols:

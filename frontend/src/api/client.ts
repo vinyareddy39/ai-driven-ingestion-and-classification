@@ -14,6 +14,10 @@ export interface User {
   id: string;
   name: string;
   email: string;
+  role?: string;
+  auth_provider?: string;
+  google_linked?: boolean;
+  allow_external_ai?: boolean | null;
 }
 
 export interface EvidenceRecord {
@@ -281,6 +285,16 @@ export const api = {
       localStorage.removeItem('token');
       return null;
     }
+    return res.json();
+  },
+
+  async updatePrivacyPreference(allow_external_ai: boolean): Promise<{ ok: boolean; allow_external_ai: boolean }> {
+    const res = await fetch(`${API_BASE}/me/privacy`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeader() },
+      body: JSON.stringify({ allow_external_ai }),
+    });
+    if (!res.ok) throw new Error('Failed to save privacy preference.');
     return res.json();
   },
 

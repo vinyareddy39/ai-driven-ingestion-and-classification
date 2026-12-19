@@ -278,10 +278,12 @@ def _dispatch_files_to_pool(file_ids: List[str]) -> None:
             jdb.close()
         return
 
+    from app.core.privacy import is_external_ai_allowed
+
     max_workers = max(1, int(getattr(settings, "BATCH_WORKERS", 4) or 4))
     fast_vision_enabled = (
         os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
-        and os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
+        and is_external_ai_allowed()
     )
     fast_ids: set = set()
     if fast_vision_enabled and len(file_ids) > 0:
@@ -685,6 +687,9 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
     model_ms = 0.0
     db_write_ms = 0.0
 
+    from app.core.privacy import set_user_external_ai, reset_user_external_ai
+
+    _privacy_token = None
     f = None
     try:
         f = db.query(FileModel).filter(FileModel.id == file_id).first()
@@ -693,6 +698,10 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
 
         batch = db.query(BatchModel).filter(BatchModel.id == f.batch_id).first()
         user_id = batch.user_id if batch else None
+        if user_id:
+            from app.models.db import UserModel
+            owner = db.query(UserModel).filter(UserModel.id == user_id).first()
+            _privacy_token = set_user_external_ai(getattr(owner, "allow_external_ai", None) if owner else None)
 
         # 0. User-Scoped Cache Key: sha256 + prompt_version + user_id (scoped per user, never shared across users)
         t_h = time.perf_counter()
@@ -881,12 +890,14 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                     "page_conditions": [{"page": p, "condition": "clean (text layer)"} for p in sorted(_ptxt.keys())],
                 }
 
+        from app.core.privacy import is_external_ai_allowed
+
         fast_vision = False
         fast_pages = [1]
         if (
             pipe_res is None
             and os.getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
-            and os.getenv("ENABLE_EXTERNAL_AI", "false").lower() in ("true", "1")
+            and is_external_ai_allowed()
         ):
             if _fname_l.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".heic")):
                 fast_vision = True
@@ -983,8 +994,10 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
 
         ocr_ms = round((time.perf_counter() - t_read) * 1000, 2)
 
-        # Before marking a file "Could not read", retry with the vision model on the page image
-        if (pipe_res is None or pipe_res.get("failed") or (len(pipe_res.get("fields", [])) == 0 and not pipe_res.get("full_text", "").strip())) and error_category not in ("password", "empty", "damaged"):
+        # Before marking a file "Could not read", retry with the vision model on the page image (only if external AI allowed)
+        from app.core.privacy import is_external_ai_allowed
+
+        if (pipe_res is None or pipe_res.get("failed") or (len(pipe_res.get("fields", [])) == 0 and not pipe_res.get("full_text", "").strip())) and error_category not in ("password", "empty", "damaged") and is_external_ai_allowed():
             try:
                 from app.core.personal_details import extract_all_fields_single_pass
                 _vis_res = extract_all_fields_single_pass({}, f.stored_path or "")
@@ -1478,6 +1491,7 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
             except Exception:
                 pass
     finally:
+        reset_user_external_ai(_privacy_token)
         if "is_temp_dl" in locals() and is_temp_dl and "local_proc_path" in locals() and os.path.exists(local_proc_path):
             try:
                 os.remove(local_proc_path)
@@ -1504,6 +1518,7 @@ def process_batch_background(batch_id: str):
         files = db.query(FileModel).filter(FileModel.batch_id == batch_id).all()
         file_ids = [f.id for f in files]
     finally:
+        reset_user_external_ai(_privacy_token)
         if "is_temp_dl" in locals() and is_temp_dl and "local_proc_path" in locals() and os.path.exists(local_proc_path):
             try:
                 os.remove(local_proc_path)

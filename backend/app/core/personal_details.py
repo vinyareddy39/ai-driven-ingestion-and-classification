@@ -355,12 +355,9 @@ def _parse_single_pass_json(raw_text: str) -> Optional[Dict[str, Any]]:
 
 
 def _external_ai_allowed() -> bool:
-    try:
-        from app.core.settings import get_app_settings
+    from app.core.privacy import is_external_ai_allowed
 
-        return bool(getattr(get_app_settings(), "ENABLE_EXTERNAL_AI", False))
-    except Exception:
-        return os.getenv("ENABLE_EXTERNAL_AI", "false").strip().lower() in ("1", "true", "yes")
+    return is_external_ai_allowed()
 
 
 def _call_groq_json(doc_prompt: str) -> Optional[Dict[str, Any]]:

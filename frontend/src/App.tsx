@@ -1,5 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, API_BASE, pingBackendWithColdStartRetry, BatchCategoriesResponse, BatchItem, BatchPersonalDetailsResponse, FieldItem, FileItem, TableItem, User } from './api/client';
+import {
+  ALL_TOUR_STEPS,
+  GuidedTourOverlay,
+  OneTimeTipBanner,
+  PrivacyChoiceModal,
+  SettingsModal,
+  TipKey,
+} from './components/OnboardingAndPrivacy';
 import {
   bindBatchFilesToLocalFiles,
   clearLocalPreviewCaches,
@@ -227,9 +235,102 @@ export default function App() {
   const [isWakingUp, setIsWakingUp] = useState(false);
   const [wakingElapsed, setWakingElapsed] = useState(0);
   const [isExportingAccount, setIsExportingAccount] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [privacyBusy, setPrivacyBusy] = useState(false);
+  const [tourActive, setTourActive] = useState(false);
+  const [tourStepIdx, setTourStepIdx] = useState(0);
+  const [tipsVersion, setTipsVersion] = useState(0);
+
+  const visibleTourSteps = useMemo(() => {
+    const canLinkGoogle = Boolean(
+      user && user.auth_provider === 'password' && !user.google_linked && googleClientId
+    );
+    return ALL_TOUR_STEPS.filter((s) => (s.id === 'link-google' ? canLinkGoogle : true));
+  }, [user, googleClientId]);
+
+  const needsPrivacyChoice = Boolean(user && (user.allow_external_ai === null || user.allow_external_ai === undefined));
+
+  useEffect(() => {
+    if (!user || needsPrivacyChoice || view !== 'dash') return;
+    const key = `ecm_tour_done_${user.id}`;
+    if (!localStorage.getItem(key)) {
+      setTourStepIdx(0);
+      setTourActive(true);
+    }
+  }, [user, needsPrivacyChoice, view]);
+
+  const closeTour = () => {
+    if (user) {
+      localStorage.setItem(`ecm_tour_done_${user.id}`, '1');
+    }
+    setTourActive(false);
+  };
+
+  const handleSavePrivacy = async (allowExternalAi: boolean) => {
+    if (!user) return;
+    setPrivacyBusy(true);
+    try {
+      await api.updatePrivacyPreference(allowExternalAi);
+      setUser({ ...user, allow_external_ai: allowExternalAi });
+    } catch {
+      // keep modal open on failure
+    } finally {
+      setPrivacyBusy(false);
+    }
+  };
+
+  const getSeenTips = (): Record<string, boolean> => {
+    if (!user) return {};
+    try {
+      return JSON.parse(localStorage.getItem(`ecm_tips_seen_${user.id}`) || '{}');
+    } catch {
+      return {};
+    }
+  };
+
+  const dismissTip = (tipKey: TipKey) => {
+    if (!user) return;
+    const seen = getSeenTips();
+    seen[tipKey] = true;
+    localStorage.setItem(`ecm_tips_seen_${user.id}`, JSON.stringify(seen));
+    setTipsVersion((v) => v + 1);
+  };
+
+  const duplicateFileNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of batch?.files || []) {
+      counts.set(item.name, (counts.get(item.name) || 0) + 1);
+    }
+    return new Set([...counts.entries()].filter(([, cnt]) => cnt > 1).map(([nm]) => nm));
+  }, [batch?.files]);
+
+  const formatFileDisplayName = (file: { name: string; relative_path?: string }) => {
+    if (
+      duplicateFileNames.has(file.name) &&
+      file.relative_path &&
+      file.relative_path !== file.name
+    ) {
+      return file.relative_path;
+    }
+    return file.name;
+  };
 
   // Batch Personal Information Modal
   const [showPersonalModal, setShowPersonalModal] = useState(false);
+
+  const activeTipKey: TipKey | null = useMemo(() => {
+    if (!user || needsPrivacyChoice || tourActive) return null;
+    const seen = getSeenTips();
+    let candidate: TipKey | null = null;
+    if (sendBatchTarget) candidate = 'send';
+    else if (showPersonalModal) candidate = 'personal';
+    else if (view === 'proc') candidate = 'reading';
+    else if (view === 'results') candidate = 'results';
+    else if (view === 'view') candidate = 'check';
+    else if (view === 'past') candidate = 'past';
+    if (candidate && !seen[candidate]) return candidate;
+    return null;
+  }, [user, needsPrivacyChoice, tourActive, sendBatchTarget, showPersonalModal, view, tipsVersion]);
   const [personalLoading, setPersonalLoading] = useState(false);
   const [personalError, setPersonalError] = useState('');
   const [personalData, setPersonalData] = useState<BatchPersonalDetailsResponse | null>(null);
@@ -632,7 +733,7 @@ export default function App() {
       });
       googleBtnRef.current.innerHTML = '';
       gis.renderButton(googleBtnRef.current, {
-        theme: 'outline',
+        theme: 'filled_black',
         size: 'large',
         text: 'continue_with',
         width: 320,
@@ -693,7 +794,7 @@ export default function App() {
     });
     linkGoogleBtnRef.current.innerHTML = '';
     gis.renderButton(linkGoogleBtnRef.current, {
-      theme: 'outline',
+      theme: 'filled_black',
       size: 'medium',
       text: 'continue_with',
       width: 280,
@@ -1626,6 +1727,7 @@ export default function App() {
         )}
         {user && (user as any).auth_provider === 'password' && !(user as any).google_linked && googleClientId && (
           <button
+            id="tour-link-google"
             type="button"
             className="sec"
             style={{ fontSize: '12px', padding: '4px 10px' }}
@@ -1640,6 +1742,30 @@ export default function App() {
           </button>
         )}
         {user && (
+          <>
+            <button
+              type="button"
+              className="sec"
+              style={{ fontSize: '12px', padding: '4px 10px' }}
+              onClick={() => {
+                setView('dash');
+                setTourStepIdx(0);
+                setTourActive(true);
+              }}
+            >
+              Tour
+            </button>
+            <button
+              type="button"
+              className="sec"
+              style={{ fontSize: '12px', padding: '4px 10px' }}
+              onClick={() => setSettingsOpen(true)}
+            >
+              Settings
+            </button>
+          </>
+        )}
+        {user && (
           <button id="out" onClick={handleLogout}>
             Sign out
           </button>
@@ -1647,7 +1773,7 @@ export default function App() {
       </header>
 
       {/* Step indicator matching demo */}
-      <ol className="steps">
+      <ol id="tour-step-tabs" className="steps">
         {(Object.keys(stepNames) as Array<Exclude<ViewMode, 'past'>>).map((k) => {
           const canJump =
             (k === 'dash' && !!user) ||
@@ -1672,6 +1798,7 @@ export default function App() {
         })}
         {user && (
           <li
+            id="tour-past-uploads"
             key="past"
             className={view === 'past' ? 'on' : ''}
             style={{ cursor: 'pointer' }}
@@ -1758,7 +1885,17 @@ export default function App() {
                 <div style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '8px' }}>or</div>
                 {googleClientId ? (
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
-                    <div id="google-signin-btn" ref={googleBtnRef} />
+                    <div
+                      id="google-signin-btn"
+                      ref={googleBtnRef}
+                      style={{
+                        borderRadius: '8px',
+                        overflow: 'hidden',
+                        background: 'var(--bg-elevated, #111827)',
+                        border: '1px solid var(--border, #2a3441)',
+                        padding: '2px',
+                      }}
+                    />
                     {googleBlockedNote && (
                       <div style={{ fontSize: '11px', color: '#f59e0b' }}>{googleBlockedNote}</div>
                     )}
@@ -1804,6 +1941,7 @@ export default function App() {
               Add folders or files. Folders are read recursively. Each file is read from scratch.
             </p>
             <div
+              id="tour-upload-area"
               className={`drop ${isDragOver ? 'drag-over' : ''}`}
               onDragOver={(e) => {
                 e.preventDefault();
@@ -1895,7 +2033,7 @@ export default function App() {
                   Choose a folder
                 </button>
               </div>
-              <div style={{ marginTop: '10px', fontSize: '11px', color: 'var(--muted)', lineHeight: 1.5 }}>
+              <div id="tour-accepted-types" style={{ marginTop: '10px', fontSize: '11px', color: 'var(--muted)', lineHeight: 1.5 }}>
                 <strong>Accepted types:</strong> PDF, JPG/JPEG, PNG, TIF/TIFF, HEIC, WEBP, BMP, DOCX, DOC, RTF, ODT, XLSX, XLS, CSV, TSV, ODS, TXT, MD, EML, MSG, PPTX, PPT, HTML, XML, JSON, ZIP (max 50 MB/file, 500 files/batch, 500 MB total).
               </div>
             </div>
@@ -2157,12 +2295,13 @@ export default function App() {
 
             {/* Account Backup & Render Free-Tier 30-Day Expiry Notice */}
             <div
+              id="export-account-card"
               style={{
                 marginTop: '32px',
                 padding: '16px 20px',
                 borderRadius: '8px',
-                backgroundColor: '#f8fafc',
-                border: '1px solid #e2e8f0',
+                backgroundColor: 'var(--card, #111827)',
+                border: '1px solid var(--border, #2a3441)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
@@ -2171,11 +2310,11 @@ export default function App() {
               }}
             >
               <div style={{ maxWidth: '680px' }}>
-                <div style={{ fontWeight: 600, fontSize: '14px', color: '#0f172a', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ fontWeight: 600, fontSize: '14px', color: 'var(--ink, #f1f5f9)', display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <span>💾</span>
                   <span>Account Backup & Free PostgreSQL 30-Day Notice</span>
                 </div>
-                <div style={{ fontSize: '13px', color: '#64748b', marginTop: '4px', lineHeight: 1.4 }}>
+                <div style={{ fontSize: '13px', color: 'var(--muted, #94a3b8)', marginTop: '4px', lineHeight: 1.4 }}>
                   Render free PostgreSQL databases expire and reset 30 days after creation. Export all your batches, documents, and reviewed fields in structured JSON and tabular CSV to keep a permanent local backup.
                 </div>
               </div>
@@ -2890,7 +3029,7 @@ export default function App() {
                 return (
                   <div className="row" key={f.id}>
                     <span className="nm">
-                      {f.name}
+                      {formatFileDisplayName(f)}
                       {f.stage === 'Done' && f.type && (
                         <span className="pill" style={{ marginLeft: '8px', fontSize: '11px' }}>
                           {f.type} · {f.fields?.length || 0} details
@@ -3957,7 +4096,7 @@ export default function App() {
                           >
                             {/* Card Header */}
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap', marginBottom: '10px' }}>
-                              <strong style={{ fontSize: '14px' }}>{f.name}</strong>
+                              <strong style={{ fontSize: '14px' }}>{formatFileDisplayName(f)}</strong>
                               <span className="pill">{f.type}</span>
                               {(f.page_count || 1) > 1 && (
                                 <span className="pill">{f.page_count} pages</span>
@@ -4211,7 +4350,7 @@ export default function App() {
                     </button>
                   </div>
 
-                  <h1 style={{ overflowWrap: 'anywhere' }}>{f.name}</h1>
+                  <h1 style={{ overflowWrap: 'anywhere' }}>{formatFileDisplayName(f)}</h1>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', margin: '6px 0 16px 0' }}>
                     <div style={{ fontSize: '14px', color: 'var(--text-sub)' }}>
                       <strong>Document Type:</strong>
@@ -4837,7 +4976,16 @@ export default function App() {
               onChange={(e) => setLinkGooglePassword(e.target.value)}
             />
             <div style={{ marginTop: '12px', display: 'flex', justifyContent: 'center' }}>
-              <div ref={linkGoogleBtnRef} />
+              <div
+                ref={linkGoogleBtnRef}
+                style={{
+                  borderRadius: '8px',
+                  overflow: 'hidden',
+                  background: 'var(--bg-elevated, #111827)',
+                  border: '1px solid var(--border, #2a3441)',
+                  padding: '2px',
+                }}
+              />
             </div>
             {linkGoogleError && <div className="err" style={{ marginTop: '10px' }}>{linkGoogleError}</div>}
             {linkGoogleSuccess && (
@@ -4859,6 +5007,44 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {needsPrivacyChoice && (
+        <PrivacyChoiceModal busy={privacyBusy} onChoose={handleSavePrivacy} />
+      )}
+
+      {settingsOpen && user && (
+        <SettingsModal
+          allowExternalAi={user.allow_external_ai !== false}
+          busy={privacyBusy}
+          onChangePrivacy={handleSavePrivacy}
+          onReplayTour={() => {
+            setSettingsOpen(false);
+            setView('dash');
+            setTourStepIdx(0);
+            setTourActive(true);
+          }}
+          onResetTips={() => {
+            localStorage.removeItem(`ecm_tips_seen_${user.id}`);
+            setTipsVersion((v) => v + 1);
+            setSettingsOpen(false);
+          }}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {tourActive && visibleTourSteps.length > 0 && (
+        <GuidedTourOverlay
+          steps={visibleTourSteps}
+          stepIndex={Math.min(tourStepIdx, visibleTourSteps.length - 1)}
+          onNext={() => setTourStepIdx((i) => Math.min(visibleTourSteps.length - 1, i + 1))}
+          onPrev={() => setTourStepIdx((i) => Math.max(0, i - 1))}
+          onClose={closeTour}
+        />
+      )}
+
+      {activeTipKey && (
+        <OneTimeTipBanner tipKey={activeTipKey} onDismiss={() => dismissTip(activeTipKey)} />
       )}
     </div>
   );

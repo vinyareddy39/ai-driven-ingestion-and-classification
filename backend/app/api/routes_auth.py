@@ -317,4 +317,28 @@ def get_me(user: UserModel = Depends(get_current_user)):
         "role": user.role,
         "auth_provider": user.auth_provider,
         "google_linked": bool(user.google_sub),
+        "allow_external_ai": user.allow_external_ai,
     }
+
+
+class PrivacyPreferenceRequest(BaseModel):
+    allow_external_ai: bool
+
+
+@router.put("/me/privacy")
+def update_my_privacy(
+    req: PrivacyPreferenceRequest,
+    user: UserModel = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    user.allow_external_ai = bool(req.allow_external_ai)
+    db.commit()
+    _record_auth_audit(
+        db,
+        user.id,
+        user.email,
+        "privacy",
+        "privacy_preference_updated",
+        detail=f"allow_external_ai={user.allow_external_ai}",
+    )
+    return {"ok": True, "allow_external_ai": user.allow_external_ai}
