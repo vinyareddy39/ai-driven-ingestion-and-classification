@@ -595,6 +595,10 @@ export default function App() {
 
   useEffect(() => {
     if (view !== 'auth' || authMode !== 'in' || !googleClientId) return;
+    if (typeof window !== 'undefined' && window.location.hostname.endsWith('.trycloudflare.com')) {
+      setGoogleBlockedNote('Google Sign-In is unavailable on temporary Cloudflare Tunnel links. Use Email & Password or Register.');
+      return;
+    }
     let cancelled = false;
     const arr = new Uint8Array(16);
     window.crypto.getRandomValues(arr);

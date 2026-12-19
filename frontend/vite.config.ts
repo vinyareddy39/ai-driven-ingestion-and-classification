@@ -16,6 +16,8 @@ export default defineConfig({
     host: '0.0.0.0',
     allowedHosts: [
       '.trycloudflare.com',
+      '.dpdns.org',
+      'app.vinyadocreader.dpdns.org',
       'aluminum-feature-ordinance-gary.trycloudflare.com',
       'localhost',
       '127.0.0.1',

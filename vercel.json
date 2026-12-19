@@ -16,7 +16,7 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://ecm-project.duckdns.org/api/$1"
+      "destination": "https://api.vinyadocreader.dpdns.org/api/$1"
     },
     {
       "source": "/(.*)",
