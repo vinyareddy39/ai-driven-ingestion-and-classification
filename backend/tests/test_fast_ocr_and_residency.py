@@ -184,3 +184,68 @@ def test_table_rows_emit_fields_when_no_colon_labels(tmp_path):
     values = [f["value"] for f in out.fields]
     assert "Arjun Mehta" in values
     assert "9876500123" in values
+
+
+def test_external_ai_masks_pii_before_sending_and_unmasks_locally(monkeypatch):
+    """Groq/Gemini calls must mask structured PII before HTTP POST and restore values locally."""
+    import json
+    from app.core import personal_details as pd
+
+    monkeypatch.setenv("ENABLE_EXTERNAL_AI", "true")
+    monkeypatch.setenv("GROQ_API_KEY", "dummy-test-key")
+    monkeypatch.setenv("MASK_PII_BEFORE_EXTERNAL_AI", "true")
+
+    sent_payloads = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "document_type": "Bank Letter",
+                                    "fields": [
+                                        {"label": "Name", "value": "[NAME_1]", "is_personal": True},
+                                        {"label": "Phone", "value": "[PHONE_1]", "is_personal": True},
+                                        {"label": "Email", "value": "[EMAIL_1]", "is_personal": True},
+                                        {"label": "PAN", "value": "[PAN_1]", "is_personal": True},
+                                    ],
+                                    "tables": [],
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+    def _fake_post(url, headers=None, json=None, timeout=25):
+        sent_payloads.append(json)
+        return _FakeResp()
+
+    monkeypatch.setattr(pd.requests, "post", _fake_post)
+
+    raw_doc = (
+        "Name: Arjun Mehta\n"
+        "Mobile: 9876500123\n"
+        "Email: arjun.mehta@example.test\n"
+        "PAN: AKXPM5521D\n"
+        "Aadhaar: 5521 8830 9147\n"
+    )
+    out = pd._call_groq_json(raw_doc)
+    assert out is not None
+    assert len(sent_payloads) == 1
+    sent_text = sent_payloads[0]["messages"][1]["content"]
+    for secret in ("Arjun Mehta", "9876500123", "arjun.mehta@example.test", "AKXPM5521D", "5521 8830 9147"):
+        assert secret not in sent_text, f"PII leaked to external AI: {secret}"
+    for token in ("[NAME_1]", "[PHONE_1]", "[EMAIL_1]", "[PAN_1]", "[AADHAAR_1]"):
+        assert token in sent_text
+
+    restored = {f["label"]: f["value"] for f in out["fields"]}
+    assert restored["Name"] == "Arjun Mehta"
+    assert restored["Phone"] == "9876500123"
+    assert restored["Email"] == "arjun.mehta@example.test"
+    assert restored["PAN"] == "AKXPM5521D"

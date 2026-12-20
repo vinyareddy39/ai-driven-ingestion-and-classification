@@ -360,12 +360,82 @@ def _external_ai_allowed() -> bool:
     return is_external_ai_allowed()
 
 
+_PII_MASK_PATTERNS: List[Tuple[str, re.Pattern]] = [
+    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("PAN", re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")),
+    ("IFSC", re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")),
+    ("AADHAAR", re.compile(r"\b\d{4}[\s-]\d{4}[\s-]\d{4}\b")),
+    ("PHONE", re.compile(r"(?:\+?\d{1,3}[\s-]?)?\(?\d{3,5}\)?[\s-]?\d{3,4}[\s-]?\d{4}\b")),
+    ("ACCOUNT", re.compile(r"\b\d{9,18}\b")),
+]
+_LABELED_PII_RE = re.compile(
+    r"(?im)^(\s*(?:full\s+name|name|patient\s+name|customer\s+name|account\s+holder|applicant|address|present\s+address|residential\s+address)\s*[:\-]\s*)(.+)$"
+)
+
+
+def mask_pii_for_external_ai(text: str) -> Tuple[str, Dict[str, str]]:
+    """Replace structured PII and labeled names/addresses with reversible placeholders before external AI calls."""
+    if not text:
+        return text, {}
+    token_map: Dict[str, str] = {}
+    counters: Dict[str, int] = {}
+
+    def _tok(kind: str, raw_val: str) -> str:
+        val = raw_val.strip()
+        if not val:
+            return raw_val
+        for existing_tok, existing_val in token_map.items():
+            if existing_val == val:
+                return existing_tok
+        idx = counters.get(kind, 0) + 1
+        counters[kind] = idx
+        placeholder = f"[{kind}_{idx}]"
+        token_map[placeholder] = val
+        return placeholder
+
+    masked = text
+    for kind, pattern in _PII_MASK_PATTERNS:
+        masked = pattern.sub(lambda m, k=kind: _tok(k, m.group(0)), masked)
+
+    def _label_sub(m: re.Match) -> str:
+        prefix, val = m.group(1), m.group(2).strip()
+        if not val or val.startswith("["):
+            return m.group(0)
+        kind = "ADDR" if "address" in prefix.lower() else "NAME"
+        return prefix + _tok(kind, val)
+
+    masked = _LABELED_PII_RE.sub(_label_sub, masked)
+    return masked, token_map
+
+
+def unmask_pii_from_external_ai(obj: Any, token_map: Dict[str, str]) -> Any:
+    """Restore reversible PII placeholders in an external AI JSON response."""
+    if not token_map:
+        return obj
+    if isinstance(obj, str):
+        out = obj
+        for placeholder, real_val in token_map.items():
+            if placeholder in out:
+                out = out.replace(placeholder, real_val)
+        return out
+    if isinstance(obj, list):
+        return [unmask_pii_from_external_ai(item, token_map) for item in obj]
+    if isinstance(obj, dict):
+        return {k: unmask_pii_from_external_ai(v, token_map) for k, v in obj.items()}
+    return obj
+
+
+def _should_mask_external_ai() -> bool:
+    return os.getenv("MASK_PII_BEFORE_EXTERNAL_AI", "true").strip().lower() in ("1", "true", "yes")
+
+
 def _call_groq_json(doc_prompt: str) -> Optional[Dict[str, Any]]:
     if not _external_ai_allowed():
         return None
     api_key = os.getenv("GROQ_API_KEY", "").strip()
     if not api_key:
         return None
+    prompt_to_send, token_map = mask_pii_for_external_ai(doc_prompt) if _should_mask_external_ai() else (doc_prompt, {})
     models = []
     env_model = os.getenv("GROQ_MODEL", "").strip()
     if env_model:
@@ -383,7 +453,7 @@ def _call_groq_json(doc_prompt: str) -> Optional[Dict[str, Any]]:
                     "model": model,
                     "messages": [
                         {"role": "system", "content": SINGLE_PASS_SYSTEM_PROMPT},
-                        {"role": "user", "content": doc_prompt},
+                        {"role": "user", "content": prompt_to_send},
                     ],
                     "temperature": 0.0,
                     "response_format": {"type": "json_object"},
@@ -394,7 +464,7 @@ def _call_groq_json(doc_prompt: str) -> Optional[Dict[str, Any]]:
                 content = resp.json()["choices"][0]["message"]["content"]
                 parsed = _parse_single_pass_json(content)
                 if parsed is not None:
-                    return parsed
+                    return unmask_pii_from_external_ai(parsed, token_map)
             else:
                 logger.debug(f"Groq {model} returned {resp.status_code}: {resp.text[:160]}")
         except Exception as e:
@@ -416,9 +486,11 @@ def _call_gemini_json(doc_prompt: str, page_images: List[Tuple[int, str, str]]) 
         if m not in models:
             models.append(m)
 
-    parts: List[Dict[str, Any]] = [{"text": SINGLE_PASS_SYSTEM_PROMPT + "\n\n" + doc_prompt}]
-    for _pnum, mime, b64 in page_images[:4]:
-        parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+    prompt_to_send, token_map = mask_pii_for_external_ai(doc_prompt) if _should_mask_external_ai() else (doc_prompt, {})
+    parts: List[Dict[str, Any]] = [{"text": SINGLE_PASS_SYSTEM_PROMPT + "\n\n" + prompt_to_send}]
+    if not token_map:
+        for _pnum, mime, b64 in page_images[:4]:
+            parts.append({"inline_data": {"mime_type": mime, "data": b64}})
 
     for model in models:
         try:
@@ -440,7 +512,7 @@ def _call_gemini_json(doc_prompt: str, page_images: List[Tuple[int, str, str]]) 
                     text = cands[0].get("content", {}).get("parts", [{}])[0].get("text", "")
                     parsed = _parse_single_pass_json(text)
                     if parsed is not None:
-                        return parsed
+                        return unmask_pii_from_external_ai(parsed, token_map)
             else:
                 logger.debug(f"Gemini {model} returned {resp.status_code}: {resp.text[:160]}")
         except Exception as e:
