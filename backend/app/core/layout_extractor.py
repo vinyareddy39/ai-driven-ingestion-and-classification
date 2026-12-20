@@ -146,10 +146,14 @@ def _run_page_ocr_with_fallback(
         try:
             from app.core.ocr.paddle_provider import PaddleOCRProvider
 
-            paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({page_num: prep_img})
+            paddle_engine = PaddleOCRProvider.get_singleton(lang="en")
+            paddle_res = paddle_engine.recognize_page_images({page_num: prep_img})
+            if not paddle_res.full_text.strip() and raw_img is not None:
+                paddle_res = paddle_engine.recognize_page_images({page_num: raw_img})
             if paddle_res.full_text.strip():
-                if tess_res is None:
+                if tess_res is None or tess_avg_conf < 0.35:
                     ocr_res = paddle_res
+                    escalated = tess_res is not None
                 else:
                     paddle_qual = evaluate_ocr_quality(paddle_res, expected_pages=1)
                     if float(paddle_qual.get("quality_score", 0.0)) >= float(tess_qual.get("quality_score", 0.0)):
