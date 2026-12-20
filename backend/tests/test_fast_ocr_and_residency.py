@@ -83,3 +83,52 @@ def test_engine_factory_config_switch(monkeypatch):
     monkeypatch.setenv("OCR_ENGINE", "trocr")
     trocr_engine = ocr_mod.get_ocr_engine()
     assert isinstance(trocr_engine, TrOCREngine)
+
+
+def test_noisy_gibberish_escalates_to_rapidocr_by_quality(monkeypatch):
+    """Long Tesseract grain-noise gibberish must escalate to shorter, cleaner RapidOCR output."""
+    import numpy as np
+    from app.core import layout_extractor as le
+    from app.core.interfaces import BoundingBox, OCRResult
+    from app.core.ocr.paddle_provider import PaddleOCRProvider
+
+    gibberish_words = ["ee", "aa", "eS", "ae", "ou", "a", "x", "p", "q", "z"] * 30
+    gibberish_res = OCRResult(
+        full_text=" ".join(gibberish_words),
+        pages_count=1,
+        bounding_boxes=[
+            BoundingBox(text=w, x0=0, y0=0, x1=10, y1=10, page=1, confidence=0.25)
+            for w in gibberish_words
+        ],
+        engine_name="tesseract",
+        engine_version="pytesseract",
+        page_methods=["page_1:tesseract"],
+    )
+    clean_words = ["PURCHASE", "ORDER", "PO-89628", "Vendor:", "Summit", "Peak"]
+    clean_res = OCRResult(
+        full_text="PURCHASE ORDER\nPO-89628\nVendor: Summit Peak",
+        pages_count=1,
+        bounding_boxes=[
+            BoundingBox(text=w, x0=0, y0=0, x1=50, y1=15, page=1, confidence=0.96)
+            for w in clean_words
+        ],
+        engine_name="paddleocr:en",
+        engine_version="rapidocr",
+        page_methods=["page_1:rapidocr"],
+    )
+
+    class _FakePaddle:
+        def recognize_page_images(self, pages):
+            return clean_res
+
+    monkeypatch.setattr(le, "_tesseract_ocr_page", lambda page_num, img: gibberish_res)
+    monkeypatch.setattr(PaddleOCRProvider, "get_singleton", classmethod(lambda cls, lang="en": _FakePaddle()))
+
+    img = np.full((200, 300, 3), 200, dtype=np.uint8)
+    img[20:40, 20:100] = 0
+    selected, provider, escalated, _ = le._run_page_ocr_with_fallback(
+        1, img, quality={"noise_level": 21889}
+    )
+    assert escalated is True
+    assert provider == "paddleocr:en"
+    assert "PURCHASE ORDER" in selected.full_text

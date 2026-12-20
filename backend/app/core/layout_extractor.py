@@ -102,8 +102,9 @@ def _run_page_ocr_with_fallback(
     label: str = "page",
     quality: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Any, str, bool, Dict[str, Any]]:
-    """Cost-aware cascade: skip blank -> Tesseract (155ms) -> escalate to RapidOCR (1s) if low conf or table/form."""
+    """Cost-aware cascade: skip blank -> Tesseract (155ms) -> escalate to RapidOCR by quality score, never raw length."""
     from app.core.interfaces import OCRResult
+    from app.core.ocr.ocr_quality import evaluate_ocr_quality
     from app.core.page_cascade import classify_visual_page_kind
 
     gray = cv2.cvtColor(prep_img, cv2.COLOR_BGR2GRAY) if prep_img.ndim == 3 else prep_img
@@ -126,12 +127,16 @@ def _run_page_ocr_with_fallback(
     tess_txt = (tess_res.full_text.strip() if tess_res else "")
     tess_confs = [float(getattr(b, "confidence", 0.0)) for b in (tess_res.bounding_boxes if tess_res else [])]
     tess_avg_conf = (sum(tess_confs) / len(tess_confs)) if tess_confs else 0.0
+    tess_qual = evaluate_ocr_quality(tess_res, expected_pages=1) if tess_res else {"quality_score": 0.0, "needs_fallback": True}
     prelim_kind = classify_visual_page_kind(prep_img, tess_txt, quality)
+    noise_lvl = float((quality or {}).get("noise_level", 0) or 0)
 
     need_rapidocr = (
         tess_res is None
         or len(tess_txt) < 25
         or tess_avg_conf < 0.72
+        or bool(tess_qual.get("needs_fallback"))
+        or noise_lvl > 12000
         or prelim_kind in ("table", "form", "photograph", "handwriting", "printed_plus_handwriting")
     )
 
@@ -143,10 +148,13 @@ def _run_page_ocr_with_fallback(
 
             paddle_res = PaddleOCRProvider.get_singleton(lang="en").recognize_page_images({page_num: prep_img})
             if paddle_res.full_text.strip():
-                # Pick RapidOCR if Tesseract failed/was short or RapidOCR extracted more/cleaner text
-                if tess_res is None or len(paddle_res.full_text.strip()) >= len(tess_txt) * 0.85:
+                if tess_res is None:
                     ocr_res = paddle_res
-                    escalated = tess_res is not None
+                else:
+                    paddle_qual = evaluate_ocr_quality(paddle_res, expected_pages=1)
+                    if float(paddle_qual.get("quality_score", 0.0)) >= float(tess_qual.get("quality_score", 0.0)):
+                        ocr_res = paddle_res
+                        escalated = True
         except Exception as p_err:
             logger.debug(f"RapidOCR escalation skipped on {label} {page_num}: {p_err}")
 
@@ -446,7 +454,7 @@ class LayoutAwareExtractor:
 
                 _, png_buf = cv2.imencode(".png", prep_img)
                 ocr_res, _prov, _fb, _pout = _run_page_ocr_with_fallback(
-                    page_num, prep_img, raw_img=img_bgr, label="PDF page"
+                    page_num, prep_img, raw_img=img_bgr, label="PDF page", quality=quality
                 )
                 if _fb:
                     pdf_fallback = True
@@ -509,9 +517,9 @@ class LayoutAwareExtractor:
                 build_page_read_entry(
                     page_num=p_n,
                     real_file_type=real_ft,
-                    has_text_layer=(len((out.pages_text.get(p_n) or "").strip()) >= 20) or not cond_by_p.get(p_n),
-                    page_kind="digital_text" if ((len((out.pages_text.get(p_n) or "").strip()) >= 20) or not cond_by_p.get(p_n)) else "printed_scan",
-                    reader_used="pymupdf_digital" if ((len((out.pages_text.get(p_n) or "").strip()) >= 20) or not cond_by_p.get(p_n)) else out.ocr_provider,
+                    has_text_layer=not bool(cond_by_p.get(p_n)),
+                    page_kind="digital_text" if not cond_by_p.get(p_n) else "printed_scan",
+                    reader_used="pymupdf_digital" if not cond_by_p.get(p_n) else out.ocr_provider,
                     quality=cond_by_p.get(p_n),
                     text=out.pages_text.get(p_n, ""),
                     escalated=bool(pdf_fallback),
@@ -554,7 +562,7 @@ class LayoutAwareExtractor:
                 first_preview = png_buf.tobytes()
 
             ocr_res, _prov, _fb, _pout = _run_page_ocr_with_fallback(
-                f_idx, prep_img, raw_img=arr_bgr, label=f"{file_label} page"
+                f_idx, prep_img, raw_img=arr_bgr, label=f"{file_label} page", quality=quality
             )
             if _fb:
                 any_fallback = True
@@ -631,7 +639,7 @@ class LayoutAwareExtractor:
 
         _, png_buf = cv2.imencode(".png", prep_img)
         ocr_res, ocr_provider_used, fallback_used, provider_outputs_map = _run_page_ocr_with_fallback(
-            1, prep_img, raw_img=img_bgr, label="image"
+            1, prep_img, raw_img=img_bgr, label="image", quality=quality
         )
         penalty = quality["confidence_penalty"]
         page_dims = {1: (float(prep_img.shape[1]), float(prep_img.shape[0]))}
