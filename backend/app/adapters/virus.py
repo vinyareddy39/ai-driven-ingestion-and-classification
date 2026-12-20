@@ -21,10 +21,9 @@ class ClamAVScanner(VirusScanner):
     """Production ClamAV network daemon scanner."""
 
     def __init__(self):
-        import socket
         settings = get_app_settings()
-        self.host = settings.CLAMAV_HOST
-        self.port = settings.CLAMAV_PORT
+        self.host = getattr(settings, "CLAMAV_HOST", "127.0.0.1")
+        self.port = int(getattr(settings, "CLAMAV_PORT", 3310))
 
     def scan(self, data: bytes) -> Tuple[bool, Optional[str]]:
         import socket
@@ -49,8 +48,8 @@ class ClamAVScanner(VirusScanner):
                     return False, virus_name
                 return True, None
         except Exception:
-            # Fallback to safe mock if ClamAV daemon is unreachable
-            return MockVirusScanner().scan(data)
+            # Fail closed when ClamAV is explicitly configured but unreachable
+            return False, "Virus scanner unavailable (ClamAV unreachable)"
 
 
 def get_virus_scanner() -> VirusScanner:

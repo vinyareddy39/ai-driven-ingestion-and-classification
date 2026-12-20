@@ -278,3 +278,19 @@ def test_external_ai_masks_pii_before_sending_and_unmasks_locally(monkeypatch):
     assert len(gemini_payloads) == 1
     parts = gemini_payloads[0]["contents"][0]["parts"]
     assert all("inline_data" not in p for p in parts), "Raw image must NOT be sent when masking is enabled"
+
+
+def test_file_model_encrypts_raw_text_and_clamav_fails_closed():
+    """FileModel.raw_text_by_page & stage_timings must use EncryptedText, and ClamAVScanner must fail closed."""
+    from app.models.db import EncryptedText, FileModel
+    from app.adapters.virus import ClamAVScanner
+
+    assert isinstance(FileModel.__table__.c.raw_text_by_page.type, EncryptedText)
+    assert isinstance(FileModel.__table__.c.stage_timings.type, EncryptedText)
+
+    scanner = ClamAVScanner()
+    scanner.host = "127.0.0.1"
+    scanner.port = 19999  # closed port
+    ok, reason = scanner.scan(b"hello")
+    assert ok is False
+    assert reason and "unreachable" in reason.lower()
