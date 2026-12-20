@@ -302,6 +302,16 @@ def preprocess_image(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
 
     result = deskewed
 
+    # 2b. Dark-mode screenshot / inverted scan detection: invert light-on-dark to dark-on-light
+    was_inverted = False
+    try:
+        gray_bg = cv2.cvtColor(result, cv2.COLOR_BGR2GRAY) if len(result.shape) == 3 else result
+        if float(np.mean(gray_bg)) < 90.0 and float(np.median(gray_bg)) < 85.0:
+            result = cv2.bitwise_not(result)
+            was_inverted = True
+    except Exception:
+        pass
+
     # 3. Background texture and shadow cancellation
     result = remove_background_texture(result)
 
@@ -350,6 +360,16 @@ def preprocess_image(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
             result = clahe.apply(result)
         was_normalized = True
 
+    # 6. Mild unsharp-mask sharpening for blurred images (skip when noisy to avoid amplifying grain)
+    was_sharpened = False
+    if quality["is_blurred"] and not quality["is_noisy"]:
+        try:
+            blurred_gauss = cv2.GaussianBlur(result, (0, 0), sigmaX=1.2)
+            result = cv2.addWeighted(result, 1.45, blurred_gauss, -0.45, 0)
+            was_sharpened = True
+        except Exception:
+            pass
+
     pad = 0
     # Do not inject artificial borders that degrade OCR page segmentation
 
@@ -361,6 +381,8 @@ def preprocess_image(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
         "noise_level": quality["noise_level"],
         "denoised": was_denoised,
         "contrast_normalized": was_normalized,
+        "inverted_dark_bg": was_inverted,
+        "sharpened": was_sharpened,
         "confidence_penalty": quality["confidence_penalty"],
         "dimensions": (result.shape[1], result.shape[0]),
         "pad": pad,

@@ -120,8 +120,15 @@ def _run_page_ocr_with_fallback(
         return blank_res, "skipped_blank", False, {}
 
     # Step 1: Fast classic OCR (Tesseract ~155ms)
+    noise_lvl = float((quality or {}).get("noise_level", 0) or 0)
+    skip_raw_tess = (
+        noise_lvl > 12000
+        or bool((quality or {}).get("is_noisy"))
+        or bool((quality or {}).get("is_low_contrast"))
+        or bool((quality or {}).get("inverted_dark_bg"))
+    )
     tess_res = _tesseract_ocr_page(page_num, prep_img)
-    if tess_res is None and raw_img is not None:
+    if tess_res is None and raw_img is not None and not skip_raw_tess:
         tess_res = _tesseract_ocr_page(page_num, raw_img)
 
     tess_txt = (tess_res.full_text.strip() if tess_res else "")
@@ -129,14 +136,14 @@ def _run_page_ocr_with_fallback(
     tess_avg_conf = (sum(tess_confs) / len(tess_confs)) if tess_confs else 0.0
     tess_qual = evaluate_ocr_quality(tess_res, expected_pages=1) if tess_res else {"quality_score": 0.0, "needs_fallback": True}
     prelim_kind = classify_visual_page_kind(prep_img, tess_txt, quality)
-    noise_lvl = float((quality or {}).get("noise_level", 0) or 0)
 
     need_rapidocr = (
         tess_res is None
         or len(tess_txt) < 25
         or tess_avg_conf < 0.72
         or bool(tess_qual.get("needs_fallback"))
-        or noise_lvl > 12000
+        or skip_raw_tess
+        or bool((quality or {}).get("is_blurred"))
         or prelim_kind in ("table", "form", "photograph", "handwriting", "printed_plus_handwriting")
     )
 
@@ -2397,6 +2404,33 @@ class LayoutAwareExtractor:
             f["alternatives"] = []
             clean_fields.append(f)
         final_fields = clean_fields
+
+        if tables and len(final_fields) <= 2:
+            existing_vals = {str(f.get("value", "")).strip() for f in final_fields}
+            for tbl in tables:
+                tbl_page = int(tbl.get("page", 1) or 1)
+                tbl_rows = tbl.get("rows") or []
+                for row_idx, row in enumerate(tbl_rows, start=1):
+                    row_conf = float(row.get("confidence", 0.85) or 0.85)
+                    row_bbox = row.get("bbox")
+                    for h_key, cell_val in (row.get("cells") or {}).items():
+                        val_s = str(cell_val or "").strip()
+                        lbl_s = str(h_key or "").strip()
+                        if not val_s or not lbl_s or val_s in existing_vals:
+                            continue
+                        final_fields.append({
+                            "label": f"{lbl_s} (Row {row_idx})" if len(tbl_rows) > 1 else lbl_s,
+                            "value": val_s,
+                            "page": tbl_page,
+                            "bbox": row_bbox,
+                            "confidence": round(row_conf, 4),
+                            "value_confidence": round(row_conf, 4),
+                            "label_confidence": 0.9,
+                            "label_origin": "document",
+                            "source": "table_cell",
+                            "suggested_label": "",
+                            "alternatives": [],
+                        })
 
         # 6. Partition into Key Details and More Details
         key_details = final_fields[:self.max_key_details]

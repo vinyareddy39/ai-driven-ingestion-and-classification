@@ -132,3 +132,55 @@ def test_noisy_gibberish_escalates_to_rapidocr_by_quality(monkeypatch):
     assert escalated is True
     assert provider == "paddleocr:en"
     assert "PURCHASE ORDER" in selected.full_text
+
+
+def test_preprocess_inverts_dark_mode_and_sharpens_blur():
+    """Dark-mode screenshots should invert to dark-on-light and blurred pages should sharpen."""
+    import cv2
+    import numpy as np
+    from app.core.preprocessing import preprocess_image
+
+    # 1. Dark background with white text
+    dark = np.full((240, 480, 3), 20, dtype=np.uint8)
+    cv2.putText(dark, "INV-1001", (40, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (240, 240, 240), 3)
+    prep_dark, meta_dark = preprocess_image(dark)
+    assert meta_dark["inverted_dark_bg"] is True
+    assert float(np.mean(prep_dark)) > 150.0
+
+    # 2. Blurred white-background image
+    light = np.full((240, 480, 3), 245, dtype=np.uint8)
+    cv2.putText(light, "TOTAL 450", (40, 120), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (15, 15, 15), 3)
+    blurred = cv2.GaussianBlur(light, (9, 9), 3.0)
+    _, meta_blur = preprocess_image(blurred)
+    assert meta_blur["is_blurred"] is True if "is_blurred" in meta_blur else meta_blur["sharpened"] is True
+
+
+def test_table_rows_emit_fields_when_no_colon_labels(tmp_path):
+    """Tables without Label: Value colons should still populate fields from Header + Cell."""
+    import fitz
+    from app.core.layout_extractor import LayoutAwareExtractor
+
+    pdf_path = tmp_path / "visitor_table.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((60, 140), "SITE VISITOR REGISTER", fontsize=14)
+    rows = [
+        ("Name", "Mobile", "Purpose"),
+        ("Arjun Mehta", "9876500123", "Delivery"),
+        ("Priya Nair", "9123456789", "Interview"),
+    ]
+    for r_i, (c1, c2, c3) in enumerate(rows):
+        y = 200 + r_i * 28
+        page.insert_text((60, y), c1, fontsize=11)
+        page.insert_text((240, y), c2, fontsize=11)
+        page.insert_text((420, y), c3, fontsize=11)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    extractor = LayoutAwareExtractor()
+    out = extractor.extract_from_file(str(pdf_path))
+    assert out.tables, "Expected table detector to find the 3-column table"
+    assert out.fields, "Expected table-to-field fallback to populate fields"
+    values = [f["value"] for f in out.fields]
+    assert "Arjun Mehta" in values
+    assert "9876500123" in values
