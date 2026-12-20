@@ -90,6 +90,10 @@ export async function getOrCreateImagePreview(fileId: string, file: File): Promi
   return { fullUrl, thumbUrl };
 }
 
+export function getCachedPdfPreviewUrl(fileId: string, pageNum: number): string | undefined {
+  return pdfPageCache.get(`${fileId}:${pageNum}`);
+}
+
 export async function renderPdfPageToUrl(
   fileId: string,
   file: File,
@@ -119,7 +123,7 @@ export async function renderPdfPageToUrl(
 
   const safePage = Math.max(1, Math.min(pageNum, pdf.numPages || 1));
   const page = await pdf.getPage(safePage);
-  const viewport = page.getViewport({ scale: 1.35 });
+  const viewport = page.getViewport({ scale: 1.15 });
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.ceil(viewport.width);
@@ -134,7 +138,7 @@ export async function renderPdfPageToUrl(
   await renderTask.promise;
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
 
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.88));
   if (!blob) throw new Error('Failed to encode rendered PDF page');
 
   const outUrl = URL.createObjectURL(blob);

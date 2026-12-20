@@ -11,6 +11,7 @@ import {
 import {
   bindBatchFilesToLocalFiles,
   clearLocalPreviewCaches,
+  getCachedPdfPreviewUrl,
   getLocalFile,
   getOrCreateImagePreview,
   isImageFile,
@@ -427,7 +428,9 @@ export default function App() {
     console.time(`preview:shown:${tag}`);
 
     setPreviewError('');
-    const cachedImmediate = serverPreviewCache.get(`${activeFileId}:${previewPage}`);
+    const cachedImmediate =
+      serverPreviewCache.get(`${activeFileId}:${previewPage}`) ||
+      getCachedPdfPreviewUrl(activeFileId, previewPage);
     if (cachedImmediate) {
       setPreviewObjectUrl(cachedImmediate);
       setPreviewLoading(false);
@@ -462,7 +465,7 @@ export default function App() {
             }
           } else if (localFile && isPdfFile(localFile)) {
             try {
-              const pdfUrl = await renderPdfPageToUrl(
+              const pdfPromise = renderPdfPageToUrl(
                 activeFileId,
                 localFile,
                 previewPage,
@@ -471,15 +474,20 @@ export default function App() {
                 },
                 controller.signal
               );
+              const serverFallbackPromise = fetchAndCacheServerPreview(
+                activeFileId,
+                previewPage,
+                controller.signal
+              );
+              const winnerUrl = await Promise.any([pdfPromise, serverFallbackPromise]);
               if (controller.signal.aborted) return;
-              setPreviewObjectUrl(pdfUrl);
+              setPreviewObjectUrl(winnerUrl);
               renderedLocally = true;
               console.timeEnd(`preview:decoded-or-rendered:${tag}`);
             } catch (localErr: any) {
               if (controller.signal.aborted || localErr?.name === 'AbortError' || localErr?.name === 'RenderingCancelledException') {
                 throw localErr;
               }
-              // Fall back to server-rendered preview (e.g. password-protected, truncated, or heavy PDF)
             }
           }
           if (!renderedLocally) {
@@ -496,23 +504,19 @@ export default function App() {
           console.timeEnd(`preview:file-selected:${tag}`);
           console.timeEnd(`preview:shown:${tag}`);
 
-          // Prefetch adjacent previews in background
+          // Prefetch next preview in background without starving active render
           if (batch) {
-            const neighbors = [
-              batch.files[activeFileIndex - 1],
-              batch.files[activeFileIndex + 1],
-              batch.files[activeFileIndex + 2],
-            ].filter(Boolean);
-            setTimeout(() => {
-              for (const nf of neighbors) {
-                const nLocal = getLocalFile(nf.id, nf.name, batch.id);
+            const nextFile = batch.files[activeFileIndex + 1];
+            if (nextFile) {
+              setTimeout(() => {
+                const nLocal = getLocalFile(nextFile.id, nextFile.name, batch.id);
                 if (nLocal) {
-                  prefetchLocalPreview(nf.id, nLocal);
+                  prefetchLocalPreview(nextFile.id, nLocal);
                 } else {
-                  fetchAndCacheServerPreview(nf.id, 1).catch(() => {});
+                  fetchAndCacheServerPreview(nextFile.id, 1).catch(() => {});
                 }
-              }
-            }, 30);
+              }, 120);
+            }
           }
         }
       } catch (err: any) {
