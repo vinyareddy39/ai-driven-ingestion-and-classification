@@ -119,15 +119,16 @@ def _run_page_ocr_with_fallback(
         )
         return blank_res, "skipped_blank", False, {}
 
-    # Step 1: Fast classic OCR (Tesseract ~155ms)
+    # Step 1: Fast classic OCR (Tesseract ~155ms), or direct RapidOCR on dark-mode / blurred pages
     noise_lvl = float((quality or {}).get("noise_level", 0) or 0)
+    direct_rapid = bool((quality or {}).get("inverted_dark_bg")) or bool((quality or {}).get("is_blurred"))
     skip_raw_tess = (
         noise_lvl > 12000
         or bool((quality or {}).get("is_noisy"))
         or bool((quality or {}).get("is_low_contrast"))
-        or bool((quality or {}).get("inverted_dark_bg"))
+        or direct_rapid
     )
-    tess_res = _tesseract_ocr_page(page_num, prep_img)
+    tess_res = None if direct_rapid else _tesseract_ocr_page(page_num, prep_img)
     if tess_res is None and raw_img is not None and not skip_raw_tess:
         tess_res = _tesseract_ocr_page(page_num, raw_img)
 
@@ -2431,6 +2432,64 @@ class LayoutAwareExtractor:
                             "suggested_label": "",
                             "alternatives": [],
                         })
+
+        # Stacked above-below form pairing when a label sits directly above its value
+        if blocks:
+            all_lines = [
+                ln
+                for b in blocks
+                if b.block_role not in ("table", "footer", "decoration", "headline")
+                for ln in (b.lines or [])
+            ]
+            colon_labels = {str(f.get("label", "")).strip().lower() for f in final_fields if f.get("reason") != "Unlabelled entity or title block"}
+            used_idx: Set[int] = set()
+            stacked_pairs: List[Dict[str, Any]] = []
+            consumed_texts: Set[str] = set()
+            for idx in range(len(all_lines) - 1):
+                if idx in used_idx:
+                    continue
+                l1, l2 = all_lines[idx], all_lines[idx + 1]
+                if l1.page != l2.page:
+                    continue
+                t1, t2 = l1.text.strip(), l2.text.strip()
+                if not t1 or not t2 or ":" in t1 or ":" in t2:
+                    continue
+                lbl_clean = t1.rstrip(":").strip()
+                if lbl_clean.lower() in colon_labels:
+                    continue
+                words1 = lbl_clean.split()
+                if not (1 <= len(words1) <= 4) or len(t1) > 32 or any(ch.isdigit() for ch in t1):
+                    continue
+                dy = float(l2.bbox[1]) - float(l1.bbox[3])
+                dx = abs(float(l2.bbox[0]) - float(l1.bbox[0]))
+                if -2.0 <= dy <= 48.0 and dx <= 45.0:
+                    pw, ph = page_dims.get(l2.page, (595.0, 842.0))
+                    conf = round(min(l1.confidence, l2.confidence), 4)
+                    stacked_pairs.append({
+                        "label": lbl_clean,
+                        "value": t2,
+                        "page": l2.page,
+                        "bbox": self._normalize_bbox(l2.bbox, pw, ph),
+                        "confidence": conf,
+                        "value_confidence": conf,
+                        "label_confidence": 0.85,
+                        "label_origin": "document",
+                        "source": "stacked_form",
+                        "suggested_label": "",
+                        "alternatives": [],
+                    })
+                    consumed_texts.add(t1)
+                    consumed_texts.add(t2)
+                    used_idx.add(idx)
+                    used_idx.add(idx + 1)
+            if stacked_pairs:
+                final_fields = [
+                    f for f in final_fields
+                    if not (
+                        f.get("reason") == "Unlabelled entity or title block"
+                        and str(f.get("value", "")).strip() in consumed_texts
+                    )
+                ] + stacked_pairs
 
         # 6. Partition into Key Details and More Details
         key_details = final_fields[:self.max_key_details]

@@ -294,3 +294,58 @@ def test_file_model_encrypts_raw_text_and_clamav_fails_closed():
     ok, reason = scanner.scan(b"hello")
     assert ok is False
     assert reason and "unreachable" in reason.lower()
+
+
+def test_direct_rapidocr_on_blurred_and_stacked_form_pairing(monkeypatch, tmp_path):
+    """Blurred/dark pages skip Tesseract for RapidOCR directly, and stacked labels pair with values below."""
+    import fitz
+    import numpy as np
+    from app.core import layout_extractor as le
+    from app.core.interfaces import BoundingBox, OCRResult
+    from app.core.ocr.paddle_provider import PaddleOCRProvider
+
+    tess_called = {"count": 0}
+
+    def _fail_if_tess(*args, **kwargs):
+        tess_called["count"] += 1
+        return None
+
+    rapid_words = ["INVOICE", "#42", "Vendor:", "Horizon", "Cloud", "Labs", "Total:", "1240.00", "Date:", "2026-12-19"]
+    rapid_res = OCRResult(
+        full_text="INVOICE #42\nVendor: Horizon Cloud Labs\nTotal: 1240.00\nDate: 2026-12-19",
+        pages_count=1,
+        bounding_boxes=[BoundingBox(text=w, x0=0, y0=0, x1=50, y1=15, page=1, confidence=0.95) for w in rapid_words],
+        engine_name="paddleocr:en",
+        engine_version="rapidocr",
+        page_methods=["page_1:rapidocr"],
+    )
+
+    class _FakePaddle:
+        def recognize_page_images(self, pages):
+            return rapid_res
+
+    monkeypatch.setattr(le, "_tesseract_ocr_page", _fail_if_tess)
+    monkeypatch.setattr(PaddleOCRProvider, "get_singleton", classmethod(lambda cls, lang="en": _FakePaddle()))
+
+    img = np.full((120, 240, 3), 240, dtype=np.uint8)
+    img[20:50, 20:100] = 0
+    selected, provider, _, _ = le._run_page_ocr_with_fallback(1, img, quality={"is_blurred": True})
+    assert tess_called["count"] == 0
+    assert provider == "paddleocr:en"
+
+    # Stacked above-below form PDF (no colons)
+    pdf_path = tmp_path / "stacked_form.pdf"
+    doc = fitz.open()
+    p = doc.new_page(width=595, height=842)
+    p.insert_text((72, 100), "APPLICATION FORM - PERSONAL DETAILS", fontsize=14)
+    p.insert_text((72, 160), "Applicant Name", fontsize=11)
+    p.insert_text((72, 178), "Arjun Mehta", fontsize=12)
+    p.insert_text((72, 240), "Account Number", fontsize=11)
+    p.insert_text((72, 258), "004599120371", fontsize=12)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    out = le.LayoutAwareExtractor().extract_from_file(str(pdf_path))
+    pairs = {f["label"]: f["value"] for f in out.fields}
+    assert pairs.get("Applicant Name") == "Arjun Mehta"
+    assert pairs.get("Account Number") == "004599120371"

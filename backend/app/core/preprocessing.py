@@ -312,8 +312,16 @@ def preprocess_image(img_bgr: np.ndarray) -> Tuple[np.ndarray, Dict[str, Any]]:
     except Exception:
         pass
 
-    # 3. Background texture and shadow cancellation
-    result = remove_background_texture(result)
+    # 3. Background texture and shadow cancellation (skip on already-clean high-contrast images for speed)
+    is_already_clean = (
+        not quality["is_noisy"]
+        and not quality["is_blurred"]
+        and not quality["is_low_contrast"]
+        and not was_inverted
+        and float(quality.get("contrast_std", 0.0)) >= 25.0
+    )
+    if not is_already_clean:
+        result = remove_background_texture(result)
 
     # 4. Small image / text height scaling (ensure text is at least ~30px tall)
     try:
