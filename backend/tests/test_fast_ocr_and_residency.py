@@ -249,3 +249,32 @@ def test_external_ai_masks_pii_before_sending_and_unmasks_locally(monkeypatch):
     assert restored["Phone"] == "9876500123"
     assert restored["Email"] == "arjun.mehta@example.test"
     assert restored["PAN"] == "AKXPM5521D"
+
+    # Unlabeled sentence name, date, Voter ID, and blocking raw images for Gemini
+    sentence_masked, tok_map = pd.mask_pii_for_external_ai(
+        "I, Priya Nair, born 03/11/1977, Voter ID TLM7712093."
+    )
+    assert "Priya Nair" not in sentence_masked
+    assert "03/11/1977" not in sentence_masked
+    assert "TLM7712093" not in sentence_masked
+    assert "[DATE_1]" in sentence_masked
+    assert "[VOTER_1]" in sentence_masked
+
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gemini-key")
+    gemini_payloads = []
+
+    class _FakeGemResp:
+        status_code = 200
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": '{"document_type":"Note","fields":[],"tables":[]}'}]}}]}
+
+    def _fake_gem_post(url, json=None, timeout=18):
+        gemini_payloads.append(json)
+        return _FakeGemResp()
+
+    monkeypatch.setattr(pd.requests, "post", _fake_gem_post)
+    pd._call_gemini_json("No PII tokens here", [(1, "image/png", "RAW_IMAGE_B64")])
+    assert len(gemini_payloads) == 1
+    parts = gemini_payloads[0]["contents"][0]["parts"]
+    assert all("inline_data" not in p for p in parts), "Raw image must NOT be sent when masking is enabled"

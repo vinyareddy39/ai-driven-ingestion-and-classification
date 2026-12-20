@@ -362,14 +362,21 @@ def _external_ai_allowed() -> bool:
 
 _PII_MASK_PATTERNS: List[Tuple[str, re.Pattern]] = [
     ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("GSTIN", re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b")),
     ("PAN", re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b")),
     ("IFSC", re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")),
+    ("VOTER", re.compile(r"\b[A-Z]{3}\d{7}\b")),
+    ("PASSPORT", re.compile(r"\b[A-Z]\d{7}\b")),
     ("AADHAAR", re.compile(r"\b\d{4}[\s-]\d{4}[\s-]\d{4}\b")),
     ("PHONE", re.compile(r"(?:\+?\d{1,3}[\s-]?)?\(?\d{3,5}\)?[\s-]?\d{3,4}[\s-]?\d{4}\b")),
     ("ACCOUNT", re.compile(r"\b\d{9,18}\b")),
+    ("DATE", re.compile(r"\b(?:\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})\b")),
 ]
 _LABELED_PII_RE = re.compile(
     r"(?im)^(\s*(?:full\s+name|name|patient\s+name|customer\s+name|account\s+holder|applicant|address|present\s+address|residential\s+address)\s*[:\-]\s*)(.+)$"
+)
+_SENTENCE_NAME_RE = re.compile(
+    r"(?m)\b(I,\s+|Dear\s+|Mr\.?\s+|Mrs\.?\s+|Ms\.?\s+|Dr\.?\s+|Signed\s+by\s+|S/o\s+|D/o\s+|W/o\s+)([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})"
 )
 
 
@@ -405,6 +412,10 @@ def mask_pii_for_external_ai(text: str) -> Tuple[str, Dict[str, str]]:
         return prefix + _tok(kind, val)
 
     masked = _LABELED_PII_RE.sub(_label_sub, masked)
+    masked = _SENTENCE_NAME_RE.sub(
+        lambda m: m.group(1) + _tok("NAME", m.group(2)),
+        masked,
+    )
     return masked, token_map
 
 
@@ -486,9 +497,10 @@ def _call_gemini_json(doc_prompt: str, page_images: List[Tuple[int, str, str]]) 
         if m not in models:
             models.append(m)
 
-    prompt_to_send, token_map = mask_pii_for_external_ai(doc_prompt) if _should_mask_external_ai() else (doc_prompt, {})
+    mask_enabled = _should_mask_external_ai()
+    prompt_to_send, token_map = mask_pii_for_external_ai(doc_prompt) if mask_enabled else (doc_prompt, {})
     parts: List[Dict[str, Any]] = [{"text": SINGLE_PASS_SYSTEM_PROMPT + "\n\n" + prompt_to_send}]
-    if not token_map:
+    if not mask_enabled:
         for _pnum, mime, b64 in page_images[:4]:
             parts.append({"inline_data": {"mime_type": mime, "data": b64}})
 
