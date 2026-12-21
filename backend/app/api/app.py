@@ -101,6 +101,7 @@ def create_app() -> FastAPI:
         "http://127.0.0.1:3000",
         "https://ai-driven-ingestion-and-classificat.vercel.app",
         "https://ai-driven-ingestion-and-classification.vercel.app",
+        "https://ai-driven-ingestion-and-classification.pages.dev",
         "https://vinyareddy39.github.io",
     ]
     if cors_origins_raw:
