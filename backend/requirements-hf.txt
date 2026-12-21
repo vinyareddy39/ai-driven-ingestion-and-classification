@@ -1,0 +1,12 @@
+# CPU-only Hugging Face + Fast OCR requirements for Azure B4ls_v2 (8 GiB RAM)
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+-r requirements-render.txt
+
+# CPU PyTorch + Hugging Face (TrOCR, GLiNER, BGE embeddings)
+torch>=2.2.0,<2.7.0
+transformers==4.46.3
+safetensors>=0.4.3
+sentencepiece>=0.2.0
+huggingface-hub>=0.24.0,<1.0.0
+gliner>=0.2.16
