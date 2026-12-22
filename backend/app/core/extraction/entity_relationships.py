@@ -19,7 +19,7 @@ _ROLE_KEYWORDS = {
 def infer_entity_role(label: str, context_text: str = "") -> str:
     combined = f"{label} {context_text}".lower()
     for role, kws in _ROLE_KEYWORDS.items():
-        if any(kw in combined for kw in kws):
+        if any(re.search(rf"\b{re.escape(kw)}\b", combined) for kw in kws):
             return role
     return "owner"
 
@@ -177,6 +177,11 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]], full_text:
             orig["role"] = ent["role"]
             orig["associated_person"] = ent["associated_person"]
             orig["person_group"] = ent["person_group"]
+        for orig in entities:
+            if _entity_norm_value(orig) == _entity_norm_value(ent) and "associated_person" not in orig:
+                orig["role"] = ent["role"]
+                orig["associated_person"] = ent["associated_person"]
+                orig["person_group"] = ent["person_group"]
 
         if g_key not in groups:
             groups[g_key] = {"role": grp_role, "person": grp_person, "entities": []}
