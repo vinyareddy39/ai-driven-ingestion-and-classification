@@ -36,14 +36,14 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     by_key: Dict[str, Dict[str, Any]] = {}
     labeled_vals_by_role: Dict[Tuple[str, str], str] = {}
 
-    # First pass: index explicit document/labeled occurrences per (role, norm_val)
+    # First pass: index explicit document fields per (role, norm_val)
     for item in entities:
         val = re.sub(r"\s+", " ", str(item.get("value") or "").strip())
         if not val:
             continue
         nv = _entity_norm_value(item)
         role = item.get("role") or infer_entity_role(str(item.get("label") or ""), str(item.get("source_text") or ""))
-        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled", "contextual_cue") or bool(item.get("original_label"))
+        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled", "contextual_cue")
         if is_doc_origin:
             lbl_norm = re.sub(r"\s+", " ", str(item.get("original_label") or item.get("label") or "").strip().lower())
             labeled_vals_by_role.setdefault((role, nv), lbl_norm)
@@ -54,11 +54,11 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             continue
         nv = _entity_norm_value(item)
         role = item.get("role") or infer_entity_role(str(item.get("label") or ""), str(item.get("source_text") or ""))
-        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled", "contextual_cue") or bool(item.get("original_label"))
+        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled", "contextual_cue")
         lbl_norm = re.sub(r"\s+", " ", str(item.get("original_label") or item.get("label") or "").strip().lower())
 
-        # If an unlabeled GLiNER/regex item duplicates an explicit labeled field in the same role, merge into it;
-        # otherwise key by (role, explicit_label_or_empty, nv) so distinct field labels (e.g. Present vs Permanent Address) survive.
+        # Merge any GLiNER/regex/contextual detection into matching document field (or each other) for the same (role, nv);
+        # distinct document-origin field labels (e.g. Present Address vs Permanent Address) remain distinct.
         if not is_doc_origin and (role, nv) in labeled_vals_by_role:
             norm_key = f"{role}|{labeled_vals_by_role[(role, nv)]}|{nv}"
         elif is_doc_origin:
