@@ -379,6 +379,7 @@ export default function App() {
   const [personalError, setPersonalError] = useState('');
   const [personalData, setPersonalData] = useState<BatchPersonalDetailsResponse | null>(null);
   const [revealedPersonalKeys, setRevealedPersonalKeys] = useState<Record<string, boolean>>({});
+  const [revealAllPersonal, setRevealAllPersonal] = useState(false);
   const [addingForFileId, setAddingForFileId] = useState<string | null>(null);
   const [addLabel, setAddLabel] = useState('');
   const [addValue, setAddValue] = useState('');
@@ -575,6 +576,7 @@ export default function App() {
   useEffect(() => {
     setPersonalData(null);
     setRevealedPersonalKeys({});
+    setRevealAllPersonal(false);
     setAddingForFileId(null);
     setEditingOverride(null);
     if (showPersonalModal && batch?.id) {
@@ -3535,6 +3537,24 @@ export default function App() {
                     <button type="button" onClick={() => setShowPersonalModal(false)}>
                       Close
                     </button>
+                    {personalData && (
+                      <button
+                        type="button"
+                        title={revealAllPersonal ? 'Hide all sensitive values' : 'Reveal all sensitive values'}
+                        aria-label={revealAllPersonal ? 'Hide all sensitive values' : 'Reveal all sensitive values'}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
+                        onClick={() => {
+                          setRevealAllPersonal((prev) => !prev);
+                          setRevealedPersonalKeys({});
+                        }}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                          <circle cx="12" cy="12" r="3" />
+                        </svg>
+                        <span>{revealAllPersonal ? 'Hide All' : 'Reveal All'}</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Scrollable Body */}
@@ -3570,13 +3590,16 @@ export default function App() {
                                 Documents: {prof.documents.map((d) => d.file_name).join(', ')}
                               </div>
                               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '6px' }}>
-                                {prof.items.map((it, idx) => (
+                                {prof.items.map((it, idx) => {
+                                  const profKey = `prof_${prof.profile_id}_${idx}`;
+                                  const isProfRevealed = revealAllPersonal ? revealedPersonalKeys[profKey] !== false : Boolean(revealedPersonalKeys[profKey]);
+                                  return (
                                   <div key={`${prof.profile_id}_${idx}`} style={{ fontSize: '12px', padding: '6px 8px', borderRadius: '6px', background: 'var(--panel)', border: '1px solid var(--line)' }}>
                                     <div style={{ color: 'var(--muted)', fontSize: '11px' }}>
                                       {it.personal_category || it.category || 'Identity'} · {it.label || it.type} (p.{it.page})
                                     </div>
                                     <div style={{ fontWeight: 600 }}>
-                                      {it.is_sensitive && !revealedPersonalKeys[`prof_${prof.profile_id}_${idx}`] ? it.masked_value : it.value}
+                                      {it.is_sensitive && !isProfRevealed ? it.masked_value : it.value}
                                       {it.is_sensitive && (
                                         <button
                                           type="button"
@@ -3584,16 +3607,17 @@ export default function App() {
                                           onClick={() =>
                                             setRevealedPersonalKeys((prev) => ({
                                               ...prev,
-                                              [`prof_${prof.profile_id}_${idx}`]: !prev[`prof_${prof.profile_id}_${idx}`],
+                                              [profKey]: !isProfRevealed,
                                             }))
                                           }
                                         >
-                                          {revealedPersonalKeys[`prof_${prof.profile_id}_${idx}`] ? 'Hide' : 'Reveal'}
+                                          {isProfRevealed ? 'Hide' : 'Reveal'}
                                         </button>
                                       )}
                                     </div>
                                   </div>
-                                ))}
+                                  );
+                                })}
                               </div>
                             </div>
                           ))
@@ -3778,7 +3802,7 @@ export default function App() {
                                                   <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                                                     {pGroupedByCat[cat].map(({ it, idx }) => {
                                                       const rowKey = `${fl.file_id}_${idx}`;
-                                                      const isRevealed = Boolean(revealedPersonalKeys[rowKey]);
+                                                      const isRevealed = revealAllPersonal ? revealedPersonalKeys[rowKey] !== false : Boolean(revealedPersonalKeys[rowKey]);
                                                       const shownVal = it.is_sensitive && !isRevealed ? it.masked_value : it.value;
                                                       const itemLabel = it.label || it.type;
                                                       const tooltip = `${fl.file_name} · Page ${it.page} · Conf ${Math.round(it.confidence * 100)}%`;
@@ -3889,7 +3913,7 @@ export default function App() {
                                                                     onClick={() =>
                                                                       setRevealedPersonalKeys((prev) => ({
                                                                         ...prev,
-                                                                        [rowKey]: !prev[rowKey],
+                                                                        [rowKey]: !isRevealed,
                                                                       }))
                                                                     }
                                                                   >
