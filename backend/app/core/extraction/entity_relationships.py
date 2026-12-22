@@ -102,6 +102,12 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]], full_text:
     Never blindly assigns an entity to the nearest or first person; ambiguous entities go to 'Unassigned PII'.
     """
     deduped = deduplicate_entities(entities)
+    # Map (role, norm_val) -> list of original entity dicts so associated_person/person_group are also reflected on caller's list
+    orig_by_key: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for orig in entities:
+        ov = _entity_norm_value(orig)
+        orole = orig.get("role") or infer_entity_role(str(orig.get("label") or ""), str(orig.get("source_text") or ""))
+        orig_by_key.setdefault((orole, ov), []).append(orig)
     person_anchors: List[Tuple[int, int, int, str, str]] = []  # (page, block_idx, start_or_idx, role, name)
     for idx, ent in enumerate(deduped):
         lbl = str(ent.get("label") or "").lower()
@@ -166,6 +172,11 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]], full_text:
             g_key = "unassigned:unassigned pii"
             grp_role = "unassigned"
             grp_person = "Unassigned PII"
+
+        for orig in orig_by_key.get((role, _entity_norm_value(ent)), []):
+            orig["role"] = ent["role"]
+            orig["associated_person"] = ent["associated_person"]
+            orig["person_group"] = ent["person_group"]
 
         if g_key not in groups:
             groups[g_key] = {"role": grp_role, "person": grp_person, "entities": []}

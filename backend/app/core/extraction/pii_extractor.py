@@ -53,6 +53,12 @@ _PERSONAL_FIELD_LABEL_MAP = (
     ("relationship to", "Relationships"),
     ("employee name", "Identity"),
     ("full name", "Identity"),
+    ("doctor", "Identity"),
+    ("physician", "Identity"),
+    ("technician", "Identity"),
+    ("recipient name", "Identity"),
+    ("customer name", "Identity"),
+    ("visitor name", "Identity"),
     ("also known as", "Identity"),
     ("alias", "Identity"),
     ("name", "Identity"),
@@ -214,19 +220,19 @@ def _extract_unlabeled_pattern_pii(text: str) -> List[Dict[str, Any]]:
 
 
 _ALIAS_CUE_RE = re.compile(
-    r"\b(?:a\.?k\.?a\.?|also\s+known\s+as|formerly\s+known\s+as|formerly|alias|fka|n[eé]e)\s*[:\-]?\s*"
-    r"([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})",
+    r"\b(?:a\.?k\.?a\.?|also\s+known\s+as|formerly\s+known\s+as|formerly|alias|fka|n[eé]e)[ \t]*[:\-]?[ \t]*"
+    r"([A-Z][A-Za-z.'\-]+(?:[ \t]+[A-Z][A-Za-z.'\-]+){0,3})",
     re.IGNORECASE,
 )
 _RELATIONSHIP_CUE_RE = re.compile(
     r"\b(?:c/o|s/o|d/o|w/o|care\s+of|son\s+of|daughter\s+of|wife\s+of|husband\s+of|"
-    r"guardian|next\s+of\s+kin|emergency\s+contact|beneficiary)\s*[:\-]?\s*"
-    r"([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})",
+    r"guardian|next\s+of\s+kin|emergency\s+contact|beneficiary)[ \t]*[:\-]?[ \t]*"
+    r"([A-Z][A-Za-z.'\-]+(?:[ \t]+[A-Z][A-Za-z.'\-]+){0,3})",
     re.IGNORECASE,
 )
 _SIGNATURE_CUE_RE = re.compile(
-    r"\b(?:signed\s+by|authorized\s+signatory|signature\s+of|signatory)\s*[:\-]?\s*"
-    r"([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})",
+    r"\b(?:signed\s+by|authorized\s+signatory|signature\s+of|signatory)[ \t]*[:\-]?[ \t]*"
+    r"([A-Z][A-Za-z.'\-]+(?:[ \t]+[A-Z][A-Za-z.'\-]+){0,3})",
     re.IGNORECASE,
 )
 _NON_PII_CONTEXT_RE = re.compile(
