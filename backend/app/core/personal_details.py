@@ -632,19 +632,23 @@ def _normalize_category(raw_cat: Any, label: str, is_personal: bool) -> Optional
         return "Financial"
 
     # Relationships for emergency contacts / next of kin / family (never ID/document references)
-    is_id_ref = any(k in lbl for k in ("document", "id ", "passport", "pan", "aadhaar", "tax", "contractor", "employee", "member", "student", "patient", "license", "code"))
+    is_id_ref = any(k in lbl for k in ("document", "id", "passport", "pan", "aadhaar", "tax", "contractor", "employee", "member", "student", "patient", "license", "code", "customer", "recipient", "visitor"))
     if (
-        any(k in lbl for k in ("emergency contact name", "next of kin", "spouse", "parent", "father", "mother", "personal reference", "character reference"))
+        any(k in lbl for k in ("emergency contact name", "next of kin", "spouse", "parent", "father", "mother", "relationship to", "personal reference", "character reference"))
         or ("reference" in lbl and not is_id_ref)
     ) and not any(k in lbl for k in ("phone", "mobile", "email")):
         return "Relationships"
+
+    # Employment / professional role
+    if any(k in lbl for k in ("designation", "job title", "professional role", "occupation", "position", "specialization", "specialty")) and "date" not in lbl:
+        return "Employment"
 
     # Enforce consistent grouping across all documents by field meaning
     if any(k in lbl for k in ("phone", "mobile", "cell", "tel", "email", "e-mail", "handle", "social")):
         return "Contact"
 
     # A person's name is ALWAYS Identity, even in financial/banking contexts (e.g. "Account Holder")
-    if any(k in lbl for k in ("holder", "signatory", "witness", "name", "applicant", "patient", "landlord", "tenant", "member", "sender", "recipient", "alias", "also known as")) and not any(
+    if any(k in lbl for k in ("holder", "signatory", "witness", "name", "applicant", "patient", "landlord", "tenant", "member", "sender", "recipient", "alias", "also known as", "emergency contact")) and not any(
         k in lbl for k in ("number", "id", "account", "iban", "card", "policy", "username", "code")
     ):
         return "Identity"
@@ -653,9 +657,9 @@ def _normalize_category(raw_cat: Any, label: str, is_personal: bool) -> Optional
 
     if any(k in lbl for k in ("bank", "iban", "account", "card", "upi", "salary", "income", "ifsc", "swift")):
         return "Financial"
-    if "address" in lbl:
+    if any(k in lbl for k in ("address", "clinic location", "workplace", "location", "residence")):
         return "Address"
-    if any(k in lbl for k in ("ssn", "social security", "aadhaar", "pan", "passport", "licence", "license", "national id", "voter", "tax id", "tax identifier", "contractor code", "visa", "permit", "employee id", "student id", "patient id", "member id", "policy", "id reference", "document reference")):
+    if any(k in lbl for k in ("ssn", "social security", "aadhaar", "pan", "passport", "licence", "license", "national id", "voter", "tax id", "tax identifier", "contractor code", "visa", "permit", "employee id", "student id", "patient id", "member id", "policy", "id reference", "document reference", "customer ref", "recipient ref", "vehicle", "registration")):
         return "IDs"
     if any(k in lbl for k in ("diagnosis", "condition", "prescription", "medication", "allergy", "allergies", "insurance", "blood", "religion", "caste", "ethnicity", "biometric")):
         return "Health"

@@ -6,11 +6,13 @@ import re
 from typing import Any, Dict, List, Set, Tuple
 
 _ROLE_KEYWORDS = {
-    "recipient": ("recipient", "bill to", "ship to", "consignee", "deliver to"),
+    "recipient": ("recipient", "bill to", "ship to", "consignee", "deliver to", "person to meet", "host"),
     "signatory": ("signatory", "signed by", "authorized", "witness"),
     "patient": ("patient", "member", "insured"),
-    "emergency_contact": ("emergency", "guardian", "spouse", "next of kin", "father", "mother", "beneficiary"),
-    "owner": ("applicant", "account holder", "cardholder", "customer", "employee", "owner", "holder", "name"),
+    "clinician": ("doctor", "physician", "clinician", "dr.", "therapist", "practitioner", "clinic"),
+    "technician": ("technician", "engineer", "inspector", "agent", "representative", "manager", "supervisor"),
+    "emergency_contact": ("emergency", "guardian", "spouse", "next of kin", "father", "mother", "beneficiary", "relationship to"),
+    "owner": ("applicant", "account holder", "cardholder", "customer", "employee", "visitor", "owner", "holder", "name"),
 }
 
 
@@ -87,13 +89,20 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return list(by_key.values())
 
 
-def group_entities_by_person_and_role(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Associate entities with their corresponding individuals without inventing links.
+def _block_index_for_offset(offset: int, full_text: str) -> int:
+    """Return 0-based paragraph/section block index separated by blank lines."""
+    if not full_text or offset <= 0:
+        return 0
+    return len(re.findall(r"\n\s*\n", full_text[:offset]))
 
-    Unassignable entities in multi-person or ambiguous documents are placed in 'Unassigned PII'.
+
+def group_entities_by_person_and_role(entities: List[Dict[str, Any]], full_text: str = "") -> List[Dict[str, Any]]:
+    """Separate person discovery from entity association using blocks, roles, and explicit cues.
+
+    Never blindly assigns an entity to the nearest or first person; ambiguous entities go to 'Unassigned PII'.
     """
     deduped = deduplicate_entities(entities)
-    person_anchors: List[Tuple[int, int, str, str]] = []  # (page, start_or_idx, role, name)
+    person_anchors: List[Tuple[int, int, int, str, str]] = []  # (page, block_idx, start_or_idx, role, name)
     for idx, ent in enumerate(deduped):
         lbl = str(ent.get("label") or "").lower()
         cat = str(ent.get("personal_category") or ent.get("category") or "")
@@ -102,35 +111,48 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]]) -> List[Di
         ent["role"] = role
         is_person_name = (
             cat == "Identity"
-            and not any(k in lbl for k in ("code", "id", "number", "birth", "dob", "gender", "nationality", "occupation"))
+            and not any(k in lbl for k in ("code", "id", "number", "birth", "dob", "gender", "nationality", "occupation", "designation", "role"))
             and (
-                any(k in lbl for k in ("name", "person", "applicant", "patient", "holder", "recipient", "employee", "guardian", "spouse", "signatory"))
+                any(k in lbl for k in ("name", "person", "applicant", "patient", "holder", "recipient", "employee", "customer", "visitor", "guardian", "spouse", "signatory", "emergency contact", "doctor", "technician", "manager", "representative", "witness"))
                 or any(k in etype for k in ("person name", "full name", "emergency contact", "spouse", "guardian", "signature"))
             )
         )
         if is_person_name:
-            pos = int(ent.get("start") or idx * 100)
+            pos = int(ent.get("start") or 0)
+            if pos == 0 and full_text and ent.get("value"):
+                m_pos = full_text.find(str(ent.get("value")))
+                if m_pos >= 0:
+                    pos = m_pos
+            blk = _block_index_for_offset(pos, full_text) if full_text else 0
             pg = int(ent.get("page") or 1)
-            person_anchors.append((pg, pos, role, str(ent.get("value") or "").strip()))
+            person_anchors.append((pg, blk, pos or idx * 100, role, str(ent.get("value") or "").strip()))
 
-    owner_anchors = [a for a in person_anchors if a[2] == "owner"]
+    owner_anchors = [a for a in person_anchors if a[3] == "owner"]
     groups: Dict[str, Dict[str, Any]] = {}
     for idx, ent in enumerate(deduped):
         role = ent.get("role") or "owner"
         pg = int(ent.get("page") or 1)
-        pos = int(ent.get("start") or idx * 100)
+        pos = int(ent.get("start") or 0)
+        if pos == 0 and full_text and ent.get("value"):
+            m_pos = full_text.find(str(ent.get("value")))
+            if m_pos >= 0:
+                pos = m_pos
+        blk = _block_index_for_offset(pos, full_text) if full_text else 0
 
-        # Match same-role anchor on same page (preceding) or single-anchor role
-        same_role_anchors = [a for a in person_anchors if a[2] == role]
-        same_page_preceding = [a for a in same_role_anchors if a[0] == pg and a[1] <= pos]
+        same_block_anchors = [a for a in person_anchors if a[0] == pg and a[1] == blk and a[2] <= (pos or idx * 100)]
+        same_role_anchors = [a for a in person_anchors if a[3] == role]
+        same_page_role = [a for a in same_role_anchors if a[0] == pg and a[2] <= (pos or idx * 100)]
 
         matched_name: Optional[str] = None
-        if same_page_preceding:
-            matched_name = same_page_preceding[-1][3]
+        if same_block_anchors:
+            # Contiguous block anchor (e.g. Emergency contact: Mahesh Kulkarni -> Relationship / Phone on next lines)
+            matched_name = same_block_anchors[-1][4]
+        elif same_page_role:
+            matched_name = same_page_role[-1][4]
         elif len(same_role_anchors) == 1:
-            matched_name = same_role_anchors[0][3]
+            matched_name = same_role_anchors[0][4]
         elif role == "owner" and len(owner_anchors) == 1 and len(person_anchors) <= 2:
-            matched_name = owner_anchors[0][3]
+            matched_name = owner_anchors[0][4]
 
         if matched_name:
             ent["associated_person"] = matched_name

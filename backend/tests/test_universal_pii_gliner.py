@@ -9,49 +9,7 @@ from app.core.personal_details import _normalize_category
 
 SYNTHETIC_EVAL_DOCS = [
     {
-        "name": "employee_form",
-        "pages": {
-            1: (
-                "EMPLOYEE INFORMATION FORM\n"
-                "Employee Name: Kiran Demo\n"
-                "Employee ID: EMP-TEST-509\n"
-                "Department: Information Technology\n"
-                "Joining Date: 01-Nov-2026\n"
-                "Email: kiran.demo@example.test\n"
-                "Phone: +91 91234 56780\n"
-                "PAN: PQRSX6789L\n"
-                "Address: 12 Example Road, Demo Nagar, Hyderabad, Telangana\n"
-                "Emergency Contact Name: Meera Demo\n"
-                "Emergency Contact Phone: +91 90000 33344\n"
-            )
-        },
-        "fields": [
-            {"label": "Employee Name", "value": "Kiran Demo", "page": 1},
-            {"label": "Employee ID", "value": "EMP-TEST-509", "page": 1},
-            {"label": "Department", "value": "Information Technology", "page": 1},
-            {"label": "Joining Date", "value": "01-Nov-2026", "page": 1},
-            {"label": "Email", "value": "kiran.demo@example.test", "page": 1},
-            {"label": "Phone", "value": "+91 91234 56780", "page": 1},
-            {"label": "PAN", "value": "PQRSX6789L", "page": 1},
-            {"label": "Address", "value": "12 Example Road, Demo Nagar, Hyderabad, Telangana", "page": 1},
-            {"label": "Emergency Contact Name", "value": "Meera Demo", "page": 1},
-            {"label": "Emergency Contact Phone", "value": "+91 90000 33344", "page": 1},
-        ],
-        "expected_pii": {
-            "Kiran Demo",
-            "EMP-TEST-509",
-            "kiran.demo@example.test",
-            "+91 91234 56780",
-            "PQRSX6789L",
-            "12 Example Road, Demo Nagar, Hyderabad, Telangana",
-            "Meera Demo",
-            "+91 90000 33344",
-        },
-        "forbidden_non_pii": {"Information Technology", "01-Nov-2026", "Employee Name", "Employee ID", "Department", "Joining Date"},
-        "expected_categories": {},
-    },
-    {
-        "name": "mixed_registration_and_upi",
+        "name": "mixed_registration_regression",
         "pages": {
             1: (
                 "REGISTRATION AND ACCESS RECORD\n"
@@ -62,6 +20,14 @@ SYNTHETIC_EVAL_DOCS = [
                 "UPI ID: kavya.narayan@okicici\n"
                 "Personal email: kavya.narayan@example.test\n"
                 "Mobile: +91 98765 01021\n"
+                "Address: 14 Lakeview Road, Bengaluru\n\n"
+                "Emergency contact: Mahesh Kulkarni\n"
+                "Relationship to applicant: Father\n"
+                "Phone: +91 90000 91012\n\n"
+                "Doctor: Farah Siddiqui\n"
+                "Designation: Senior Consultant\n"
+                "Clinic location: 88 Wellness Avenue, Pune\n"
+                "Correspondence Address: same as above\n"
             )
         },
         "fields": [
@@ -72,6 +38,14 @@ SYNTHETIC_EVAL_DOCS = [
             {"label": "UPI ID", "value": "kavya.narayan@okicici", "page": 1},
             {"label": "Personal email", "value": "kavya.narayan@example.test", "page": 1},
             {"label": "Mobile", "value": "+91 98765 01021", "page": 1},
+            {"label": "Address", "value": "14 Lakeview Road, Bengaluru", "page": 1},
+            {"label": "Emergency contact", "value": "Mahesh Kulkarni", "page": 1},
+            {"label": "Relationship to applicant", "value": "Father", "page": 1},
+            {"label": "Phone", "value": "+91 90000 91012", "page": 1},
+            {"label": "Doctor", "value": "Farah Siddiqui", "page": 1},
+            {"label": "Designation", "value": "Senior Consultant", "page": 1},
+            {"label": "Clinic location", "value": "88 Wellness Avenue, Pune", "page": 1},
+            {"label": "Correspondence Address", "value": "same as above", "page": 1},
         ],
         "expected_pii": {
             "Kavya Narayan",
@@ -81,6 +55,12 @@ SYNTHETIC_EVAL_DOCS = [
             "kavya.narayan@okicici",
             "kavya.narayan@example.test",
             "+91 98765 01021",
+            "Mahesh Kulkarni",
+            "Father",
+            "+91 90000 91012",
+            "Farah Siddiqui",
+            "Senior Consultant",
+            "88 Wellness Avenue, Pune",
         },
         "forbidden_non_pii": set(),
         "expected_categories": {
@@ -88,36 +68,101 @@ SYNTHETIC_EVAL_DOCS = [
             "kavya.narayan@example.test": "Contact",
             "ABCDE4321K": "IDs",
             "CTR-2048": "IDs",
+            "Senior Consultant": "Employment",
+            "88 Wellness Avenue, Pune": "Address",
+        },
+        "expected_person_links": {
+            "+91 90000 91012": "Mahesh Kulkarni",
+            "Father": "Mahesh Kulkarni",
+            "88 Wellness Avenue, Pune": "Farah Siddiqui",
         },
     },
     {
-        "name": "multi_person_paragraph_and_signature",
+        "name": "service_and_incident_regression",
         "pages": {
             1: (
-                "Applicant Arjun Sample (a.k.a. Arjun S.), residing at 44 Cedar Lane, Austin, TX 78701, "
-                "submitted passport A1234567 and can be reached at arjun.sample@example.test or +1 512 555 0192.\n"
-                "Guardian: Priya Sample\n"
+                "SERVICE AND INCIDENT REPORT\n"
+                "Customer name: Latha Rao\n"
+                "Customer ref: CUST-7741\n"
+                "Card ending 4321\n\n"
+                "Technician: P. Ramesh\n"
+                "Phone: +91 98800 11223\n"
+                "Invoice Total: $450.00\n"
+                "Invoice Date: 15-Dec-2026\n"
+            )
+        },
+        "fields": [
+            {"label": "Customer name", "value": "Latha Rao", "page": 1},
+            {"label": "Customer ref", "value": "CUST-7741", "page": 1},
+            {"label": "Technician", "value": "P. Ramesh", "page": 1},
+            {"label": "Phone", "value": "+91 98800 11223", "page": 1},
+        ],
+        "expected_pii": {
+            "Latha Rao",
+            "CUST-7741",
+            "Card ending 4321",
+            "P. Ramesh",
+            "+91 98800 11223",
+        },
+        "forbidden_non_pii": {"$450.00", "15-Dec-2026"},
+        "expected_categories": {
+            "CUST-7741": "IDs",
+            "Card ending 4321": "Financial",
+        },
+        "expected_person_links": {
+            "+91 98800 11223": "P. Ramesh",
+        },
+    },
+    {
+        "name": "visitor_register_regression",
+        "pages": {
+            1: (
+                "VISITOR REGISTER\n"
+                "Visitor name: Rohan Mehta\n"
+                "Vehicle registration: KA-01-AB-1234\n\n"
+                "Recipient name: Ayesha Khan\n"
+                "Recipient ref: EMP-9021\n"
+                "Professional role: Security Manager\n"
+                "Work email: ayesha.khan@example.test\n"
+                "Direct phone: +91 97700 44556\n"
             ),
             2: (
                 "Page 2 Footnote: Verified by authorized signatory Vikram Test.\n"
                 "IFSC: SBIN0001234\n"
-                "Invoice Total: $450.00\n"
-                "Invoice Date: 15-Dec-2026\n"
             ),
         },
-        "fields": [],
+        "fields": [
+            {"label": "Visitor name", "value": "Rohan Mehta", "page": 1},
+            {"label": "Vehicle registration", "value": "KA-01-AB-1234", "page": 1},
+            {"label": "Recipient name", "value": "Ayesha Khan", "page": 1},
+            {"label": "Recipient ref", "value": "EMP-9021", "page": 1},
+            {"label": "Professional role", "value": "Security Manager", "page": 1},
+            {"label": "Work email", "value": "ayesha.khan@example.test", "page": 1},
+            {"label": "Direct phone", "value": "+91 97700 44556", "page": 1},
+        ],
         "expected_pii": {
-            "Arjun Sample",
-            "Arjun S.",
-            "arjun.sample@example.test",
-            "+1 512 555 0192",
-            "Priya Sample",
+            "Rohan Mehta",
+            "KA-01-AB-1234",
+            "Ayesha Khan",
+            "EMP-9021",
+            "Security Manager",
+            "ayesha.khan@example.test",
+            "+91 97700 44556",
             "Vikram Test",
             "SBIN0001234",
         },
-        "forbidden_non_pii": {"$450.00", "15-Dec-2026"},
+        "forbidden_non_pii": set(),
         "expected_categories": {
+            "KA-01-AB-1234": "IDs",
+            "EMP-9021": "IDs",
+            "Security Manager": "Employment",
+            "ayesha.khan@example.test": "Contact",
             "SBIN0001234": "Financial",
+        },
+        "expected_person_links": {
+            "ayesha.khan@example.test": "Ayesha Khan",
+            "+91 97700 44556": "Ayesha Khan",
+            "Security Manager": "Ayesha Khan",
         },
     },
 ]
@@ -128,7 +173,6 @@ def _norm(s: str) -> str:
 
 
 def test_universal_pii_precision_recall_evaluation():
-    # Ensure ID document references are categorized as IDs, not Relationships, and UPI as Financial
     assert _normalize_category("Relationships", "Identity document reference", True) == "IDs"
     assert _normalize_category("Contact", "UPI Handle", True) == "Financial"
 
@@ -162,17 +206,21 @@ def test_universal_pii_precision_recall_evaluation():
                 dup_count += 1
             seen_rv.add(rv)
 
-            # Check expected categories
             for val_k, exp_cat in (doc.get("expected_categories") or {}).items():
                 if _norm(val_k) == _norm(str(p.get("value") or "")):
                     if p.get("personal_category") != exp_cat:
                         wrong_cat += 1
 
-        # In multi_person doc, page 2 SBIN0001234 is not preceded by an owner on page 2 -> must not be wrongly linked to Arjun Sample
-        if doc["name"] == "multi_person_paragraph_and_signature":
+            for val_k, exp_person in (doc.get("expected_person_links") or {}).items():
+                if _norm(val_k) == _norm(str(p.get("value") or "")):
+                    if p.get("associated_person") != exp_person:
+                        wrong_assoc += 1
+
+        # Page 2 SBIN0001234 in visitor_register must not be wrongly linked to Rohan Mehta
+        if doc["name"] == "visitor_register_regression":
             for p in personal:
                 if _norm(str(p.get("value") or "")) == "sbin0001234":
-                    if p.get("associated_person") == "Arjun Sample":
+                    if p.get("associated_person") == "Rohan Mehta":
                         wrong_assoc += 1
 
         for exp in expected_norm:
@@ -209,5 +257,5 @@ def test_universal_pii_precision_recall_evaluation():
     assert dup_count == 0, f"Duplicate PII records found (Dups={dup_count})"
     assert wrong_cat == 0, f"Incorrect category assignments (WrongCat={wrong_cat})"
     assert wrong_assoc == 0, f"Incorrect person associations (WrongAssoc={wrong_assoc})"
-    assert recall >= 0.90, f"Recall too low: {recall:.3f}"
-    assert f1 >= 0.90, f"F1 too low: {f1:.3f}"
+    assert recall >= 0.95, f"Recall too low: {recall:.3f}"
+    assert f1 >= 0.95, f"F1 too low: {f1:.3f}"

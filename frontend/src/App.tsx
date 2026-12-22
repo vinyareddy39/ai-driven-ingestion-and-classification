@@ -3625,7 +3625,7 @@ export default function App() {
                       </div>
                     )}
                     {!personalLoading && personalData && personalViewMode === 'files' && (() => {
-                      const CAT_ORDER = ['Identity', 'IDs', 'Contact', 'Address', 'Financial', 'Health', 'Relationships', 'Credentials'];
+                      const CAT_ORDER = ['Identity', 'IDs', 'Contact', 'Address', 'Financial', 'Employment', 'Education', 'Medical', 'Health', 'Relationships', 'Digital identifiers', 'Credentials', 'Biometric', 'Other personal information'];
                       const filesWithPersonal = personalData.files.filter((fl) => fl.items.length > 0);
                       const filesWithoutPersonal = personalData.files.filter((fl) => fl.items.length === 0);
 

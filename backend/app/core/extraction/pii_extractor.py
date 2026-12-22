@@ -28,26 +28,45 @@ _UNLABELED_PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 _UNLABELED_SSN_RE = re.compile(r"\b(?!000|666|9\d{2})\d{3}-\d{2}-\d{4}\b")
 _UNLABELED_IFSC_RE = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")
 _UNLABELED_IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
+_UNLABELED_CARD_ENDING_RE = re.compile(
+    r"\b(?:card\s+ending(?:\s+in)?|ending\s+in|last\s+4\s+digits(?:\s+of\s+card)?)\s*[:#\-]?\s*(\*{0,4}\s*\d{4})\b",
+    re.IGNORECASE,
+)
+_UNLABELED_VEHICLE_RE = re.compile(
+    r"\b(?:vehicle(?:\s+reg(?:istration)?|\s+no\.?|\s+number)?|reg(?:istration)?\s*(?:no\.?|number)|license\s+plate)\s*[:#\-]?\s*([A-Z]{2}[\s\-]?\d{1,2}[\s\-]?[A-Z]{1,3}[\s\-]?\d{3,4})\b",
+    re.IGNORECASE,
+)
 
 _NON_PERSONAL_FIELD_LABELS = re.compile(
     r"^(?:department|dept|joining\s+date|date\s+of\s+joining|issue\s+date|expiry\s+date|due\s+date|invoice\s+date|date|"
-    r"title|heading|section|document\s+type|company|vendor|store|branch|purpose|status|"
+    r"heading|section|document\s+type|company|vendor|store|branch|purpose|status|"
     r"amount|total|subtotal|tax|balance|qty|quantity|price|invoice\s*(?:no|number)?|po\s*number|order\s*number)$",
     re.IGNORECASE,
 )
 _PERSONAL_FIELD_LABEL_MAP = (
     ("upi", "Financial"),
     ("vpa", "Financial"),
+    ("card ending", "Financial"),
     ("emergency contact phone", "Contact"),
     ("emergency contact name", "Identity"),
-    ("emergency contact", "Relationships"),
+    ("emergency contact", "Identity"),
+    ("relationship to", "Relationships"),
     ("employee name", "Identity"),
     ("full name", "Identity"),
     ("also known as", "Identity"),
     ("alias", "Identity"),
     ("name", "Identity"),
+    ("professional role", "Employment"),
+    ("designation", "Employment"),
+    ("job title", "Employment"),
+    ("occupation", "Employment"),
     ("contractor code", "IDs"),
     ("tax identifier", "IDs"),
+    ("customer ref", "IDs"),
+    ("recipient ref", "IDs"),
+    ("visitor id", "IDs"),
+    ("vehicle", "IDs"),
+    ("license plate", "IDs"),
     ("employee id", "IDs"),
     ("aadhaar", "IDs"),
     ("pan", "IDs"),
@@ -56,9 +75,13 @@ _PERSONAL_FIELD_LABEL_MAP = (
     ("ifsc", "Financial"),
     ("bank account", "Financial"),
     ("account", "Financial"),
+    ("work email", "Contact"),
+    ("direct phone", "Contact"),
     ("email", "Contact"),
     ("phone", "Contact"),
     ("mobile", "Contact"),
+    ("clinic location", "Address"),
+    ("workplace", "Address"),
     ("address", "Address"),
     ("dob", "Identity"),
     ("date of birth", "Identity"),
@@ -179,6 +202,10 @@ def _extract_unlabeled_pattern_pii(text: str) -> List[Dict[str, Any]]:
         _add_match(m, "IFSC Code", "ifsc or swift code", "Financial", 0.88)
     for m in _UNLABELED_IBAN_RE.finditer(text):
         _add_match(m, "IBAN", "iban", "Financial", 0.86)
+    for m in _UNLABELED_CARD_ENDING_RE.finditer(text):
+        _add_match(m, "Card Ending", "card ending digits", "Financial", 0.88, val_override=m.group(0).strip())
+    for m in _UNLABELED_VEHICLE_RE.finditer(text):
+        _add_match(m, "Vehicle Registration", "vehicle registration", "IDs", 0.88, val_override=m.group(1).strip())
     for m in _UNLABELED_PHONE_RE.finditer(text):
         digits = re.sub(r"\D", "", m.group(0))
         if 10 <= len(digits) <= 13:
@@ -452,7 +479,21 @@ class HybridPIIExtractor:
         non_personal = [f for f in combined if not f.get("is_personal")]
 
         deduped_personal = deduplicate_entities(personal)
-        groups = group_entities_by_person_and_role(deduped_personal)
+        # Preserve cross-references like "same as above" and resolve when unambiguous
+        _last_by_cat: Dict[str, str] = {}
+        for p_it in deduped_personal:
+            pv = str(p_it.get("value") or "").strip()
+            pc = str(p_it.get("personal_category") or "")
+            if re.match(r"^(?:same\s+as\s+(?:above|applicant|record\s*[a-z0-9]*)|as\s+above)$", pv, re.IGNORECASE):
+                p_it["original_value"] = pv
+                if pc in _last_by_cat:
+                    p_it["resolved_value"] = _last_by_cat[pc]
+                else:
+                    p_it["review"] = True
+                    p_it["check_reason"] = "Cross-reference value requires manual verification"
+            elif pv and pc:
+                _last_by_cat[pc] = pv
+        groups = group_entities_by_person_and_role(deduped_personal, full_text=effective_text)
         enriched_personal = attach_traceable_evidence(
             deduped_personal,
             ocr_result=ocr_result,
