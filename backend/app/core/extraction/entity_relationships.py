@@ -23,24 +23,29 @@ def infer_entity_role(label: str, context_text: str = "") -> str:
 
 
 def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    by_key: Dict[tuple, Dict[str, Any]] = {}
+    by_key: Dict[str, Dict[str, Any]] = {}
     for item in entities:
-        cat = str(item.get("personal_category") or item.get("category") or "Identity")
         val = re.sub(r"\s+", " ", str(item.get("value") or "").strip())
         if not val:
             continue
-        key = (cat, val.lower())
-        existing = by_key.get(key)
+        digits = re.sub(r"\D", "", val)
+        norm_key = f"phone:{digits[-10:]}" if (len(digits) >= 10 and ("+" in val or "-" in val or " " in val or "phone" in str(item.get("label") or "").lower() or "mobile" in str(item.get("label") or "").lower())) else val.lower()
+        existing = by_key.get(norm_key)
         if not existing:
             copy_item = dict(item)
             copy_item["pages"] = sorted({int(item.get("page") or 1)})
-            by_key[key] = copy_item
+            by_key[norm_key] = copy_item
         else:
             existing["pages"] = sorted(set(existing.get("pages", [1])) | {int(item.get("page") or 1)})
-            if float(item.get("confidence", 0.0) or 0.0) > float(existing.get("confidence", 0.0) or 0.0):
+            ex_is_doc = existing.get("source") not in ("gliner", "pattern_unlabeled")
+            new_is_doc = item.get("source") not in ("gliner", "pattern_unlabeled")
+            prefer_new = (new_is_doc and not ex_is_doc) or (
+                new_is_doc == ex_is_doc and float(item.get("confidence", 0.0) or 0.0) > float(existing.get("confidence", 0.0) or 0.0)
+            )
+            if prefer_new:
                 merged_pages = existing["pages"]
-                by_key[key] = dict(item)
-                by_key[key]["pages"] = merged_pages
+                by_key[norm_key] = dict(item)
+                by_key[norm_key]["pages"] = merged_pages
     return list(by_key.values())
 
 

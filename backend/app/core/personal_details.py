@@ -1391,24 +1391,35 @@ def extract_personal_details_for_file(
         if f.get("is_personal"):
             _add_item(f)
 
-    if pages_text:
+    if pages_text or fields:
         try:
             from app.core.extraction.pii_extractor import HybridPIIExtractor
 
-            hybrid_res = HybridPIIExtractor().extract(pages_text=pages_text, base_fields=fields or [])
-            for p_item in hybrid_res.get("items", []) or []:
-                if p_item.get("is_sensitive", True):
-                    _add_item(
-                        {
-                            **p_item,
-                            "is_personal": True,
-                            "masked_value": mask_personal_value(
-                                str(p_item.get("label") or ""),
-                                str(p_item.get("category") or "Other"),
-                                str(p_item.get("value") or ""),
-                            ),
-                        }
-                    )
+            full_text = "\n".join(str(pages_text[p]) for p in sorted(pages_text.keys())) if pages_text else ""
+            hybrid_res = HybridPIIExtractor().extract_and_enrich(
+                existing_fields=fields or [],
+                full_text=full_text,
+                ocr_result=None,
+                document_id="",
+            )
+            for p_item in hybrid_res.get("personal_fields", []) or []:
+                lbl = str(p_item.get("label") or "").strip()
+                val = str(p_item.get("value") or "").strip()
+                cat = _normalize_category(p_item.get("personal_category") or p_item.get("category"), lbl, True) or "Other"
+                if NON_PERSONAL_LABEL_PATTERNS.match(lbl):
+                    continue
+                _add_item(
+                    {
+                        **p_item,
+                        "label": lbl,
+                        "value": val,
+                        "category": cat,
+                        "personal_category": cat,
+                        "is_personal": True,
+                        "is_sensitive": True,
+                        "masked_value": mask_personal_value(lbl, cat, val),
+                    }
+                )
         except Exception as h_err:
             logger.debug(f"HybridPIIExtractor skipped: {h_err}")
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import hashlib
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.ocr.huggingface_provider import (
@@ -52,6 +53,37 @@ GLINER_LABEL_TO_CATEGORY: Dict[str, str] = {
 }
 
 DEFAULT_PII_LABELS = list(GLINER_LABEL_TO_CATEGORY.keys())
+
+_GENERIC_FIELD_LABELS = {
+    "name", "full name", "employee name", "customer name", "patient name", "applicant name",
+    "employee id", "emp id", "staff id", "student id", "patient id", "user id", "id",
+    "department", "dept", "designation", "role", "title", "heading", "document type",
+    "joining date", "date of joining", "date", "dob", "date of birth", "issue date", "expiry date",
+    "email", "email address", "e-mail", "phone", "phone number", "mobile", "mobile number", "contact",
+    "address", "present address", "residential address", "permanent address",
+    "emergency contact", "emergency contact name", "emergency contact phone",
+    "pan", "pan number", "aadhaar", "aadhaar number", "ifsc", "ifsc code",
+    "bank account", "account number", "salary", "amount", "total", "signature",
+}
+_DATE_OR_MONEY_RE = re.compile(
+    r"^(?:\d{1,2}[-/][A-Za-z]{3,9}[-/]\d{2,4}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|[$₹€£]\s*[\d,]+(?:\.\d+)?)$",
+    re.IGNORECASE,
+)
+
+
+def _is_non_pii_or_label(val: str, full_text: str = "") -> bool:
+    """Reject form field labels, dates, currency amounts, and label tokens preceding a colon."""
+    cleaned = re.sub(r"\s+", " ", (val or "").strip()).rstrip(":").strip()
+    if len(cleaned) < 2:
+        return True
+    low = cleaned.lower()
+    if low in _GENERIC_FIELD_LABELS:
+        return True
+    if _DATE_OR_MONEY_RE.match(cleaned):
+        return True
+    if full_text and re.search(rf"(?im)(?:^|\n)\s*{re.escape(cleaned)}\s*:", full_text):
+        return True
+    return False
 
 
 class GLiNERProvider(HuggingFaceProviderBase):
@@ -166,7 +198,7 @@ class GLiNERProvider(HuggingFaceProviderBase):
             for ent in preds or []:
                 val = str(ent.get("text") or "").strip()
                 lbl = str(ent.get("label") or "").strip().lower()
-                if not val or not lbl:
+                if not val or not lbl or _is_non_pii_or_label(val, text):
                     continue
                 g_start = offset + int(ent.get("start", 0))
                 g_end = offset + int(ent.get("end", 0))

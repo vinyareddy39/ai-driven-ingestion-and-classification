@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 from app.core.interfaces import OCRResult
 from app.core.extraction.entity_relationships import deduplicate_entities, group_entities_by_person_and_role
 from app.core.extraction.evidence_mapper import attach_traceable_evidence
-from app.core.extraction.gliner_provider import GLiNERProvider
+from app.core.extraction.gliner_provider import GLiNERProvider, _is_non_pii_or_label
 
 logger = logging.getLogger("core.extraction.pii")
 
@@ -18,6 +18,56 @@ _UNLABELED_PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?\d
 _UNLABELED_AADHAAR_RE = re.compile(r"\b[2-9]\d{3}[\s\-]?\d{4}[\s\-]?\d{4}\b")
 _UNLABELED_PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 _UNLABELED_SSN_RE = re.compile(r"\b(?!000|666|9\d{2})\d{3}-\d{2}-\d{4}\b")
+_UNLABELED_IFSC_RE = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")
+
+_NON_PERSONAL_FIELD_LABELS = re.compile(
+    r"^(?:department|dept|joining\s+date|date\s+of\s+joining|issue\s+date|expiry\s+date|date|"
+    r"title|heading|section|document\s+type|company|vendor|store|branch|purpose|status|"
+    r"amount|total|subtotal|tax|balance|qty|quantity|price|invoice\s*(?:no|number)?|po\s*number)$",
+    re.IGNORECASE,
+)
+_PERSONAL_FIELD_LABEL_MAP = (
+    ("emergency contact phone", "Contact"),
+    ("emergency contact name", "Identity"),
+    ("emergency contact", "Relationships"),
+    ("employee name", "Identity"),
+    ("full name", "Identity"),
+    ("name", "Identity"),
+    ("employee id", "IDs"),
+    ("aadhaar", "IDs"),
+    ("pan", "IDs"),
+    ("passport", "IDs"),
+    ("voter", "IDs"),
+    ("ifsc", "Financial"),
+    ("bank account", "Financial"),
+    ("account", "Financial"),
+    ("email", "Contact"),
+    ("phone", "Contact"),
+    ("mobile", "Contact"),
+    ("address", "Address"),
+    ("dob", "Identity"),
+    ("date of birth", "Identity"),
+)
+
+
+def _classify_field_as_personal(label: str, value: str) -> Optional[str]:
+    """Return PII category if a key-value field is genuinely personal info, else None."""
+    lbl = re.sub(r"\s+", " ", (label or "").strip()).rstrip(":").strip().lower()
+    val = (value or "").strip()
+    if not lbl or not val or _NON_PERSONAL_FIELD_LABELS.match(lbl):
+        return None
+    if _is_non_pii_or_label(val):
+        return None
+    for kw, cat in _PERSONAL_FIELD_LABEL_MAP:
+        if kw in lbl:
+            return cat
+    if _UNLABELED_EMAIL_RE.fullmatch(val):
+        return "Contact"
+    if _UNLABELED_PAN_RE.fullmatch(val) or _UNLABELED_AADHAAR_RE.fullmatch(val):
+        return "IDs"
+    if _UNLABELED_IFSC_RE.fullmatch(val):
+        return "Financial"
+    return None
 
 
 def _extract_unlabeled_pattern_pii(text: str) -> List[Dict[str, Any]]:
@@ -49,13 +99,38 @@ class HybridPIIExtractor:
         ocr_provider: str = "tesseract",
         ocr_confidence: float = 0.0,
     ) -> Dict[str, Any]:
-        combined: List[Dict[str, Any]] = [dict(f) for f in (existing_fields or [])]
+        combined: List[Dict[str, Any]] = []
+        known_labels = set()
+        for f in (existing_fields or []):
+            item = dict(f)
+            lbl = str(item.get("label") or "").strip().rstrip(":").strip()
+            val = str(item.get("value") or "").strip()
+            if lbl:
+                known_labels.add(lbl.lower())
+            if not item.get("is_personal") and lbl and val:
+                inferred_cat = _classify_field_as_personal(lbl, val)
+                if inferred_cat:
+                    item["is_personal"] = True
+                    item["personal_category"] = item.get("personal_category") or inferred_cat
+            elif item.get("is_personal") and _NON_PERSONAL_FIELD_LABELS.match(lbl):
+                item["is_personal"] = False
+            combined.append(item)
+
+        def _is_label_or_known_noise(val_str: str) -> bool:
+            v_clean = re.sub(r"\s+", " ", (val_str or "").strip()).rstrip(":").strip()
+            if not v_clean:
+                return True
+            if v_clean.lower() in known_labels:
+                return True
+            return _is_non_pii_or_label(v_clean, full_text)
 
         try:
             gliner = GLiNERProvider.get_singleton()
             gliner_ents = gliner.predict_entities(full_text)
             logger.info(f"HybridPIIExtractor GLiNER executed={gliner.is_loaded()} model={gliner.model_id} entities={len(gliner_ents)}")
             for ent in gliner_ents:
+                if _is_label_or_known_noise(ent.get("value", "")):
+                    continue
                 combined.append(
                     {
                         "label": ent["label"],
@@ -72,6 +147,8 @@ class HybridPIIExtractor:
             logger.warning(f"GLiNER PII step failed cleanly: {exc}", exc_info=True)
 
         for pat in _extract_unlabeled_pattern_pii(full_text):
+            if _is_label_or_known_noise(pat.get("value", "")):
+                continue
             combined.append(
                 {
                     "label": pat["label"],
