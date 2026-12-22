@@ -18,27 +18,42 @@ from app.core.settings import get_app_settings
 
 logger = logging.getLogger("core.extraction.gliner")
 
-# Focused semantic label groups so each GLiNER pass fits cleanly inside DeBERTa's token window.
-GLINER_ENTITY_GROUPS: Tuple[Dict[str, str], ...] = (
-    {
+# Pass 1: Broad high-recall PII descriptions (lower threshold, followed by contextual filtering)
+GLINER_PASS1_BROAD_LABELS: Dict[str, Tuple[str, float]] = {
+    "person name or individual": ("Identity", 0.34),
+    "personal alias or former name": ("Identity", 0.34),
+    "family member or emergency contact": ("Relationships", 0.34),
+    "personal identification number or government id": ("IDs", 0.36),
+    "employment or student or membership id": ("IDs", 0.36),
+    "contact phone or email or social handle": ("Contact", 0.34),
+    "residential or mailing address": ("Address", 0.34),
+    "bank account or payment card or salary": ("Financial", 0.36),
+    "medical condition or patient record or blood group": ("Health", 0.36),
+    "biometric or signature or license": ("Identity", 0.36),
+    "digital username or password or ip address": ("Credentials", 0.38),
+}
+
+# Pass 2: Focused semantic label groups with category-tuned thresholds so each batch fits DeBERTa's token window.
+GLINER_ENTITY_GROUPS: Tuple[Tuple[float, Dict[str, str]], ...] = (
+    (0.35, {
         "person name": "Identity",
         "full name": "Identity",
+        "former name or alias": "Identity",
+        "abbreviated name or initial": "Identity",
         "date of birth": "Identity",
         "age": "Identity",
         "gender": "Identity",
         "nationality": "Identity",
         "occupation or job title": "Identity",
         "marital status": "Identity",
+        "signature": "Identity",
         "emergency contact": "Relationships",
         "spouse or partner": "Relationships",
         "parent or guardian": "Relationships",
         "next of kin": "Relationships",
         "beneficiary": "Relationships",
-        "medical condition or diagnosis": "Health",
-        "medication": "Health",
-        "blood group": "Health",
-    },
-    {
+    }),
+    (0.36, {
         "phone number": "Contact",
         "email address": "Contact",
         "fax number": "Contact",
@@ -51,9 +66,9 @@ GLINER_ENTITY_GROUPS: Tuple[Dict[str, str], ...] = (
         "password": "Credentials",
         "ip address": "Credentials",
         "vehicle registration": "IDs",
-        "signature": "Identity",
-    },
-    {
+        "biometric identifier": "Identity",
+    }),
+    (0.38, {
         "passport number": "IDs",
         "national id number": "IDs",
         "social security number": "IDs",
@@ -73,13 +88,19 @@ GLINER_ENTITY_GROUPS: Tuple[Dict[str, str], ...] = (
         "upi id": "Financial",
         "salary or compensation": "Financial",
         "insurance policy number": "Health",
-    },
+        "medical condition or diagnosis": "Health",
+        "medication": "Health",
+        "blood group": "Health",
+    }),
 )
 
 GLINER_LABEL_TO_CATEGORY: Dict[str, str] = {
-    lbl: cat
-    for grp in GLINER_ENTITY_GROUPS
-    for lbl, cat in grp.items()
+    **{lbl: cat for lbl, (cat, _) in GLINER_PASS1_BROAD_LABELS.items()},
+    **{
+        lbl: cat
+        for _, grp in GLINER_ENTITY_GROUPS
+        for lbl, cat in grp.items()
+    },
 }
 # Backwards-compatible aliases
 GLINER_LABEL_TO_CATEGORY.update({
@@ -253,25 +274,68 @@ class GLiNERProvider(HuggingFaceProviderBase):
                 logger.warning(f"GLiNER load failed for model={self.model_id}: {exc}")
                 return False
 
+    @staticmethod
+    def _reconcile_overlapping_spans(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Resolve overlapping GLiNER spans across chunks/passes, keeping the more specific or higher-scored span."""
+        if not candidates:
+            return []
+        # Sort by: specific pass first, then higher confidence, then longer span
+        ordered = sorted(
+            candidates,
+            key=lambda x: (
+                1 if x.get("detection_pass") == "pass2_specific" else 0,
+                float(x.get("confidence", 0.0)),
+                int(x.get("end", 0)) - int(x.get("start", 0)),
+            ),
+            reverse=True,
+        )
+        kept: List[Dict[str, Any]] = []
+        for cand in ordered:
+            cs, ce = int(cand.get("start", 0)), int(cand.get("end", 0))
+            c_len = max(1, ce - cs)
+            c_val_low = str(cand.get("value") or "").strip().lower()
+            overlapped = False
+            for prev in kept:
+                ps, pe = int(prev.get("start", 0)), int(prev.get("end", 0))
+                inter = max(0, min(ce, pe) - max(cs, ps))
+                if inter > 0:
+                    shorter = max(1, min(c_len, max(1, pe - ps)))
+                    if (inter / shorter) >= 0.6 or c_val_low == str(prev.get("value") or "").strip().lower():
+                        overlapped = True
+                        break
+            if not overlapped:
+                kept.append(cand)
+        kept.sort(key=lambda x: (int(x.get("start", 0)), int(x.get("end", 0))))
+        return kept
+
     def predict_entities(
         self,
         text: str,
         labels: Optional[List[str]] = None,
-        threshold: float = 0.42,
+        threshold: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         settings = get_app_settings()
         if not settings.HF_GLINER_ENABLED or not (text or "").strip():
             return []
 
         extra_labels = _load_extra_labels_from_env()
+        pass_batches: List[Tuple[str, float, List[str]]] = []
         if labels:
-            label_batches = [labels[i : i + 18] for i in range(0, len(labels), 18)]
+            t_custom = float(threshold if threshold is not None else 0.38)
+            for i in range(0, len(labels), 16):
+                pass_batches.append(("pass2_specific", t_custom, labels[i : i + 16]))
         else:
-            label_batches = [list(grp.keys()) for grp in GLINER_ENTITY_GROUPS]
+            # Pass 1: Broad high-recall PII detection
+            broad_labels = list(GLINER_PASS1_BROAD_LABELS.keys())
+            pass_batches.append(("pass1_broad", float(threshold if threshold is not None else 0.34), broad_labels))
+            # Pass 2: Specific targeted PII detection with category-tuned thresholds
+            for grp_thresh, grp_map in GLINER_ENTITY_GROUPS:
+                t_eff = float(threshold if threshold is not None else grp_thresh)
+                pass_batches.append(("pass2_specific", t_eff, list(grp_map.keys())))
             if extra_labels:
-                label_batches.append(extra_labels[:18])
+                pass_batches.append(("pass2_specific", float(threshold if threshold is not None else 0.38), extra_labels[:16]))
 
-        labels_sig = "|".join(",".join(b) for b in label_batches)
+        labels_sig = "|".join(f"{p}:{t}:{','.join(b)}" for p, t, b in pass_batches)
         cache_key = hashlib.sha256(f"{labels_sig}\n{text}".encode("utf-8", errors="ignore")).hexdigest()
         cached = self._text_cache.get(cache_key)
         if cached is not None:
@@ -279,8 +343,8 @@ class GLiNERProvider(HuggingFaceProviderBase):
         if not self._ensure_loaded():
             return []
 
-        chunk_size = 900
-        overlap = 150
+        chunk_size = 750
+        overlap = 180
         chunks: List[Tuple[int, str]] = []
         idx = 0
         text_len = len(text)
@@ -290,8 +354,8 @@ class GLiNERProvider(HuggingFaceProviderBase):
                 break
             idx += max(1, chunk_size - overlap)
 
-        results: List[Dict[str, Any]] = []
-        seen_spans = set()
+        raw_candidates: List[Dict[str, Any]] = []
+        seen_exact = set()
 
         try:
             import torch
@@ -308,52 +372,56 @@ class GLiNERProvider(HuggingFaceProviderBase):
                     unique_texts.append(ctxt)
                 chunk_uidxs.append(uid)
 
-            merged_chunk_preds: List[List[Dict[str, Any]]] = [[] for _ in chunks]
             with torch.inference_mode():
-                for batch_labels in label_batches:
+                for pass_name, pass_thresh, batch_labels in pass_batches:
                     if hasattr(self._model, "inference") and len(unique_texts) > 1:
-                        uniq_preds = self._model.inference(unique_texts, batch_labels, threshold=threshold, batch_size=16)
+                        uniq_preds = self._model.inference(unique_texts, batch_labels, threshold=pass_thresh, batch_size=8)
                     else:
-                        uniq_preds = [self._model.predict_entities(ut, batch_labels, threshold=threshold) for ut in unique_texts]
+                        uniq_preds = [self._model.predict_entities(ut, batch_labels, threshold=pass_thresh) for ut in unique_texts]
                     for c_i, uid in enumerate(chunk_uidxs):
-                        merged_chunk_preds[c_i].extend(uniq_preds[uid] or [])
+                        offset = chunks[c_i][0]
+                        for ent in uniq_preds[uid] or []:
+                            val = str(ent.get("text") or "").strip()
+                            lbl = str(ent.get("label") or "").strip().lower()
+                            if not val or not lbl:
+                                continue
+                            g_start = offset + int(ent.get("start", 0))
+                            g_end = offset + int(ent.get("end", 0))
+                            line_label = _extract_preceding_line_label(text, g_start)
+                            if _is_non_pii_or_label(val, text, line_label=line_label):
+                                continue
+                            exact_key = (pass_name, lbl, val.lower(), g_start // 12)
+                            if exact_key in seen_exact:
+                                continue
+                            seen_exact.add(exact_key)
+                            score = round(float(ent.get("score", 0.5)), 4)
+                            raw_candidates.append(
+                                {
+                                    "label": line_label or lbl.title(),
+                                    "original_label": line_label or None,
+                                    "entity_type": lbl,
+                                    "value": val,
+                                    "original_value": val,
+                                    "personal_category": GLINER_LABEL_TO_CATEGORY.get(lbl, "Identity"),
+                                    "confidence": score,
+                                    "detection_confidence": score,
+                                    "detection_pass": pass_name,
+                                    "start": g_start,
+                                    "end": g_end,
+                                    "source": "gliner",
+                                }
+                            )
         except Exception as exc:
             logger.warning(f"GLiNER inference failed cleanly: {exc}")
             return []
 
-        for (offset, _), preds in zip(chunks, merged_chunk_preds):
-            for ent in preds:
-                val = str(ent.get("text") or "").strip()
-                lbl = str(ent.get("label") or "").strip().lower()
-                if not val or not lbl:
-                    continue
-                g_start = offset + int(ent.get("start", 0))
-                g_end = offset + int(ent.get("end", 0))
-                line_label = _extract_preceding_line_label(text, g_start)
-                if _is_non_pii_or_label(val, text, line_label=line_label):
-                    continue
-                span_key = (lbl, val.lower(), g_start // 20)
-                if span_key in seen_spans:
-                    continue
-                seen_spans.add(span_key)
-                results.append(
-                    {
-                        "label": line_label or lbl.title(),
-                        "original_label": line_label or None,
-                        "entity_type": lbl,
-                        "value": val,
-                        "original_value": val,
-                        "personal_category": GLINER_LABEL_TO_CATEGORY.get(lbl, "Identity"),
-                        "confidence": round(float(ent.get("score", 0.5)), 4),
-                        "start": g_start,
-                        "end": g_end,
-                        "source": "gliner",
-                    }
-                )
-
+        results = self._reconcile_overlapping_spans(raw_candidates)
         self._text_cache[cache_key] = [dict(r) for r in results]
         if len(self._text_cache) > 512:
             self._text_cache.popitem(last=False)
 
-        logger.info(f"GLiNER inference executed: model={self.model_id} chunks={len(chunks)} batches={len(label_batches)} entities={len(results)}")
+        logger.info(
+            f"GLiNER multi-pass inference executed: model={self.model_id} chunks={len(chunks)} "
+            f"passes={len(pass_batches)} raw={len(raw_candidates)} reconciled={len(results)}"
+        )
         return results

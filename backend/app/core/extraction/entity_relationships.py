@@ -43,7 +43,7 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             continue
         nv = _entity_norm_value(item)
         role = item.get("role") or infer_entity_role(str(item.get("label") or ""), str(item.get("source_text") or ""))
-        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled") or bool(item.get("original_label"))
+        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled", "contextual_cue") or bool(item.get("original_label"))
         if is_doc_origin:
             lbl_norm = re.sub(r"\s+", " ", str(item.get("original_label") or item.get("label") or "").strip().lower())
             labeled_vals_by_role.setdefault((role, nv), lbl_norm)
@@ -54,7 +54,7 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             continue
         nv = _entity_norm_value(item)
         role = item.get("role") or infer_entity_role(str(item.get("label") or ""), str(item.get("source_text") or ""))
-        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled") or bool(item.get("original_label"))
+        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled", "contextual_cue") or bool(item.get("original_label"))
         lbl_norm = re.sub(r"\s+", " ", str(item.get("original_label") or item.get("label") or "").strip().lower())
 
         # If an unlabeled GLiNER/regex item duplicates an explicit labeled field in the same role, merge into it;

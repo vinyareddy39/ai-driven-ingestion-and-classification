@@ -168,6 +168,110 @@ def _extract_unlabeled_pattern_pii(text: str) -> List[Dict[str, Any]]:
     return found
 
 
+_ALIAS_CUE_RE = re.compile(
+    r"\b(?:a\.?k\.?a\.?|also\s+known\s+as|formerly\s+known\s+as|formerly|alias|fka|n[eé]e)\s*[:\-]?\s*"
+    r"([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})",
+    re.IGNORECASE,
+)
+_RELATIONSHIP_CUE_RE = re.compile(
+    r"\b(?:c/o|s/o|d/o|w/o|care\s+of|son\s+of|daughter\s+of|wife\s+of|husband\s+of|"
+    r"guardian|next\s+of\s+kin|emergency\s+contact|beneficiary)\s*[:\-]?\s*"
+    r"([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})",
+    re.IGNORECASE,
+)
+_SIGNATURE_CUE_RE = re.compile(
+    r"\b(?:signed\s+by|authorized\s+signatory|signature\s+of|signatory)\s*[:\-]?\s*"
+    r"([A-Z][A-Za-z.'\-]+(?:\s+[A-Z][A-Za-z.'\-]+){0,3})",
+    re.IGNORECASE,
+)
+_NON_PII_CONTEXT_RE = re.compile(
+    r"\b(?:invoice\s*(?:no|number|date|total)|po\s*number|subtotal|grand\s+total|tax\s+amount|unit\s+price)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_contextual_pii(text: str) -> List[Dict[str, Any]]:
+    """Pass 3: Extract relationship, alias, and signature spans from unstructured paragraphs/footnotes."""
+    found: List[Dict[str, Any]] = []
+    if not text:
+        return found
+
+    def _add_ctx(m: re.Match, label: str, entity_type: str, cat: str, conf: float) -> None:
+        val = re.sub(r"\s+", " ", (m.group(1) or "").strip()).rstrip(".,;:")
+        if len(val) < 2 or _is_non_pii_or_label(val, text):
+            return
+        found.append({
+            "label": label,
+            "original_label": label,
+            "entity_type": entity_type,
+            "value": val,
+            "original_value": val,
+            "personal_category": cat,
+            "confidence": conf,
+            "detection_confidence": conf,
+            "detection_pass": "pass3_contextual",
+            "start": m.start(1),
+            "end": m.end(1),
+            "source": "contextual_cue",
+        })
+
+    for m in _ALIAS_CUE_RE.finditer(text):
+        _add_ctx(m, "Alias / Former Name", "former name or alias", "Identity", 0.86)
+    for m in _RELATIONSHIP_CUE_RE.finditer(text):
+        _add_ctx(m, "Related Contact", "family member or emergency contact", "Relationships", 0.85)
+    for m in _SIGNATURE_CUE_RE.finditer(text):
+        _add_ctx(m, "Signatory", "signature", "Identity", 0.84)
+    return found
+
+
+def _evaluate_contextual_pii(candidate: Dict[str, Any], full_text: str) -> Tuple[bool, float, bool, Optional[str]]:
+    """Independently evaluate whether a candidate is genuinely PII.
+
+    Returns (keep, classification_confidence, needs_review, check_reason).
+    Ambiguous/low-confidence candidates are kept and flagged for human review instead of silently dropped.
+    """
+    val = str(candidate.get("value") or "").strip()
+    lbl = str(candidate.get("original_label") or candidate.get("label") or "").strip()
+    cat = str(candidate.get("personal_category") or "Identity")
+    det_conf = float(candidate.get("detection_confidence") or candidate.get("confidence") or 0.5)
+    start = int(candidate.get("start") or 0)
+    end = int(candidate.get("end") or 0)
+
+    if not val:
+        return False, 0.0, False, None
+
+    # Surrounding context window (±100 chars)
+    ctx_lo = max(0, start - 100)
+    ctx_hi = min(len(full_text), end + 100) if full_text else 0
+    ctx = full_text[ctx_lo:ctx_hi] if full_text and end > start else ""
+
+    # Reject pure numeric tokens on invoice/subtotal/PO lines unless explicitly personal
+    if re.fullmatch(r"[\d,.\-]+", val) and _NON_PII_CONTEXT_RE.search(ctx) and cat not in ("Contact", "IDs"):
+        return False, 0.15, False, None
+
+    has_explicit_personal_lbl = bool(lbl and any(kw in lbl.lower() for kw, _ in _PERSONAL_FIELD_LABEL_MAP))
+    has_strong_format = bool(
+        _UNLABELED_EMAIL_RE.fullmatch(val)
+        or _UNLABELED_PAN_RE.fullmatch(val)
+        or _UNLABELED_SSN_RE.fullmatch(val)
+        or _UNLABELED_IFSC_RE.fullmatch(val)
+        or _UNLABELED_IBAN_RE.fullmatch(val)
+        or _UNLABELED_AADHAAR_RE.fullmatch(val)
+    )
+
+    if has_strong_format or has_explicit_personal_lbl or candidate.get("source") == "contextual_cue":
+        cls_conf = round(max(det_conf, 0.86), 4)
+        return True, cls_conf, False, None
+
+    if det_conf >= 0.48:
+        cls_conf = round(min(0.95, det_conf + 0.08), 4)
+        return True, cls_conf, False, None
+
+    # Borderline/ambiguous context (0.32..0.479): keep and flag for human review rather than silently dropping
+    cls_conf = round(max(0.40, det_conf), 4)
+    return True, cls_conf, True, "Ambiguous context or low GLiNER confidence — verify if personal information"
+
+
 class HybridPIIExtractor:
     def extract_and_enrich(
         self,
@@ -209,6 +313,8 @@ class HybridPIIExtractor:
             if item.get("is_personal"):
                 item.setdefault("original_label", lbl or None)
                 item.setdefault("original_value", val)
+                item.setdefault("detection_confidence", float(item.get("confidence") or 0.90))
+                item.setdefault("classification_confidence", float(item.get("confidence") or 0.90))
                 item["is_sensitive"] = True
                 if not item.get("masked_value"):
                     item["masked_value"] = _fallback_mask(val)
@@ -222,6 +328,7 @@ class HybridPIIExtractor:
                 return True
             return _is_non_pii_or_label(v_clean, effective_text, line_label=line_label)
 
+        # Pass 1 & Pass 2: Multi-pass GLiNER NER
         if gliner is not None and effective_text.strip():
             try:
                 gliner_ents = gliner.predict_entities(effective_text)
@@ -230,8 +337,12 @@ class HybridPIIExtractor:
                     line_lbl = str(ent.get("original_label") or "")
                     if _is_label_or_known_noise(ent.get("value", ""), line_label=line_lbl):
                         continue
+                    keep, cls_conf, needs_rev, rev_reason = _evaluate_contextual_pii(ent, effective_text)
+                    if not keep:
+                        continue
                     page_num = _resolve_page(int(ent.get("start", 0)), page_spans, default_page=1)
                     val_str = ent["value"]
+                    det_conf = float(ent.get("detection_confidence") or ent.get("confidence") or 0.5)
                     combined.append(
                         {
                             "label": ent["label"],
@@ -244,8 +355,13 @@ class HybridPIIExtractor:
                             "is_personal": True,
                             "is_sensitive": True,
                             "personal_category": ent["personal_category"],
-                            "confidence": ent["confidence"],
-                            "gliner_confidence": ent["confidence"],
+                            "confidence": det_conf,
+                            "detection_confidence": det_conf,
+                            "classification_confidence": cls_conf,
+                            "gliner_confidence": det_conf,
+                            "detection_pass": ent.get("detection_pass", "pass2_specific"),
+                            "review": needs_rev,
+                            "check_reason": rev_reason,
                             "start": ent.get("start", 0),
                             "end": ent.get("end", 0),
                             "page": page_num,
@@ -254,6 +370,36 @@ class HybridPIIExtractor:
                     )
             except Exception as exc:
                 logger.warning(f"GLiNER PII step failed cleanly: {exc}", exc_info=True)
+
+        # Pass 3: Contextual relationship, alias, and signature spans + complementary regex validators
+        for ctx_ent in _extract_contextual_pii(effective_text):
+            line_lbl = str(ctx_ent.get("original_label") or "")
+            if _is_label_or_known_noise(ctx_ent.get("value", ""), line_label=line_lbl):
+                continue
+            page_num = _resolve_page(int(ctx_ent.get("start", 0)), page_spans, default_page=1)
+            val_str = ctx_ent["value"]
+            combined.append(
+                {
+                    "label": ctx_ent["label"],
+                    "original_label": ctx_ent.get("original_label"),
+                    "entity_type": ctx_ent.get("entity_type"),
+                    "value": val_str,
+                    "original_value": ctx_ent.get("original_value") or val_str,
+                    "masked_value": _fallback_mask(val_str),
+                    "section": "Contextual PII",
+                    "is_personal": True,
+                    "is_sensitive": True,
+                    "personal_category": ctx_ent["personal_category"],
+                    "confidence": ctx_ent["confidence"],
+                    "detection_confidence": ctx_ent["detection_confidence"],
+                    "classification_confidence": ctx_ent["confidence"],
+                    "detection_pass": "pass3_contextual",
+                    "start": ctx_ent.get("start", 0),
+                    "end": ctx_ent.get("end", 0),
+                    "page": page_num,
+                    "source": ctx_ent["source"],
+                }
+            )
 
         for pat in _extract_unlabeled_pattern_pii(effective_text):
             line_lbl = str(pat.get("original_label") or "")
@@ -274,6 +420,9 @@ class HybridPIIExtractor:
                     "is_sensitive": True,
                     "personal_category": pat["personal_category"],
                     "confidence": pat["confidence"],
+                    "detection_confidence": pat["confidence"],
+                    "classification_confidence": pat["confidence"],
+                    "detection_pass": "pass3_regex",
                     "start": pat.get("start", 0),
                     "end": pat.get("end", 0),
                     "page": page_num,

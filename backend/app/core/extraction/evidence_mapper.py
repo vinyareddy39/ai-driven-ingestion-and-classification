@@ -76,15 +76,22 @@ def build_evidence_record(
         "category": cat,
         "document_id": document_id,
         "page": page,
+        "start": entity.get("start"),
+        "end": entity.get("end"),
         "source_text": source_text,
         "bbox": bbox_coords,
         "ocr_provider": ocr_provider,
         "ocr_confidence": round(float(box_conf), 4),
         "extraction_confidence": round(ext_conf, 4),
+        "detection_confidence": round(float(entity.get("detection_confidence") or ext_conf), 4),
+        "classification_confidence": round(float(entity.get("classification_confidence") or ext_conf), 4),
         "gliner_confidence": round(float(entity["gliner_confidence"]), 4) if entity.get("gliner_confidence") is not None else None,
+        "detection_pass": entity.get("detection_pass"),
         "validation_status": validation["validation_status"],
         "validator": validation["validator"],
         "verification_status": verification_status,
+        "review": bool(entity.get("review", False)),
+        "check_reason": entity.get("check_reason"),
     }
 
 
