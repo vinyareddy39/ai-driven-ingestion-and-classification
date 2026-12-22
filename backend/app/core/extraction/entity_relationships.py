@@ -9,7 +9,7 @@ _ROLE_KEYWORDS = {
     "recipient": ("recipient", "bill to", "ship to", "consignee", "deliver to"),
     "signatory": ("signatory", "signed by", "authorized", "witness"),
     "patient": ("patient", "member", "insured"),
-    "emergency_contact": ("emergency", "guardian", "spouse", "next of kin", "father", "mother"),
+    "emergency_contact": ("emergency", "guardian", "spouse", "next of kin", "father", "mother", "beneficiary"),
     "owner": ("applicant", "account holder", "cardholder", "customer", "employee", "owner", "holder", "name"),
 }
 
@@ -22,17 +22,54 @@ def infer_entity_role(label: str, context_text: str = "") -> str:
     return "owner"
 
 
+def _entity_norm_value(item: Dict[str, Any]) -> str:
+    val = re.sub(r"\s+", " ", str(item.get("value") or "").strip())
+    digits = re.sub(r"\D", "", val)
+    lbl = str(item.get("label") or "").lower()
+    if len(digits) >= 10 and ("+" in val or "-" in val or " " in val or "phone" in lbl or "mobile" in lbl):
+        return f"phone:{digits[-10:]}"
+    return val.lower()
+
+
 def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Deduplicate redundant detections while preserving distinct roles and explicit field labels."""
     by_key: Dict[str, Dict[str, Any]] = {}
+    labeled_vals_by_role: Dict[Tuple[str, str], str] = {}
+
+    # First pass: index explicit document/labeled occurrences per (role, norm_val)
     for item in entities:
         val = re.sub(r"\s+", " ", str(item.get("value") or "").strip())
         if not val:
             continue
-        digits = re.sub(r"\D", "", val)
-        norm_key = f"phone:{digits[-10:]}" if (len(digits) >= 10 and ("+" in val or "-" in val or " " in val or "phone" in str(item.get("label") or "").lower() or "mobile" in str(item.get("label") or "").lower())) else val.lower()
+        nv = _entity_norm_value(item)
+        role = item.get("role") or infer_entity_role(str(item.get("label") or ""), str(item.get("source_text") or ""))
+        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled") or bool(item.get("original_label"))
+        if is_doc_origin:
+            lbl_norm = re.sub(r"\s+", " ", str(item.get("original_label") or item.get("label") or "").strip().lower())
+            labeled_vals_by_role.setdefault((role, nv), lbl_norm)
+
+    for item in entities:
+        val = re.sub(r"\s+", " ", str(item.get("value") or "").strip())
+        if not val:
+            continue
+        nv = _entity_norm_value(item)
+        role = item.get("role") or infer_entity_role(str(item.get("label") or ""), str(item.get("source_text") or ""))
+        is_doc_origin = item.get("source") not in ("gliner", "pattern_unlabeled") or bool(item.get("original_label"))
+        lbl_norm = re.sub(r"\s+", " ", str(item.get("original_label") or item.get("label") or "").strip().lower())
+
+        # If an unlabeled GLiNER/regex item duplicates an explicit labeled field in the same role, merge into it;
+        # otherwise key by (role, explicit_label_or_empty, nv) so distinct field labels (e.g. Present vs Permanent Address) survive.
+        if not is_doc_origin and (role, nv) in labeled_vals_by_role:
+            norm_key = f"{role}|{labeled_vals_by_role[(role, nv)]}|{nv}"
+        elif is_doc_origin:
+            norm_key = f"{role}|{lbl_norm}|{nv}"
+        else:
+            norm_key = f"{role}||{nv}"
+
         existing = by_key.get(norm_key)
         if not existing:
             copy_item = dict(item)
+            copy_item["role"] = role
             copy_item["pages"] = sorted({int(item.get("page") or 1)})
             by_key[norm_key] = copy_item
         else:
@@ -45,25 +82,51 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             if prefer_new:
                 merged_pages = existing["pages"]
                 by_key[norm_key] = dict(item)
+                by_key[norm_key]["role"] = role
                 by_key[norm_key]["pages"] = merged_pages
     return list(by_key.values())
 
 
 def group_entities_by_person_and_role(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Associate entities with their corresponding individuals, supporting multiple people per document."""
     deduped = deduplicate_entities(entities)
-    persons_by_role: Dict[str, str] = {}
-    for ent in deduped:
+    person_anchors: List[Tuple[int, int, str, str]] = []  # (page, start_or_idx, role, name)
+    for idx, ent in enumerate(deduped):
         lbl = str(ent.get("label") or "").lower()
         cat = str(ent.get("personal_category") or ent.get("category") or "")
+        etype = str(ent.get("entity_type") or "").lower()
         role = ent.get("role") or infer_entity_role(lbl, str(ent.get("source_text") or ""))
         ent["role"] = role
-        if cat == "Identity" and any(k in lbl for k in ("name", "person", "applicant", "patient", "holder", "recipient")):
-            persons_by_role.setdefault(role, str(ent.get("value") or ""))
+        is_person_name = (
+            cat == "Identity"
+            and (
+                any(k in lbl for k in ("name", "person", "applicant", "patient", "holder", "recipient", "employee", "guardian", "spouse"))
+                or any(k in etype for k in ("person name", "full name", "emergency contact", "spouse", "guardian"))
+            )
+        )
+        if is_person_name:
+            pos = int(ent.get("start") or idx * 100)
+            pg = int(ent.get("page") or 1)
+            person_anchors.append((pg, pos, role, str(ent.get("value") or "").strip()))
 
     groups: Dict[str, Dict[str, Any]] = {}
-    for ent in deduped:
+    for idx, ent in enumerate(deduped):
         role = ent.get("role") or "owner"
-        person_name = persons_by_role.get(role) or persons_by_role.get("owner") or role.replace("_", " ").title()
+        pg = int(ent.get("page") or 1)
+        pos = int(ent.get("start") or idx * 100)
+
+        # Find nearest preceding/same-page anchor matching role, else nearest preceding anchor
+        role_matches = [a for a in person_anchors if a[2] == role and (a[0] < pg or (a[0] == pg and a[1] <= pos))]
+        if not role_matches:
+            role_matches = [a for a in person_anchors if a[2] == role]
+        if not role_matches:
+            role_matches = [a for a in person_anchors if a[0] < pg or (a[0] == pg and a[1] <= pos)]
+        if not role_matches and person_anchors:
+            role_matches = [person_anchors[0]]
+
+        person_name = role_matches[-1][3] if role_matches else role.replace("_", " ").title()
+        ent["associated_person"] = person_name
+        ent["person_group"] = person_name
         g_key = f"{role}:{person_name.lower()}"
         if g_key not in groups:
             groups[g_key] = {"role": role, "person": person_name, "entities": []}

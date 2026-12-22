@@ -1169,15 +1169,19 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
         try:
             from app.core.extraction.pii_extractor import get_pii_extractor
 
+            _raw_pages_for_pii = pipe_res.get("raw_text_by_page") or {}
             _full_text_for_pii = pipe_res.get("full_text") or "\n".join(
-                str(v) for _, v in sorted((pipe_res.get("raw_text_by_page") or {}).items())
+                str(v) for _, v in sorted(_raw_pages_for_pii.items())
             )
+            _ocr_conf = float((pipe_res.get("ocr_result") and getattr(pipe_res.get("ocr_result"), "confidence", 0.0)) or pipe_res.get("ocr_confidence") or 0.0)
             _hybrid = get_pii_extractor().extract_and_enrich(
                 existing_fields=extracted_fields,
                 full_text=_full_text_for_pii,
                 ocr_result=pipe_res.get("ocr_result"),
                 document_id=str(f.id),
                 ocr_provider=str(pipe_res.get("ocr_provider") or f.provider_name or "tesseract"),
+                ocr_confidence=_ocr_conf,
+                pages_text=_raw_pages_for_pii or None,
             )
             if _hybrid.get("fields"):
                 extracted_fields = _hybrid["fields"]
@@ -1276,7 +1280,9 @@ def process_file_background(file_id: str, db_url: Optional[str] = None, force_fr
                 "masked_value": _clean_pg_text(d.get("masked_value")),
                 "is_personal": bool(d.get("is_personal", False)),
                 "personal_category": d.get("personal_category"),
-                "person_group": d.get("person_group"),
+                "entity_type": d.get("entity_type"),
+                "associated_person": d.get("associated_person") or d.get("person_group"),
+                "person_group": d.get("person_group") or d.get("associated_person"),
                 "added_by_app": bool(d.get("added_by_app", False)),
                 "review": bool(d.get("review", False)),
                 "check_reason": _clean_pg_text(d.get("check_reason")) or (
@@ -3152,7 +3158,13 @@ def get_batch_personal_details(
                 if pages_text:
                     from app.core.extraction.pii_extractor import get_pii_extractor
                     _fb_text = "\n".join(str(v) for _, v in sorted(pages_text.items()))
-                    ai_items = get_pii_extractor().extract_and_enrich([], _fb_text, None, str(f.id)).get("personal_fields", [])
+                    ai_items = get_pii_extractor().extract_and_enrich(
+                        [],
+                        _fb_text,
+                        None,
+                        str(f.id),
+                        pages_text=pages_text,
+                    ).get("personal_fields", [])
 
             if f.stage in ("Done", "Failed"):
                 timings_dict["personal_details_cache_v3"] = ai_items

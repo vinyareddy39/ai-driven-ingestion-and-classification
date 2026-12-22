@@ -69,6 +69,10 @@ def build_evidence_record(
 
     return {
         "value": val,
+        "original_value": str(entity.get("original_value") or val),
+        "original_label": entity.get("original_label"),
+        "entity_type": entity.get("entity_type"),
+        "associated_person": entity.get("associated_person") or entity.get("person_group"),
         "category": cat,
         "document_id": document_id,
         "page": page,
@@ -77,6 +81,7 @@ def build_evidence_record(
         "ocr_provider": ocr_provider,
         "ocr_confidence": round(float(box_conf), 4),
         "extraction_confidence": round(ext_conf, 4),
+        "gliner_confidence": round(float(entity["gliner_confidence"]), 4) if entity.get("gliner_confidence") is not None else None,
         "validation_status": validation["validation_status"],
         "validator": validation["validator"],
         "verification_status": verification_status,

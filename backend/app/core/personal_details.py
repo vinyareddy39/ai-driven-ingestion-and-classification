@@ -1401,6 +1401,7 @@ def extract_personal_details_for_file(
                 full_text=full_text,
                 ocr_result=None,
                 document_id="",
+                pages_text=pages_text or None,
             )
             for p_item in hybrid_res.get("personal_fields", []) or []:
                 lbl = str(p_item.get("label") or "").strip()

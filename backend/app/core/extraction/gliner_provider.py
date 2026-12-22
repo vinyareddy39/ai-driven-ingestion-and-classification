@@ -1,10 +1,11 @@
-"""English-focused GLiNER PII NER provider (urchade/gliner_small-v2.1)."""
+"""English-focused universal GLiNER PII NER provider (urchade/gliner_small-v2.1)."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 import hashlib
 import logging
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,40 +18,121 @@ from app.core.settings import get_app_settings
 
 logger = logging.getLogger("core.extraction.gliner")
 
+# Focused semantic label groups so each GLiNER pass fits cleanly inside DeBERTa's token window.
+GLINER_ENTITY_GROUPS: Tuple[Dict[str, str], ...] = (
+    {
+        "person name": "Identity",
+        "full name": "Identity",
+        "date of birth": "Identity",
+        "age": "Identity",
+        "gender": "Identity",
+        "nationality": "Identity",
+        "occupation or job title": "Identity",
+        "marital status": "Identity",
+        "emergency contact": "Relationships",
+        "spouse or partner": "Relationships",
+        "parent or guardian": "Relationships",
+        "next of kin": "Relationships",
+        "beneficiary": "Relationships",
+        "medical condition or diagnosis": "Health",
+        "medication": "Health",
+        "blood group": "Health",
+    },
+    {
+        "phone number": "Contact",
+        "email address": "Contact",
+        "fax number": "Contact",
+        "home or street address": "Address",
+        "residential address": "Address",
+        "postal or zip code": "Address",
+        "place of birth": "Address",
+        "website or social profile": "Contact",
+        "username": "Credentials",
+        "password": "Credentials",
+        "ip address": "Credentials",
+        "vehicle registration": "IDs",
+        "signature": "Identity",
+    },
+    {
+        "passport number": "IDs",
+        "national id number": "IDs",
+        "social security number": "IDs",
+        "aadhaar number": "IDs",
+        "pan card number": "IDs",
+        "driver license number": "IDs",
+        "voter id": "IDs",
+        "taxpayer id": "IDs",
+        "employee id": "IDs",
+        "student id": "IDs",
+        "patient or medical record id": "Health",
+        "professional license number": "IDs",
+        "bank account number": "Financial",
+        "iban": "Financial",
+        "ifsc or swift code": "Financial",
+        "credit or debit card number": "Financial",
+        "upi id": "Financial",
+        "salary or compensation": "Financial",
+        "insurance policy number": "Health",
+    },
+)
+
 GLINER_LABEL_TO_CATEGORY: Dict[str, str] = {
+    lbl: cat
+    for grp in GLINER_ENTITY_GROUPS
+    for lbl, cat in grp.items()
+}
+# Backwards-compatible aliases
+GLINER_LABEL_TO_CATEGORY.update({
     "person": "Identity",
-    "full name": "Identity",
-    "date of birth": "Identity",
-    "gender": "Identity",
-    "passport number": "IDs",
-    "national id": "IDs",
-    "social security number": "IDs",
-    "aadhaar number": "IDs",
-    "pan number": "IDs",
-    "driver license": "IDs",
-    "employee id": "IDs",
-    "student id": "IDs",
-    "tax id": "IDs",
-    "phone number": "Contact",
     "email": "Contact",
     "address": "Address",
     "street address": "Address",
     "postal code": "Address",
+    "national id": "IDs",
+    "pan number": "IDs",
+    "driver license": "IDs",
+    "tax id": "IDs",
     "bank account": "Financial",
-    "iban": "Financial",
     "credit card": "Financial",
     "ifsc code": "Financial",
     "salary": "Financial",
     "medical condition": "Health",
-    "medication": "Health",
     "patient id": "Health",
     "insurance policy": "Health",
-    "emergency contact": "Relationships",
     "spouse": "Relationships",
     "guardian": "Relationships",
-    "username": "Credentials",
-    "password": "Credentials",
-}
+})
+
+
+def register_pii_labels(labels_map: Dict[str, str]) -> None:
+    """Register additional custom PII entity descriptions at runtime."""
+    for lbl, cat in (labels_map or {}).items():
+        clean = re.sub(r"\s+", " ", str(lbl or "").strip().lower())
+        if clean:
+            GLINER_LABEL_TO_CATEGORY[clean] = str(cat or "Identity").strip() or "Identity"
+
+
+def _load_extra_labels_from_env() -> List[str]:
+    raw = os.getenv("GLINER_EXTRA_LABELS", "").strip()
+    extras: List[str] = []
+    if not raw:
+        return extras
+    for item in raw.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        if ":" in part:
+            lbl, cat = part.split(":", 1)
+            lbl_c = lbl.strip().lower()
+            if lbl_c:
+                GLINER_LABEL_TO_CATEGORY[lbl_c] = cat.strip() or "Identity"
+                extras.append(lbl_c)
+        else:
+            lbl_c = part.lower()
+            GLINER_LABEL_TO_CATEGORY.setdefault(lbl_c, "Identity")
+            extras.append(lbl_c)
+    return extras
+
 
 DEFAULT_PII_LABELS = list(GLINER_LABEL_TO_CATEGORY.keys())
 
@@ -65,21 +147,54 @@ _GENERIC_FIELD_LABELS = {
     "pan", "pan number", "aadhaar", "aadhaar number", "ifsc", "ifsc code",
     "bank account", "account number", "salary", "amount", "total", "signature",
 }
+_NON_PERSONAL_LINE_LABELS = {
+    "department", "dept", "joining date", "date of joining", "issue date", "expiry date",
+    "invoice date", "due date", "date", "title", "heading", "section", "document type",
+    "company", "vendor", "store", "branch", "purpose", "status", "amount", "total",
+    "subtotal", "tax", "balance", "qty", "quantity", "price", "invoice no", "invoice number",
+    "po number", "order number",
+}
+_PERSONAL_DATE_LABELS = ("birth", "dob", "born")
+_PERSONAL_MONEY_LABELS = ("salary", "compensation", "ctc", "income", "wage", "pension", "stipend")
 _DATE_OR_MONEY_RE = re.compile(
     r"^(?:\d{1,2}[-/][A-Za-z]{3,9}[-/]\d{2,4}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}[-/]\d{1,2}[-/]\d{1,2}|[$₹€£]\s*[\d,]+(?:\.\d+)?)$",
     re.IGNORECASE,
 )
 
 
-def _is_non_pii_or_label(val: str, full_text: str = "") -> bool:
-    """Reject form field labels, dates, currency amounts, and label tokens preceding a colon."""
+def _extract_preceding_line_label(full_text: str, start: int) -> str:
+    """Return the field label preceding `start` on the same line (e.g. 'Label: Value'), if any."""
+    if not full_text or start <= 0:
+        return ""
+    line_start = full_text.rfind("\n", 0, start) + 1
+    prefix = full_text[line_start:start]
+    if ":" not in prefix:
+        return ""
+    raw_lbl = prefix.split(":", 1)[0].strip()
+    raw_lbl = re.sub(r"^[\s•\-\*\d\.]+", "", raw_lbl).strip()
+    if 1 <= len(raw_lbl.split()) <= 6 and len(raw_lbl) <= 60:
+        return raw_lbl
+    return ""
+
+
+def _is_non_pii_or_label(val: str, full_text: str = "", line_label: str = "") -> bool:
+    """Reject form field labels, non-personal dates/currency amounts, and label tokens preceding a colon."""
     cleaned = re.sub(r"\s+", " ", (val or "").strip()).rstrip(":").strip()
     if len(cleaned) < 2:
         return True
     low = cleaned.lower()
     if low in _GENERIC_FIELD_LABELS:
         return True
+    lbl_low = re.sub(r"\s+", " ", (line_label or "").strip()).rstrip(":").strip().lower()
+    if lbl_low and lbl_low in _NON_PERSONAL_LINE_LABELS:
+        return True
     if _DATE_OR_MONEY_RE.match(cleaned):
+        # Dates/money are PII only when their surrounding field label marks them as personal (e.g. DOB, Salary).
+        if lbl_low and (
+            any(k in lbl_low for k in _PERSONAL_DATE_LABELS)
+            or any(k in lbl_low for k in _PERSONAL_MONEY_LABELS)
+        ):
+            return False
         return True
     if full_text and re.search(rf"(?im)(?:^|\n)\s*{re.escape(cleaned)}\s*:", full_text):
         return True
@@ -147,15 +262,24 @@ class GLiNERProvider(HuggingFaceProviderBase):
         settings = get_app_settings()
         if not settings.HF_GLINER_ENABLED or not (text or "").strip():
             return []
-        cache_key = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+
+        extra_labels = _load_extra_labels_from_env()
+        if labels:
+            label_batches = [labels[i : i + 18] for i in range(0, len(labels), 18)]
+        else:
+            label_batches = [list(grp.keys()) for grp in GLINER_ENTITY_GROUPS]
+            if extra_labels:
+                label_batches.append(extra_labels[:18])
+
+        labels_sig = "|".join(",".join(b) for b in label_batches)
+        cache_key = hashlib.sha256(f"{labels_sig}\n{text}".encode("utf-8", errors="ignore")).hexdigest()
         cached = self._text_cache.get(cache_key)
         if cached is not None:
             return [dict(item) for item in cached]
         if not self._ensure_loaded():
             return []
 
-        target_labels = labels or DEFAULT_PII_LABELS
-        chunk_size = 1100
+        chunk_size = 900
         overlap = 150
         chunks: List[Tuple[int, str]] = []
         idx = 0
@@ -172,7 +296,7 @@ class GLiNERProvider(HuggingFaceProviderBase):
         try:
             import torch
 
-            # Deduplicate identical chunks (e.g. repeating boilerplate across large PDFs) before GPU inference
+            # Deduplicate identical chunks (e.g. repeating boilerplate across large PDFs) before inference
             unique_texts: List[str] = []
             text_to_uidx: Dict[str, int] = {}
             chunk_uidxs: List[int] = []
@@ -184,32 +308,41 @@ class GLiNERProvider(HuggingFaceProviderBase):
                     unique_texts.append(ctxt)
                 chunk_uidxs.append(uid)
 
+            merged_chunk_preds: List[List[Dict[str, Any]]] = [[] for _ in chunks]
             with torch.inference_mode():
-                if hasattr(self._model, "inference") and len(unique_texts) > 1:
-                    uniq_preds = self._model.inference(unique_texts, target_labels, threshold=threshold, batch_size=16)
-                else:
-                    uniq_preds = [self._model.predict_entities(ut, target_labels, threshold=threshold) for ut in unique_texts]
-            batch_preds = [uniq_preds[uid] for uid in chunk_uidxs]
+                for batch_labels in label_batches:
+                    if hasattr(self._model, "inference") and len(unique_texts) > 1:
+                        uniq_preds = self._model.inference(unique_texts, batch_labels, threshold=threshold, batch_size=16)
+                    else:
+                        uniq_preds = [self._model.predict_entities(ut, batch_labels, threshold=threshold) for ut in unique_texts]
+                    for c_i, uid in enumerate(chunk_uidxs):
+                        merged_chunk_preds[c_i].extend(uniq_preds[uid] or [])
         except Exception as exc:
             logger.warning(f"GLiNER inference failed cleanly: {exc}")
             return []
 
-        for (offset, _), preds in zip(chunks, batch_preds or []):
-            for ent in preds or []:
+        for (offset, _), preds in zip(chunks, merged_chunk_preds):
+            for ent in preds:
                 val = str(ent.get("text") or "").strip()
                 lbl = str(ent.get("label") or "").strip().lower()
-                if not val or not lbl or _is_non_pii_or_label(val, text):
+                if not val or not lbl:
                     continue
                 g_start = offset + int(ent.get("start", 0))
                 g_end = offset + int(ent.get("end", 0))
+                line_label = _extract_preceding_line_label(text, g_start)
+                if _is_non_pii_or_label(val, text, line_label=line_label):
+                    continue
                 span_key = (lbl, val.lower(), g_start // 20)
                 if span_key in seen_spans:
                     continue
                 seen_spans.add(span_key)
                 results.append(
                     {
-                        "label": lbl.title(),
+                        "label": line_label or lbl.title(),
+                        "original_label": line_label or None,
+                        "entity_type": lbl,
                         "value": val,
+                        "original_value": val,
                         "personal_category": GLINER_LABEL_TO_CATEGORY.get(lbl, "Identity"),
                         "confidence": round(float(ent.get("score", 0.5)), 4),
                         "start": g_start,
@@ -222,5 +355,5 @@ class GLiNERProvider(HuggingFaceProviderBase):
         if len(self._text_cache) > 512:
             self._text_cache.popitem(last=False)
 
-        logger.info(f"GLiNER inference executed: model={self.model_id} chunks={len(chunks)} entities={len(results)}")
+        logger.info(f"GLiNER inference executed: model={self.model_id} chunks={len(chunks)} batches={len(label_batches)} entities={len(results)}")
         return results
