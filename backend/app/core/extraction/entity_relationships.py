@@ -115,8 +115,23 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]], full_text:
         etype = str(ent.get("entity_type") or "").lower()
         role = ent.get("role") or infer_entity_role(lbl, str(ent.get("source_text") or ""))
         ent["role"] = role
+        val_str = str(ent.get("value") or "").strip()
+        pos = int(ent.get("start") or 0)
+        if pos == 0 and full_text and val_str:
+            m_pos = full_text.find(val_str)
+            if m_pos >= 0:
+                pos = m_pos
+        is_handle_or_email_prefix = (
+            "@" in val_str
+            or "username" in lbl
+            or "username" in etype
+            or "email" in lbl
+            or (bool(full_text) and pos >= 0 and pos + len(val_str) < len(full_text) and full_text[pos + len(val_str)] == "@")
+            or ("." in val_str and " " not in val_str and val_str.islower())
+        )
         is_person_name = (
             cat == "Identity"
+            and not is_handle_or_email_prefix
             and not any(k in lbl for k in ("code", "id", "number", "birth", "dob", "gender", "nationality", "occupation", "designation", "role"))
             and (
                 any(k in lbl for k in ("name", "person", "applicant", "patient", "holder", "recipient", "employee", "customer", "visitor", "guardian", "spouse", "signatory", "emergency contact", "doctor", "technician", "manager", "representative", "witness"))
@@ -124,14 +139,9 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]], full_text:
             )
         )
         if is_person_name:
-            pos = int(ent.get("start") or 0)
-            if pos == 0 and full_text and ent.get("value"):
-                m_pos = full_text.find(str(ent.get("value")))
-                if m_pos >= 0:
-                    pos = m_pos
             blk = _block_index_for_offset(pos, full_text) if full_text else 0
             pg = int(ent.get("page") or 1)
-            person_anchors.append((pg, blk, pos or idx * 100, role, str(ent.get("value") or "").strip()))
+            person_anchors.append((pg, blk, pos or idx * 100, role, val_str))
 
     owner_anchors = [a for a in person_anchors if a[3] == "owner"]
     groups: Dict[str, Dict[str, Any]] = {}
