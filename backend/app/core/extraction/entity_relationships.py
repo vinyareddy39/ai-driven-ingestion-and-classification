@@ -88,7 +88,10 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
 
 def group_entities_by_person_and_role(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Associate entities with their corresponding individuals, supporting multiple people per document."""
+    """Associate entities with their corresponding individuals without inventing links.
+
+    Unassignable entities in multi-person or ambiguous documents are placed in 'Unassigned PII'.
+    """
     deduped = deduplicate_entities(entities)
     person_anchors: List[Tuple[int, int, str, str]] = []  # (page, start_or_idx, role, name)
     for idx, ent in enumerate(deduped):
@@ -99,9 +102,10 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]]) -> List[Di
         ent["role"] = role
         is_person_name = (
             cat == "Identity"
+            and not any(k in lbl for k in ("code", "id", "number", "birth", "dob", "gender", "nationality", "occupation"))
             and (
-                any(k in lbl for k in ("name", "person", "applicant", "patient", "holder", "recipient", "employee", "guardian", "spouse"))
-                or any(k in etype for k in ("person name", "full name", "emergency contact", "spouse", "guardian"))
+                any(k in lbl for k in ("name", "person", "applicant", "patient", "holder", "recipient", "employee", "guardian", "spouse", "signatory"))
+                or any(k in etype for k in ("person name", "full name", "emergency contact", "spouse", "guardian", "signature"))
             )
         )
         if is_person_name:
@@ -109,27 +113,40 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]]) -> List[Di
             pg = int(ent.get("page") or 1)
             person_anchors.append((pg, pos, role, str(ent.get("value") or "").strip()))
 
+    owner_anchors = [a for a in person_anchors if a[2] == "owner"]
     groups: Dict[str, Dict[str, Any]] = {}
     for idx, ent in enumerate(deduped):
         role = ent.get("role") or "owner"
         pg = int(ent.get("page") or 1)
         pos = int(ent.get("start") or idx * 100)
 
-        # Find nearest preceding/same-page anchor matching role, else nearest preceding anchor
-        role_matches = [a for a in person_anchors if a[2] == role and (a[0] < pg or (a[0] == pg and a[1] <= pos))]
-        if not role_matches:
-            role_matches = [a for a in person_anchors if a[2] == role]
-        if not role_matches:
-            role_matches = [a for a in person_anchors if a[0] < pg or (a[0] == pg and a[1] <= pos)]
-        if not role_matches and person_anchors:
-            role_matches = [person_anchors[0]]
+        # Match same-role anchor on same page (preceding) or single-anchor role
+        same_role_anchors = [a for a in person_anchors if a[2] == role]
+        same_page_preceding = [a for a in same_role_anchors if a[0] == pg and a[1] <= pos]
 
-        person_name = role_matches[-1][3] if role_matches else role.replace("_", " ").title()
-        ent["associated_person"] = person_name
-        ent["person_group"] = person_name
-        g_key = f"{role}:{person_name.lower()}"
+        matched_name: Optional[str] = None
+        if same_page_preceding:
+            matched_name = same_page_preceding[-1][3]
+        elif len(same_role_anchors) == 1:
+            matched_name = same_role_anchors[0][3]
+        elif role == "owner" and len(owner_anchors) == 1 and len(person_anchors) <= 2:
+            matched_name = owner_anchors[0][3]
+
+        if matched_name:
+            ent["associated_person"] = matched_name
+            ent["person_group"] = matched_name
+            g_key = f"{role}:{matched_name.lower()}"
+            grp_role = role
+            grp_person = matched_name
+        else:
+            ent["associated_person"] = None
+            ent["person_group"] = "Unassigned PII"
+            g_key = "unassigned:unassigned pii"
+            grp_role = "unassigned"
+            grp_person = "Unassigned PII"
+
         if g_key not in groups:
-            groups[g_key] = {"role": role, "person": person_name, "entities": []}
+            groups[g_key] = {"role": grp_role, "person": grp_person, "entities": []}
         groups[g_key]["entities"].append(ent)
     return list(groups.values())
 

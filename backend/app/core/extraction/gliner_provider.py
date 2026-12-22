@@ -349,10 +349,21 @@ class GLiNERProvider(HuggingFaceProviderBase):
         idx = 0
         text_len = len(text)
         while idx < text_len:
-            chunks.append((idx, text[idx : idx + chunk_size]))
-            if idx + chunk_size >= text_len:
+            end_idx = min(text_len, idx + chunk_size)
+            # Snap chunk end to a whitespace/newline boundary so tokens are never sliced in half
+            if end_idx < text_len:
+                ws_idx = max(text.rfind("\n", idx + chunk_size // 2, end_idx), text.rfind(" ", idx + chunk_size // 2, end_idx))
+                if ws_idx > idx + 100:
+                    end_idx = ws_idx + 1
+            chunks.append((idx, text[idx:end_idx]))
+            if end_idx >= text_len:
                 break
-            idx += max(1, chunk_size - overlap)
+            next_idx = max(idx + 1, end_idx - overlap)
+            if next_idx > 0 and next_idx < text_len and not text[next_idx - 1].isspace():
+                ws_back = max(text.rfind("\n", idx, next_idx), text.rfind(" ", idx, next_idx))
+                if ws_back >= idx:
+                    next_idx = ws_back + 1
+            idx = next_idx
 
         raw_candidates: List[Dict[str, Any]] = []
         seen_exact = set()

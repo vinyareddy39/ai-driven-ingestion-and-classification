@@ -18,6 +18,10 @@ from app.core.extraction.gliner_provider import (
 logger = logging.getLogger("core.extraction.pii")
 
 _UNLABELED_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
+_UNLABELED_UPI_RE = re.compile(
+    r"\b[A-Za-z0-9._\-]{2,}@(?:ok(?:icici|hdfcbank|axis|sbi)|ybl|ibl|axl|paytm|upi|icici|sbi|hdfcbank|apl|fbl|jupiteraxis|sliceaxis|kotak|indus|federal|barodampay|cnrb|pnb|unionbank|mahb|boi|indianbank)\b",
+    re.IGNORECASE,
+)
 _UNLABELED_PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{4}|\b\d{5}[\s\-]?\d{5}\b)")
 _UNLABELED_AADHAAR_RE = re.compile(r"\b[2-9]\d{3}[\s\-]?\d{4}[\s\-]?\d{4}\b")
 _UNLABELED_PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
@@ -32,12 +36,18 @@ _NON_PERSONAL_FIELD_LABELS = re.compile(
     re.IGNORECASE,
 )
 _PERSONAL_FIELD_LABEL_MAP = (
+    ("upi", "Financial"),
+    ("vpa", "Financial"),
     ("emergency contact phone", "Contact"),
     ("emergency contact name", "Identity"),
     ("emergency contact", "Relationships"),
     ("employee name", "Identity"),
     ("full name", "Identity"),
+    ("also known as", "Identity"),
+    ("alias", "Identity"),
     ("name", "Identity"),
+    ("contractor code", "IDs"),
+    ("tax identifier", "IDs"),
     ("employee id", "IDs"),
     ("aadhaar", "IDs"),
     ("pan", "IDs"),
@@ -149,8 +159,16 @@ def _extract_unlabeled_pattern_pii(text: str) -> List[Dict[str, Any]]:
             "source": "pattern_unlabeled",
         })
 
+    for m in _UNLABELED_UPI_RE.finditer(text):
+        _add_match(m, "UPI ID", "upi id", "Financial", 0.92)
     for m in _UNLABELED_EMAIL_RE.finditer(text):
-        _add_match(m, "Email", "email address", "Contact", 0.92)
+        if _UNLABELED_UPI_RE.fullmatch(m.group(0)):
+            continue
+        line_lbl = _extract_preceding_line_label(text, m.start())
+        if any(k in line_lbl.lower() for k in ("upi", "vpa", "virtual payment")):
+            _add_match(m, "UPI ID", "upi id", "Financial", 0.92)
+        else:
+            _add_match(m, "Email", "email address", "Contact", 0.92)
     for m in _UNLABELED_PAN_RE.finditer(text):
         _add_match(m, "PAN Number", "pan card number", "IDs", 0.90)
     for m in _UNLABELED_SSN_RE.finditer(text):

@@ -627,10 +627,16 @@ def _normalize_category(raw_cat: Any, label: str, is_personal: bool) -> Optional
         return None
     lbl = label.lower()
 
-    # Relationships first for emergency contacts / next of kin / references
-    if any(k in lbl for k in ("emergency contact name", "next of kin", "reference", "spouse", "parent", "father", "mother")) and not any(
-        k in lbl for k in ("phone", "mobile", "email")
-    ):
+    # Financial UPI handles must never be downgraded to Contact/Email
+    if any(k in lbl for k in ("upi", "vpa", "virtual payment")):
+        return "Financial"
+
+    # Relationships for emergency contacts / next of kin / family (never ID/document references)
+    is_id_ref = any(k in lbl for k in ("document", "id ", "passport", "pan", "aadhaar", "tax", "contractor", "employee", "member", "student", "patient", "license", "code"))
+    if (
+        any(k in lbl for k in ("emergency contact name", "next of kin", "spouse", "parent", "father", "mother", "personal reference", "character reference"))
+        or ("reference" in lbl and not is_id_ref)
+    ) and not any(k in lbl for k in ("phone", "mobile", "email")):
         return "Relationships"
 
     # Enforce consistent grouping across all documents by field meaning
@@ -638,18 +644,18 @@ def _normalize_category(raw_cat: Any, label: str, is_personal: bool) -> Optional
         return "Contact"
 
     # A person's name is ALWAYS Identity, even in financial/banking contexts (e.g. "Account Holder")
-    if any(k in lbl for k in ("holder", "signatory", "witness", "name", "applicant", "patient", "landlord", "tenant", "member", "sender", "recipient")) and not any(
-        k in lbl for k in ("number", "id", "account", "iban", "card", "policy", "username")
+    if any(k in lbl for k in ("holder", "signatory", "witness", "name", "applicant", "patient", "landlord", "tenant", "member", "sender", "recipient", "alias", "also known as")) and not any(
+        k in lbl for k in ("number", "id", "account", "iban", "card", "policy", "username", "code")
     ):
         return "Identity"
     if "account holder" in lbl or "cardholder" in lbl:
         return "Identity"
 
-    if any(k in lbl for k in ("bank", "iban", "account", "card", "upi", "salary", "income")):
+    if any(k in lbl for k in ("bank", "iban", "account", "card", "upi", "salary", "income", "ifsc", "swift")):
         return "Financial"
     if "address" in lbl:
         return "Address"
-    if any(k in lbl for k in ("ssn", "social security", "aadhaar", "pan", "passport", "licence", "license", "national id", "voter", "tax id", "visa", "permit", "employee id", "student id", "patient id", "member id", "policy")):
+    if any(k in lbl for k in ("ssn", "social security", "aadhaar", "pan", "passport", "licence", "license", "national id", "voter", "tax id", "tax identifier", "contractor code", "visa", "permit", "employee id", "student id", "patient id", "member id", "policy", "id reference", "document reference")):
         return "IDs"
     if any(k in lbl for k in ("diagnosis", "condition", "prescription", "medication", "allergy", "allergies", "insurance", "blood", "religion", "caste", "ethnicity", "biometric")):
         return "Health"
