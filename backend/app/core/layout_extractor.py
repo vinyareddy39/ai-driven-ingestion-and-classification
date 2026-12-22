@@ -164,7 +164,13 @@ def _run_page_ocr_with_fallback(
     try:
         from app.core.ocr.ocr_router import get_ocr_router
 
-        routed = get_ocr_router().enhance_if_needed(ocr_res, {page_num: prep_img})
+        detected_kind = classify_visual_page_kind(prep_img, getattr(ocr_res, "full_text", "") or "", quality)
+        is_handwritten = detected_kind in ("handwriting", "printed_plus_handwriting")
+        routed = get_ocr_router().enhance_if_needed(
+            ocr_res,
+            {page_num: prep_img},
+            is_handwritten_hint=is_handwritten,
+        )
         ocr_res = routed["selected"]
         ocr_provider_used = routed["ocr_provider"]
         fallback_used = escalated or bool(routed["fallback_triggered"])

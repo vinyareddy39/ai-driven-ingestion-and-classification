@@ -37,7 +37,7 @@ class IntelligentOCRRouter:
             }
         }
 
-        if not primary_quality["needs_fallback"] or not settings.OCR_FALLBACK_ENABLED or not page_images:
+        if (not primary_quality["needs_fallback"] and not is_handwritten_hint) or not settings.OCR_FALLBACK_ENABLED or not page_images:
             return {
                 "selected": primary_result,
                 "ocr_provider": primary_result.engine_name,
@@ -49,7 +49,7 @@ class IntelligentOCRRouter:
 
         candidates: List[OCRResult] = [primary_result]
 
-        if settings.HF_OCR_ENABLED and settings.HF_TROCR_ENABLED:
+        if settings.HF_OCR_ENABLED and (settings.HF_TROCR_ENABLED or is_handwritten_hint):
             model_id = "unknown"
             try:
                 from app.core.ocr.trocr_provider import TrOCRProvider
