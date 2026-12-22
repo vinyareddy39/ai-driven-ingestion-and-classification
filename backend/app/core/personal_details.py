@@ -1372,14 +1372,53 @@ def extract_personal_details_for_file(
     pages_text: Dict[int, str],
     stored_path: str = "",
 ) -> List[Dict[str, Any]]:
-    """Filtered view of single-pass extracted fields (or runs single-pass if fields not yet extracted)."""
-    if fields:
-        # Filter already-extracted fields marked is_personal
-        personal = [f for f in fields if f.get("is_personal")]
-        if personal:
-            return personal
-    res = extract_all_fields_single_pass(pages_text, stored_path)
-    return [f for f in res["fields"] if f.get("is_personal")]
+    """Extract personal details using existing fields, GLiNER + regex hybrid PII detector, and optional AI."""
+    items: List[Dict[str, Any]] = []
+    seen_keys = set()
+
+    def _add_item(item: Dict[str, Any]) -> None:
+        lbl = str(item.get("label") or item.get("type") or "").strip()
+        val = str(item.get("value") or "").strip()
+        if not lbl or not val:
+            return
+        k = (lbl.lower(), val.lower())
+        if k in seen_keys:
+            return
+        seen_keys.add(k)
+        items.append(item)
+
+    for f in fields or []:
+        if f.get("is_personal"):
+            _add_item(f)
+
+    if pages_text:
+        try:
+            from app.core.extraction.pii_extractor import HybridPIIExtractor
+
+            hybrid_res = HybridPIIExtractor().extract(pages_text=pages_text, base_fields=fields or [])
+            for p_item in hybrid_res.get("items", []) or []:
+                if p_item.get("is_sensitive", True):
+                    _add_item(
+                        {
+                            **p_item,
+                            "is_personal": True,
+                            "masked_value": mask_personal_value(
+                                str(p_item.get("label") or ""),
+                                str(p_item.get("category") or "Other"),
+                                str(p_item.get("value") or ""),
+                            ),
+                        }
+                    )
+        except Exception as h_err:
+            logger.debug(f"HybridPIIExtractor skipped: {h_err}")
+
+    if not items and _external_ai_allowed():
+        res = extract_all_fields_single_pass(pages_text, stored_path)
+        for f in res.get("fields", []):
+            if f.get("is_personal"):
+                _add_item(f)
+
+    return items
 
 
 def merge_personal_items_with_overrides(

@@ -33,7 +33,7 @@ FORBIDDEN_EXTENSIONS = {
 
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_MB", "50") or "50") * 1024 * 1024
 MAX_PAGES_PER_FILE = int(os.getenv("MAX_PAGES_PER_FILE", "100") or "100")
-MAX_FILES_PER_BATCH = int(os.getenv("MAX_FILES_PER_BATCH", "500") or "500")
+MAX_FILES_PER_BATCH = int(os.getenv("MAX_FILES_PER_BATCH", "50") or "50")
 MAX_ZIP_DEPTH = int(os.getenv("MAX_ZIP_DEPTH", "3") or "3")
 MAX_ZIP_FILES = int(os.getenv("MAX_ZIP_FILES", "50") or "50")
 MAX_ZIP_UNCOMPRESSED_BYTES = int(os.getenv("MAX_ZIP_UNCOMPRESSED_MB", "100") or "100") * 1024 * 1024

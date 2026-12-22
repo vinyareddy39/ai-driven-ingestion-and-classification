@@ -119,38 +119,14 @@ def _run_page_ocr_with_fallback(
         )
         return blank_res, "skipped_blank", False, {}
 
-    # Step 1: Fast classic OCR (Tesseract ~155ms), or direct RapidOCR on dark-mode / blurred pages
-    noise_lvl = float((quality or {}).get("noise_level", 0) or 0)
-    direct_rapid = bool((quality or {}).get("inverted_dark_bg")) or bool((quality or {}).get("is_blurred"))
-    skip_raw_tess = (
-        noise_lvl > 12000
-        or bool((quality or {}).get("is_noisy"))
-        or bool((quality or {}).get("is_low_contrast"))
-        or direct_rapid
-    )
-    tess_res = None if direct_rapid else _tesseract_ocr_page(page_num, prep_img)
-    if tess_res is None and raw_img is not None and not skip_raw_tess:
-        tess_res = _tesseract_ocr_page(page_num, raw_img)
+    # Step 1: Primary OCR engine — PaddleOCR (PP-OCR / RapidOCR ONNX), avoiding duplicate OCR
+    from app.core.settings import get_app_settings
 
-    tess_txt = (tess_res.full_text.strip() if tess_res else "")
-    tess_confs = [float(getattr(b, "confidence", 0.0)) for b in (tess_res.bounding_boxes if tess_res else [])]
-    tess_avg_conf = (sum(tess_confs) / len(tess_confs)) if tess_confs else 0.0
-    tess_qual = evaluate_ocr_quality(tess_res, expected_pages=1) if tess_res else {"quality_score": 0.0, "needs_fallback": True}
-    prelim_kind = classify_visual_page_kind(prep_img, tess_txt, quality)
-
-    need_rapidocr = (
-        tess_res is None
-        or len(tess_txt) < 25
-        or tess_avg_conf < 0.72
-        or bool(tess_qual.get("needs_fallback"))
-        or skip_raw_tess
-        or bool((quality or {}).get("is_blurred"))
-        or prelim_kind in ("table", "form", "photograph", "handwriting", "printed_plus_handwriting")
-    )
-
-    ocr_res = tess_res
+    settings = get_app_settings()
+    ocr_res: Optional[OCRResult] = None
     escalated = False
-    if need_rapidocr:
+
+    if getattr(settings, "OCR_PADDLE_ENABLED", True):
         try:
             from app.core.ocr.paddle_provider import PaddleOCRProvider
 
@@ -159,16 +135,18 @@ def _run_page_ocr_with_fallback(
             if not paddle_res.full_text.strip() and raw_img is not None:
                 paddle_res = paddle_engine.recognize_page_images({page_num: raw_img})
             if paddle_res.full_text.strip():
-                if tess_res is None or tess_avg_conf < 0.35:
-                    ocr_res = paddle_res
-                    escalated = tess_res is not None
-                else:
-                    paddle_qual = evaluate_ocr_quality(paddle_res, expected_pages=1)
-                    if float(paddle_qual.get("quality_score", 0.0)) >= float(tess_qual.get("quality_score", 0.0)):
-                        ocr_res = paddle_res
-                        escalated = True
+                ocr_res = paddle_res
         except Exception as p_err:
-            logger.debug(f"RapidOCR escalation skipped on {label} {page_num}: {p_err}")
+            logger.debug(f"Primary PaddleOCR skipped on {label} {page_num}: {p_err}")
+
+    # Step 2: Fallback to Tesseract only when PaddleOCR is disabled or produced empty text
+    if ocr_res is None or not ocr_res.full_text.strip():
+        tess_res = _tesseract_ocr_page(page_num, prep_img)
+        if tess_res is None and raw_img is not None:
+            tess_res = _tesseract_ocr_page(page_num, raw_img)
+        if tess_res is not None and tess_res.full_text.strip():
+            ocr_res = tess_res
+            escalated = getattr(settings, "OCR_PADDLE_ENABLED", True)
 
     if ocr_res is None:
         ocr_res = OCRResult(

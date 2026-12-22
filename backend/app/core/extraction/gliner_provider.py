@@ -1,4 +1,4 @@
-"""English-focused GLiNER PII NER provider (urchade/gliner_multi_pii-v1)."""
+"""English-focused GLiNER PII NER provider (urchade/gliner_small-v2.1)."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ DEFAULT_PII_LABELS = list(GLINER_LABEL_TO_CATEGORY.keys())
 class GLiNERProvider(HuggingFaceProviderBase):
     """Lazy-loaded GLiNER provider for English PII detection including unlabeled spans."""
 
-    DEFAULT_MODEL = "urchade/gliner_multi_pii-v1"
+    DEFAULT_MODEL = "urchade/gliner_small-v2.1"
 
     def __init__(self, model_id: Optional[str] = None, **kwargs: Any):
         resolved = model_id or get_app_settings().HF_GLINER_MODEL or self.DEFAULT_MODEL

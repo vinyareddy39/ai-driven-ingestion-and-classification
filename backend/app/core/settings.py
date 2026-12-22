@@ -128,7 +128,7 @@ class AppSettings(BaseSettings):
     MAX_UPLOAD_MB: int = Field(default=500, description="Maximum single file upload limit in megabytes")
     MAX_BATCH_MB: int = Field(default=500, description="Maximum combined batch upload size in megabytes")
     UPLOAD_CHUNK_SIZE_BYTES: int = Field(default=4 * 1024 * 1024, description="Streaming upload chunk size in bytes")
-    BATCH_WORKERS: int = Field(default=4, description="Controlled worker pool size for batch processing")
+    BATCH_WORKERS: int = Field(default=2, description="Controlled worker pool size for batch processing")
     ALLOWED_FILE_TYPES: str = Field(
         default="image/jpeg,image/png,image/jpg,application/pdf",
         description="Comma-separated MIME types allowed for ingestion",
@@ -151,14 +151,17 @@ class AppSettings(BaseSettings):
     OCR_DPI: int = Field(default=200, description="DPI resolution for PDF page rendering")
     OCR_CACHE_ENABLED: bool = Field(default=True, description="Whether to cache OCR results by file sha256 hash")
     HF_OCR_ENABLED: bool = Field(default=True, description="Enable Hugging Face OCR fallback models")
-    HF_MODEL_CACHE: str = Field(default="./data/hf_cache", description="Local Hugging Face model cache directory")
+    HF_MODEL_CACHE: str = Field(
+        default_factory=lambda: "/data/hf_cache" if os.path.isdir("/data") else "./data/hf_cache",
+        description="Local Hugging Face model cache directory",
+    )
     HF_DEVICE: str = Field(default="auto", description="Inference device: auto | cpu | cuda")
     HF_TOKEN: Optional[str] = Field(default=None, description="Optional Hugging Face Hub token (backend-only)")
-    HF_TROCR_ENABLED: bool = Field(default=True, description="Enable TrOCR fallback for low-quality scans and handwriting")
+    HF_TROCR_ENABLED: bool = Field(default=False, description="Enable TrOCR fallback for low-quality scans and handwriting")
     HF_TROCR_MODEL: str = Field(default="microsoft/trocr-base-printed", description="English printed TrOCR model ID")
     HF_TROCR_HANDWRITTEN_MODEL: str = Field(default="microsoft/trocr-base-handwritten", description="English handwritten TrOCR model ID")
     HF_GLINER_ENABLED: bool = Field(default=True, description="Enable GLiNER PII NER extraction")
-    HF_GLINER_MODEL: str = Field(default="urchade/gliner_multi_pii-v1", description="GLiNER PII NER model ID")
+    HF_GLINER_MODEL: str = Field(default="urchade/gliner_small-v2.1", description="GLiNER PII NER model ID")
     HF_EMBEDDING_ENABLED: bool = Field(default=True, description="Enable English Hugging Face document embeddings for clustering")
     HF_EMBEDDING_MODEL: str = Field(default="BAAI/bge-small-en-v1.5", description="English embedding model ID")
     OCR_FALLBACK_ENABLED: bool = Field(default=True, description="Enable quality-gated multi-engine OCR fallback")
