@@ -481,7 +481,35 @@ class HybridPIIExtractor:
                 }
             )
 
-        # Pass 3b: Optional Azure AI Language PII & Gemini structured JSON PII enrichment
+        # Pass 3b: Microsoft Presidio (multi-recognizer + custom Indian rules) + Optional Azure Language PII & Gemini
+        try:
+            from app.core.extraction.presidio_provider import PresidioPIIProvider
+
+            for pr_ent in PresidioPIIProvider.get_singleton().analyze(effective_text):
+                line_lbl = str(pr_ent.get("original_label") or "")
+                if _is_label_or_known_noise(pr_ent.get("value", ""), line_label=line_lbl):
+                    continue
+                keep, cls_conf, needs_rev, rev_reason = _evaluate_contextual_pii(pr_ent, effective_text)
+                if not keep:
+                    continue
+                page_num = _resolve_page(int(pr_ent.get("start", 0)), page_spans, default_page=1)
+                val_str = pr_ent["value"]
+                combined.append(
+                    {
+                        **pr_ent,
+                        "masked_value": _fallback_mask(val_str),
+                        "section": "Presidio PII",
+                        "is_personal": True,
+                        "is_sensitive": True,
+                        "classification_confidence": cls_conf,
+                        "review": needs_rev,
+                        "check_reason": rev_reason,
+                        "page": page_num,
+                    }
+                )
+        except Exception as _pr_exc:
+            logger.debug(f"Presidio PII pass skipped: {_pr_exc}")
+
         try:
             from app.core.extraction.azure_ai_provider import (
                 AzureLanguagePIIProvider,
