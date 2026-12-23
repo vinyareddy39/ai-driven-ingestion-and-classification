@@ -831,21 +831,29 @@ class LayoutAwareExtractor:
         if not rows:
             raise EmptyFileException("No readable rows found in tabular document")
 
-        headers = [str(c).strip() for c in rows[0]] if rows else []
-        has_headers = any(headers) and len(rows) > 1
+        # Find the best header row (first row with >=2 non-empty cells, or rows[0] if none)
+        header_idx = 0
+        for idx, r in enumerate(rows[:10]):
+            non_empty = sum(1 for c in r if str(c).strip())
+            if non_empty >= 2:
+                header_idx = idx
+                break
+        headers = [str(c).strip() for c in rows[header_idx]] if rows else []
+        has_headers = sum(1 for h in headers if h) >= 2 and len(rows) > header_idx + 1
 
         for r_idx, row in enumerate(rows):
             cells = [str(c).strip() for c in row]
             if not any(cells):
                 continue
-            if r_idx == 0 or not has_headers:
+            if r_idx <= header_idx or not has_headers:
                 text_lines = [" | ".join(c for c in cells if c)]
             else:
-                pairs = [
-                    f"{headers[i]}: {cells[i]}"
-                    for i in range(min(len(headers), len(cells)))
-                    if headers[i] and cells[i]
-                ]
+                pairs = []
+                for i, cell_val in enumerate(cells):
+                    if not cell_val:
+                        continue
+                    hdr = headers[i] if i < len(headers) and headers[i] else f"Column {i + 1}"
+                    pairs.append(f"{hdr}: {cell_val}")
                 text_lines = pairs if pairs else [" | ".join(c for c in cells if c)]
 
             for line_txt in text_lines:
@@ -905,16 +913,36 @@ class LayoutAwareExtractor:
             logger.warning(f"Could not open xlsx file {xlsx_path}: {e}")
             raise DamagedFileException("Could not open this spreadsheet")
 
-        all_rows: List[List[str]] = []
+        merged_blocks: List[LayoutBlock] = []
+        page_dims: Dict[int, Tuple[float, float]] = {}
+        page_conditions: List[Dict[str, Any]] = []
         try:
-            for sheet in wb.worksheets:
+            for s_idx, sheet in enumerate(wb.worksheets, start=1):
+                sheet_rows: List[List[str]] = []
                 for row in sheet.iter_rows(values_only=True):
                     vals = [str(v).strip() if v is not None else "" for v in row]
                     if any(vals):
-                        all_rows.append(vals)
+                        sheet_rows.append(vals)
+                if not sheet_rows:
+                    continue
+                sheet_out = self._rows_to_extraction_output(sheet_rows, "clean (spreadsheet)")
+                for blk in sheet_out.page_blocks:
+                    blk.page = s_idx
+                    for ln in blk.lines:
+                        ln.page = s_idx
+                        for sp in ln.spans:
+                            sp.page = s_idx
+                    merged_blocks.append(blk)
+                page_dims[s_idx] = sheet_out.page_dims.get(1, (600.0, 800.0))
+                pc = dict(sheet_out.page_conditions[0])
+                pc["page"] = s_idx
+                page_conditions.append(pc)
         finally:
             wb.close()
-        return self._rows_to_extraction_output(all_rows, "clean (spreadsheet)")
+
+        if not merged_blocks:
+            raise EmptyFileException("No readable rows found in tabular document")
+        return self._build_extraction_output(merged_blocks, True, len(page_dims), page_conditions, page_dims, {})
 
     def _extract_from_csv(self, csv_path: str) -> ExtractionOutput:
         import csv
