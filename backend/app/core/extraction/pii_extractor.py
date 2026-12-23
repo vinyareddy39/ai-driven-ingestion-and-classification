@@ -546,7 +546,8 @@ class HybridPIIExtractor:
             )
 
             for az_ent in AzureLanguagePIIProvider.detect_pii(effective_text):
-                if _is_label_or_known_noise(az_ent.get("value", "")):
+                az_line_lbl = _extract_preceding_line_label(effective_text, int(az_ent.get("start", 0)))
+                if _is_label_or_known_noise(az_ent.get("value", ""), line_label=az_line_lbl):
                     continue
                 page_num = _resolve_page(int(az_ent.get("start", 0)), page_spans, default_page=1)
                 val_str = az_ent["value"]
