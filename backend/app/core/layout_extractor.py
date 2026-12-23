@@ -940,7 +940,7 @@ class LayoutAwareExtractor:
                 if not sheet_rows:
                     continue
                 sheet_out = self._rows_to_extraction_output(sheet_rows, f"clean (spreadsheet: {sheet.title})")
-                for blk in sheet_out.page_blocks:
+                for blk in sheet_out.text_blocks:
                     blk.page = s_idx
                     for ln in blk.lines:
                         ln.page = s_idx
