@@ -908,7 +908,8 @@ class LayoutAwareExtractor:
     def _extract_from_xlsx(self, xlsx_path: str) -> ExtractionOutput:
         try:
             import openpyxl
-            wb = openpyxl.load_workbook(xlsx_path, read_only=True, data_only=True)
+            use_readonly = os.path.getsize(xlsx_path) > 10 * 1024 * 1024
+            wb = openpyxl.load_workbook(xlsx_path, read_only=use_readonly, data_only=True)
         except Exception as e:
             logger.warning(f"Could not open xlsx file {xlsx_path}: {e}")
             raise DamagedFileException("Could not open this spreadsheet")
@@ -918,14 +919,27 @@ class LayoutAwareExtractor:
         page_conditions: List[Dict[str, Any]] = []
         try:
             for s_idx, sheet in enumerate(wb.worksheets, start=1):
-                sheet_rows: List[List[str]] = []
-                for row in sheet.iter_rows(values_only=True):
-                    vals = [str(v).strip() if v is not None else "" for v in row]
-                    if any(vals):
-                        sheet_rows.append(vals)
+                sheet_rows = [
+                    [str(v).strip() if v is not None else "" for v in row]
+                    for row in sheet.iter_rows(values_only=True)
+                ]
+                # Propagate merged-cell values across their full merged ranges when available
+                if not use_readonly and getattr(sheet, "merged_cells", None):
+                    for m_range in list(sheet.merged_cells.ranges):
+                        top_val = ""
+                        r0, c0 = m_range.min_row - 1, m_range.min_col - 1
+                        if 0 <= r0 < len(sheet_rows) and 0 <= c0 < len(sheet_rows[r0]):
+                            top_val = sheet_rows[r0][c0]
+                        if top_val:
+                            for rr in range(m_range.min_row - 1, min(m_range.max_row, len(sheet_rows))):
+                                for cc in range(m_range.min_col - 1, min(m_range.max_col, len(sheet_rows[rr]))):
+                                    if not sheet_rows[rr][cc]:
+                                        sheet_rows[rr][cc] = top_val
+
+                sheet_rows = [r for r in sheet_rows if any(r)]
                 if not sheet_rows:
                     continue
-                sheet_out = self._rows_to_extraction_output(sheet_rows, "clean (spreadsheet)")
+                sheet_out = self._rows_to_extraction_output(sheet_rows, f"clean (spreadsheet: {sheet.title})")
                 for blk in sheet_out.page_blocks:
                     blk.page = s_idx
                     for ln in blk.lines:

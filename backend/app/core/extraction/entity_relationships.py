@@ -69,15 +69,21 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             norm_key = f"{role}||{nv}"
 
         existing = by_key.get(norm_key)
+        eng_name = str(item.get("detection_engine") or item.get("source") or "document")
         if not existing:
             copy_item = dict(item)
             copy_item["role"] = role
             copy_item["pages"] = sorted({int(item.get("page") or 1)})
+            copy_item["detection_engine"] = eng_name
+            copy_item["detection_engines"] = [eng_name]
             by_key[norm_key] = copy_item
         else:
             existing["pages"] = sorted(set(existing.get("pages", [1])) | {int(item.get("page") or 1)})
-            ex_is_doc = existing.get("source") not in ("gliner", "pattern_unlabeled")
-            new_is_doc = item.get("source") not in ("gliner", "pattern_unlabeled")
+            engines = list(existing.get("detection_engines") or [existing.get("detection_engine") or "document"])
+            if eng_name not in engines:
+                engines.append(eng_name)
+            ex_is_doc = existing.get("source") not in ("gliner", "pattern_unlabeled", "contextual_cue", "presidio", "azure_language_pii", "gemini_pii")
+            new_is_doc = item.get("source") not in ("gliner", "pattern_unlabeled", "contextual_cue", "presidio", "azure_language_pii", "gemini_pii")
             prefer_new = (new_is_doc and not ex_is_doc) or (
                 new_is_doc == ex_is_doc and float(item.get("confidence", 0.0) or 0.0) > float(existing.get("confidence", 0.0) or 0.0)
             )
@@ -86,6 +92,10 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 by_key[norm_key] = dict(item)
                 by_key[norm_key]["role"] = role
                 by_key[norm_key]["pages"] = merged_pages
+                by_key[norm_key]["detection_engine"] = eng_name
+                by_key[norm_key]["detection_engines"] = engines
+            else:
+                existing["detection_engines"] = engines
     return list(by_key.values())
 
 

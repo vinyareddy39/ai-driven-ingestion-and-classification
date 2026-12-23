@@ -21,6 +21,7 @@ _PRESIDIO_TO_CATEGORY: Dict[str, str] = {
     "IBAN_CODE": "Financial",
     "IN_IFSC": "Financial",
     "IN_UPI": "Financial",
+    "IN_BANK_ACCOUNT": "Financial",
     "IN_PAN": "IDs",
     "IN_AADHAAR": "IDs",
     "IN_VEHICLE": "IDs",
@@ -116,6 +117,11 @@ class PresidioPIIProvider:
                         supported_entity="IN_PHONE",
                         patterns=[Pattern("in_phone", r"(?:\+91[\s\-]?)?\b[6-9]\d{4}[\s\-]?\d{5}\b", 0.65)],
                         context=["phone", "mobile", "contact", "call", "direct phone"],
+                    ),
+                    PatternRecognizer(
+                        supported_entity="IN_BANK_ACCOUNT",
+                        patterns=[Pattern("bank_acct", r"\b\d{9,18}\b", 0.35)],
+                        context=["account", "bank account", "a/c", "acct", "payment account", "ifsc"],
                     ),
                 ]
                 for rec in custom_recognizers:

@@ -167,6 +167,20 @@ def _classify_field_as_personal(
     return None
 
 
+_GENERIC_COL_LABEL_RE = re.compile(
+    r"^(?:col(?:umn)?\s*\d+|unnamed:\s*\d+|synthetic\s+test\s+data|field\s*\d+)$",
+    re.IGNORECASE,
+)
+
+
+def _prefer_semantic_label(raw_label: str, semantic_label: str) -> str:
+    """Never use generic spreadsheet placeholder names (Col3, Column 4) when a semantic label exists."""
+    clean = (raw_label or "").strip()
+    if not clean or _GENERIC_COL_LABEL_RE.match(clean):
+        return semantic_label
+    return clean
+
+
 def _extract_unlabeled_pattern_pii(text: str) -> List[Dict[str, Any]]:
     found: List[Dict[str, Any]] = []
     if not text:
@@ -175,8 +189,9 @@ def _extract_unlabeled_pattern_pii(text: str) -> List[Dict[str, Any]]:
     def _add_match(m: re.Match, default_label: str, entity_type: str, cat: str, conf: float, val_override: Optional[str] = None) -> None:
         val = (val_override or m.group(0)).strip()
         line_lbl = _extract_preceding_line_label(text, m.start())
+        eff_label = _prefer_semantic_label(line_lbl, default_label)
         found.append({
-            "label": line_lbl or default_label,
+            "label": eff_label,
             "original_label": line_lbl or None,
             "entity_type": entity_type,
             "value": val,
@@ -396,7 +411,7 @@ class HybridPIIExtractor:
                     det_conf = float(ent.get("detection_confidence") or ent.get("confidence") or 0.5)
                     combined.append(
                         {
-                            "label": ent["label"],
+                            "label": _prefer_semantic_label(ent["label"], str(ent.get("entity_type") or ent["label"]).title()),
                             "original_label": ent.get("original_label"),
                             "entity_type": ent.get("entity_type") or str(ent["label"]).lower(),
                             "value": val_str,
@@ -497,6 +512,7 @@ class HybridPIIExtractor:
                 combined.append(
                     {
                         **pr_ent,
+                        "label": _prefer_semantic_label(pr_ent["label"], str(pr_ent.get("entity_type") or pr_ent["label"]).replace("_", " ").title()),
                         "masked_value": _fallback_mask(val_str),
                         "section": "Presidio PII",
                         "is_personal": True,
