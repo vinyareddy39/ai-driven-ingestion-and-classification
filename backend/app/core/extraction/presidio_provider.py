@@ -26,6 +26,8 @@ _PRESIDIO_TO_CATEGORY: Dict[str, str] = {
     "IN_AADHAAR": "IDs",
     "IN_VEHICLE": "IDs",
     "IN_DRIVING_LICENSE": "IDs",
+    "IN_EMPLOYEE_ID": "IDs",
+    "IN_PASSPORT": "IDs",
     "US_SSN": "IDs",
     "US_PASSPORT": "IDs",
     "US_DRIVER_LICENSE": "IDs",
@@ -122,6 +124,16 @@ class PresidioPIIProvider:
                         supported_entity="IN_BANK_ACCOUNT",
                         patterns=[Pattern("bank_acct", r"\b\d{9,18}\b", 0.35)],
                         context=["account", "bank account", "a/c", "acct", "payment account", "ifsc"],
+                    ),
+                    PatternRecognizer(
+                        supported_entity="IN_EMPLOYEE_ID",
+                        patterns=[Pattern("emp_id", r"\b(?:EMP|STAFF|WY|CTR|CARD|CUST|BADGE)[\-_]?[A-Z0-9\-]{2,14}\b", 0.55)],
+                        context=["employee", "badge", "staff", "contractor", "customer", "payment reference", "id", "code"],
+                    ),
+                    PatternRecognizer(
+                        supported_entity="IN_PASSPORT",
+                        patterns=[Pattern("in_passport", r"\b[A-Z]\d{7}\b", 0.45)],
+                        context=["passport", "travel", "visa", "nationality"],
                     ),
                 ]
                 for rec in custom_recognizers:

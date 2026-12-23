@@ -202,8 +202,8 @@ def _extract_preceding_line_label(full_text: str, start: int) -> str:
     return ""
 
 
-def _is_non_pii_or_label(val: str, full_text: str = "", line_label: str = "") -> bool:
-    """Reject form field labels, non-personal dates/currency amounts, and label tokens preceding a colon."""
+def _is_non_pii_or_label(val: str, full_text: str = "", line_label: str = "", start: int = -1, end: int = -1) -> bool:
+    """Reject form field labels, non-personal dates/currency amounts, email-prefix fragments, and label tokens preceding a colon."""
     cleaned = re.sub(r"\s+", " ", (val or "").strip()).rstrip(":").strip()
     if len(cleaned) < 2:
         return True
@@ -213,6 +213,16 @@ def _is_non_pii_or_label(val: str, full_text: str = "", line_label: str = "") ->
     lbl_low = re.sub(r"\s+", " ", (line_label or "").strip()).rstrip(":").strip().lower()
     if lbl_low and lbl_low in _NON_PERSONAL_LINE_LABELS:
         return True
+    # Reject fragments that are prefixes/substrings inside an email or UPI token (e.g. 'sonal' inside 'sonal.k@example.test')
+    if full_text and start >= 0 and end > start and "@" in full_text[max(0, start - 30) : min(len(full_text), end + 40)]:
+        line_lo = full_text.rfind("\n", 0, start) + 1
+        line_hi = full_text.find("\n", end)
+        if line_hi == -1:
+            line_hi = len(full_text)
+        line_str = full_text[line_lo:line_hi]
+        for tok in line_str.split():
+            if "@" in tok and low in tok.lower() and low != tok.strip(".,;:()[]").lower():
+                return True
     if _DATE_OR_MONEY_RE.match(cleaned):
         # Dates/money are PII only when their surrounding field label marks them as personal (e.g. DOB, Salary).
         if lbl_low and (
@@ -403,7 +413,7 @@ class GLiNERProvider(HuggingFaceProviderBase):
                             g_start = offset + int(ent.get("start", 0))
                             g_end = offset + int(ent.get("end", 0))
                             line_label = _extract_preceding_line_label(text, g_start)
-                            if _is_non_pii_or_label(val, text, line_label=line_label):
+                            if _is_non_pii_or_label(val, text, line_label=line_label, start=g_start, end=g_end):
                                 continue
                             exact_key = (pass_name, lbl, val.lower(), g_start // 12)
                             if exact_key in seen_exact:

@@ -379,6 +379,17 @@ class HybridPIIExtractor:
             if item.get("is_personal"):
                 item.setdefault("original_label", lbl or None)
                 item.setdefault("original_value", val)
+                if _GENERIC_COL_LABEL_RE.match(lbl):
+                    # Upgrade generic spreadsheet headers (e.g. Col3, Synthetic test data) to semantic category/label
+                    if _UNLABELED_UPI_RE.fullmatch(val):
+                        item["personal_category"] = "Financial"
+                        item["label"] = "UPI ID"
+                    elif _UNLABELED_EMAIL_RE.fullmatch(val):
+                        item["personal_category"] = "Contact"
+                        item["label"] = "Email"
+                    elif item.get("personal_category") in (None, "Digital identifiers"):
+                        item["personal_category"] = "Identity"
+                        item["label"] = "Person Name"
                 item.setdefault("detection_confidence", float(item.get("confidence") or 0.90))
                 item.setdefault("classification_confidence", float(item.get("confidence") or 0.90))
                 item["is_sensitive"] = True
