@@ -76,6 +76,7 @@ def build_evidence_record(
         "category": cat,
         "document_id": document_id,
         "page": page,
+        "source_location": entity.get("source_location") or {"page": page},
         "start": entity.get("start"),
         "end": entity.get("end"),
         "source_text": source_text,

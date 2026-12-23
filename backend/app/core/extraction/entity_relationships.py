@@ -99,6 +99,17 @@ def deduplicate_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     return list(by_key.values())
 
 
+_NAME_ROLE_SUFFIX_RE = re.compile(
+    r"^(?P<name>[A-Za-z][A-Za-z.\s']{1,60}?)\s*(?:\(|[-–—,])\s*(?P<role>manager|supervisor|director|lead|engineer|technician|doctor|physician|consultant|witness|signatory|representative|agent|spouse|father|mother|guardian|dependent|emergency\s*contact|hr|admin)\)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_role_from_name(val: str) -> str:
+    m = _NAME_ROLE_SUFFIX_RE.match((val or "").strip())
+    return m.group("name").strip(" ,-–—") if m else (val or "").strip()
+
+
 def _block_index_for_offset(offset: int, full_text: str) -> int:
     """Return 0-based paragraph/section block index separated by blank lines."""
     if not full_text or offset <= 0:
@@ -151,7 +162,8 @@ def group_entities_by_person_and_role(entities: List[Dict[str, Any]], full_text:
         if is_person_name:
             blk = _block_index_for_offset(pos, full_text) if full_text else 0
             pg = int(ent.get("page") or 1)
-            person_anchors.append((pg, blk, pos or idx * 100, role, val_str))
+            clean_anchor = _strip_role_from_name(val_str)
+            person_anchors.append((pg, blk, pos or idx * 100, role, clean_anchor))
 
     owner_anchors = [a for a in person_anchors if a[3] == "owner"]
     groups: Dict[str, Dict[str, Any]] = {}

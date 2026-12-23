@@ -1132,15 +1132,26 @@ _TABLE_NON_PERSONAL_HEADERS = re.compile(
     re.IGNORECASE,
 )
 _TABLE_PERSON_NAME_HEADERS = re.compile(
-    r"\b(?:name|person|patient|employee|member|applicant|customer|client|holder|witness|signatory|contact)\b",
+    r"\b(?:name|person|patient|employee|member|applicant|customer|client|holder|witness|signatory|contact|dependent|emergency\s*contact)\b",
     re.IGNORECASE,
 )
 _TABLE_PERSONAL_HEADERS = re.compile(
-    r"\b(?:name|person|patient|employee|member|applicant|holder|witness|signatory|dob|birth|naissance|age|gender|"
-    r"ssn|aadhaar|pan|passport|licen[cs]e|national\s*id|voter|tax\s*id|id\s*(?:no|number|#)|patient\s*id|member\s*id|employee\s*id|"
-    r"phone|mobile|cell|tel|telephone|téléphone|email|e-mail|address|adresse|account|iban|card|upi|salary|diagnosis|prescription|allergy|insurance)\b",
+    r"\b(?:name|person|patient|employee|member|applicant|customer|client|holder|witness|signatory|dependent|emergency|relationship|role|designation|dob|birth|naissance|age|gender|"
+    r"ssn|aadhaar|pan|passport|licen[cs]e|national\s*id|voter|tax\s*id|id\s*(?:no|number|#)|patient\s*id|member\s*id|employee\s*id|customer\s*id|badge|"
+    r"phone|mobile|cell|tel|telephone|téléphone|email|e-mail|address|adresse|account|iban|card|upi|ifsc|vehicle|salary|diagnosis|prescription|allergy|insurance)\b",
     re.IGNORECASE,
 )
+_NAME_ROLE_SUFFIX_RE = re.compile(
+    r"^(?P<name>[A-Za-z][A-Za-z.\s']{1,60}?)\s*(?:\(|[-–—,]|\brole\s*:\s*)\s*(?P<role>manager|supervisor|director|lead|engineer|technician|doctor|physician|consultant|witness|signatory|representative|agent|spouse|father|mother|guardian|dependent|emergency\s*contact|hr|admin)\)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _split_name_and_role(val: str) -> Tuple[str, Optional[str]]:
+    m = _NAME_ROLE_SUFFIX_RE.match((val or "").strip())
+    if m:
+        return m.group("name").strip(" ,-–—"), m.group("role").strip()
+    return (val or "").strip(), None
 
 
 def _looks_like_person_name(val: str) -> bool:
@@ -1148,6 +1159,8 @@ def _looks_like_person_name(val: str) -> bool:
     if not v or "@" in v:
         return False
     if _PHONE_FMT_RE.match(v) or re.match(r"^[\d\s().+-]+$", v):
+        return False
+    if re.match(r"^(?:[A-Z]{2,6}[-_]?\d+|\d+[-_][A-Z0-9]+|[A-Z]{5}\d{4}[A-Z])$", v):
         return False
     if not any(ch.isalpha() for ch in v):
         return False
@@ -1158,55 +1171,93 @@ def extract_personal_items_from_tables(
     tables: List[Dict[str, Any]],
     existing_fields: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Scan every cell of every extracted table for personal information, grouped per row/person."""
+    """Scan every cell of every extracted table for personal information, grouped per row/person and linked by shared IDs."""
     existing_keys = {
         (str(f.get("label") or "").strip().lower(), str(f.get("value") or "").strip().lower())
         for f in (existing_fields or [])
     }
     added: List[Dict[str, Any]] = []
-    unnamed_counter = 0
 
+    # Pass 1: Build shared Customer/Employee ID -> Person Name index across all sheets/tables & fields
+    id_to_person: Dict[str, str] = {}
     for tbl in tables or []:
+        headers = [str(h or "").strip() for h in (tbl.get("headers") or [])]
+        for row in (tbl.get("rows") or []):
+            if not isinstance(row, dict):
+                continue
+            r_name = None
+            r_ids: List[str] = []
+            for h in headers:
+                v = _clean_enclosing_punct(str(row.get(h) or "").strip())
+                if not v:
+                    continue
+                hl = h.lower()
+                if any(k in hl for k in ("customer id", "employee id", "member id", "client id", "ref", "id")):
+                    if not any(k in hl for k in ("email", "upi", "tax", "pan", "aadhaar", "phone")):
+                        r_ids.append(re.sub(r"[\s\-]+", "", v.upper()))
+                elif _TABLE_PERSON_NAME_HEADERS.search(h) and not any(k in hl for k in ("phone", "mobile", "tel", "email", "address")) and _looks_like_person_name(v):
+                    clean_n, _ = _split_name_and_role(v)
+                    r_name = r_name or clean_n
+            if r_name and r_ids:
+                for rid in r_ids:
+                    id_to_person.setdefault(rid, r_name)
+
+    for tbl_idx, tbl in enumerate(tables or [], start=1):
         headers = [str(h or "").strip() for h in (tbl.get("headers") or [])]
         rows = tbl.get("rows") or []
         page_num = int(tbl.get("page") or 1)
+        sheet_name = tbl.get("sheet") or tbl.get("sheet_name") or f"Sheet {page_num}"
         if not headers or not rows:
             continue
 
-        for row in rows:
+        for r_idx, row in enumerate(rows, start=1):
             if not isinstance(row, dict):
                 continue
-            # Determine if this row represents a named person (never use phone/email/ID as group heading)
+            # 1) Explicit name column
             row_person_name = None
+            row_linked_customer = None
             for h in headers:
                 v = _clean_enclosing_punct(str(row.get(h) or "").strip())
+                hl = h.lower()
                 if (
                     v
                     and _TABLE_PERSON_NAME_HEADERS.search(h)
-                    and not any(k in h.lower() for k in ("id", "phone", "mobile", "tel", "email", "address", "contact"))
+                    and not any(k in hl for k in ("id", "phone", "mobile", "tel", "email", "address"))
                     and _looks_like_person_name(v)
                 ):
-                    row_person_name = v
+                    row_person_name, _ = _split_name_and_role(v)
                     break
 
-            row_personal_cells: List[Tuple[str, str]] = []
-            for h in headers:
+            # 2) Fallback: check generic columns (e.g. Col1) or shared Customer/Employee ID
+            if not row_person_name:
+                for h in headers:
+                    v = _clean_enclosing_punct(str(row.get(h) or "").strip())
+                    hl = h.lower()
+                    if not v:
+                        continue
+                    if any(k in hl for k in ("customer id", "employee id", "member id", "client id", "ref")):
+                        norm_rid = re.sub(r"[\s\-]+", "", v.upper())
+                        if norm_rid in id_to_person:
+                            row_linked_customer = id_to_person[norm_rid]
+                    if not row_person_name and _looks_like_person_name(v) and not _TABLE_NON_PERSONAL_HEADERS.match(h) and len(v.split()) >= 2:
+                        row_person_name, _ = _split_name_and_role(v)
+
+            row_personal_cells: List[Tuple[int, str, str]] = []
+            for c_idx, h in enumerate(headers, start=1):
                 v = _clean_enclosing_punct(str(row.get(h) or "").strip())
                 if not v or v.lower() in PLACEHOLDER_VALUES:
                     continue
                 if _TABLE_NON_PERSONAL_HEADERS.match(h):
                     continue
-                if _TABLE_PERSONAL_HEADERS.search(h) or _EMAIL_RE.match(v):
-                    row_personal_cells.append((h, v))
+                if _TABLE_PERSONAL_HEADERS.search(h) or _EMAIL_RE.match(v) or _looks_like_person_name(v):
+                    row_personal_cells.append((c_idx, h, v))
 
             if not row_personal_cells:
                 continue
 
-            if not row_person_name:
-                unnamed_counter += 1
-                row_person_name = f"Person {unnamed_counter}"
+            resolved_group = row_person_name or row_linked_customer or "Unassigned PII"
 
-            for h, v in row_personal_cells:
+            for c_idx, h, v in row_personal_cells:
                 for sub in _split_compound_item({"label": h, "value": v, "page": page_num, "confidence": 0.90}):
                     lbl = validate_label_value_consistency(sub["label"], sub["value"])
                     val = sub["value"]
@@ -1228,7 +1279,10 @@ def extract_personal_items_from_tables(
                         "section": "Table",
                         "is_personal": True,
                         "personal_category": cat,
-                        "person_group": grp or row_person_name,
+                        "person_group": grp or resolved_group,
+                        "associated_person": (grp or resolved_group) if (grp or resolved_group) != "Unassigned PII" else None,
+                        "linked_customer": row_linked_customer,
+                        "source_location": {"page": page_num, "sheet": sheet_name, "row": r_idx, "column": c_idx, "table": tbl_idx},
                         "category": cat or "Identity",
                         "masked_value": mask_personal_value(lbl, cat, val) if is_sens else val,
                         "is_sensitive": is_sens,
