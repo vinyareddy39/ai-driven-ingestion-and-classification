@@ -162,8 +162,8 @@ class PresidioPIIProvider:
                     # Skip generic LOCATION spans unless preceded by an address-like label
                     if etype == "LOCATION" and not any(k in line_lbl.lower() for k in ("address", "location", "clinic", "residence", "workplace")):
                         continue
-                    # Reject noisy spaCy PERSON spans containing digits (e.g. 'IFSC SBIN0001234', 'Vehicle KA-01-AB-1234')
-                    if etype == "PERSON" and any(c.isdigit() for c in val):
+                    # Reject noisy spaCy PERSON spans containing digits or spanning newlines (e.g. 'Mahesh Kulkarni\nRelationship')
+                    if etype == "PERSON" and ("\n" in val or any(c.isdigit() for c in val)):
                         continue
                     # Reject URL fragments that are actually prefixes/substrings of email or UPI addresses (e.g. 'kavya.na')
                     if etype == "URL":
