@@ -947,7 +947,7 @@ class LayoutAwareExtractor:
                         for sp in ln.spans:
                             sp.page = s_idx
                     merged_blocks.append(blk)
-                page_dims[s_idx] = sheet_out.page_dims.get(1, (600.0, 800.0))
+                page_dims[s_idx] = getattr(sheet_out, "page_dimensions", {}).get(1, (600.0, 800.0))
                 pc = dict(sheet_out.page_conditions[0])
                 pc["page"] = s_idx
                 page_conditions.append(pc)
