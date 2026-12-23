@@ -269,7 +269,28 @@ def associate_entities_across_batch(file_entries: List[Dict[str, Any]]) -> List[
     """Associate personal details across documents into individual profiles without false-merging namesakes."""
     profiles: List[Dict[str, Any]] = []
 
+    # Split multi-person files into per-person sub-entries when items carry distinct person_group names
+    expanded_entries: List[Dict[str, Any]] = []
     for entry in file_entries:
+        items = list(entry.get("items") or [])
+        by_pg: Dict[str, List[Dict[str, Any]]] = {}
+        for it in items:
+            pg = str(it.get("person_group") or it.get("associated_person") or "").strip()
+            if not pg or pg in ("Unassigned PII",):
+                pg = "_default"
+            by_pg.setdefault(pg, []).append(it)
+        named_groups = [k for k in by_pg if k != "_default" and not re.match(r"^Person\s+\d+$", k, re.I)]
+        if len(named_groups) > 1:
+            for pg, sub_items in by_pg.items():
+                expanded_entries.append({
+                    "file_id": entry.get("file_id"),
+                    "file_name": entry.get("file_name"),
+                    "items": sub_items,
+                })
+        else:
+            expanded_entries.append(entry)
+
+    for entry in expanded_entries:
         sig = _extract_profile_signals(
             file_id=str(entry.get("file_id") or ""),
             file_name=str(entry.get("file_name") or ""),

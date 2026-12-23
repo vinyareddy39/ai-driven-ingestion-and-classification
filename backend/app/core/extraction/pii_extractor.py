@@ -19,7 +19,7 @@ logger = logging.getLogger("core.extraction.pii")
 
 _UNLABELED_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 _UNLABELED_UPI_RE = re.compile(
-    r"\b[A-Za-z0-9._\-]{2,}@(?:ok(?:icici|hdfcbank|axis|sbi)|ybl|ibl|axl|paytm|upi|icici|sbi|hdfcbank|apl|fbl|jupiteraxis|sliceaxis|kotak|indus|federal|barodampay|cnrb|pnb|unionbank|mahb|boi|indianbank)\b",
+    r"\b[A-Za-z0-9._\-]{2,}@(?:ok(?:icici|hdfcbank|axis|sbi)|ybl|ibl|axl|paytm|upi(?:\.[a-z]+)?|icici|sbi|hdfcbank|apl|fbl|jupiteraxis|sliceaxis|kotak|indus|federal|barodampay|cnrb|pnb|unionbank|mahb|boi|indianbank)\b",
     re.IGNORECASE,
 )
 _UNLABELED_PHONE_RE = re.compile(r"(?:\+?\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{4}|\b\d{5}[\s\-]?\d{5}\b)")
@@ -480,6 +480,48 @@ class HybridPIIExtractor:
                     "source": pat["source"],
                 }
             )
+
+        # Pass 3b: Optional Azure AI Language PII & Gemini structured JSON PII enrichment
+        try:
+            from app.core.extraction.azure_ai_provider import (
+                AzureLanguagePIIProvider,
+                gemini_enrich_pii_and_relationships,
+            )
+
+            for az_ent in AzureLanguagePIIProvider.detect_pii(effective_text):
+                if _is_label_or_known_noise(az_ent.get("value", "")):
+                    continue
+                page_num = _resolve_page(int(az_ent.get("start", 0)), page_spans, default_page=1)
+                val_str = az_ent["value"]
+                combined.append(
+                    {
+                        **az_ent,
+                        "masked_value": _fallback_mask(val_str),
+                        "section": "Azure Language PII",
+                        "is_personal": True,
+                        "is_sensitive": True,
+                        "classification_confidence": az_ent.get("confidence", 0.85),
+                        "page": page_num,
+                    }
+                )
+
+            for gm_ent in gemini_enrich_pii_and_relationships(effective_text):
+                if _is_label_or_known_noise(gm_ent.get("value", ""), line_label=str(gm_ent.get("original_label") or "")):
+                    continue
+                page_num = _resolve_page(int(gm_ent.get("start", 0)), page_spans, default_page=1)
+                val_str = gm_ent["value"]
+                combined.append(
+                    {
+                        **gm_ent,
+                        "masked_value": _fallback_mask(val_str),
+                        "section": "Gemini Structured PII",
+                        "is_personal": True,
+                        "is_sensitive": True,
+                        "page": page_num,
+                    }
+                )
+        except Exception as _ai_exc:
+            logger.debug(f"Optional Azure/Gemini PII pass skipped: {_ai_exc}")
 
         personal = [f for f in combined if f.get("is_personal")]
         non_personal = [f for f in combined if not f.get("is_personal")]

@@ -41,6 +41,22 @@ class GeneralizedDocumentPipeline:
         # 1. Layout-Aware Text & Field Extraction
         extraction = self.layout_extractor.extract_from_file(file_path)
 
+        # Optional Azure AI Document Intelligence layout & table enrichment when configured
+        try:
+            from app.core.extraction.azure_ai_provider import AzureDocumentIntelligenceProvider
+
+            if AzureDocumentIntelligenceProvider.is_configured():
+                az_doc = AzureDocumentIntelligenceProvider.analyze_file(file_path)
+                if az_doc and (az_doc.get("full_text") or "").strip():
+                    if len(az_doc["full_text"]) > len(extraction.full_text or ""):
+                        extraction.full_text = az_doc["full_text"]
+                        if az_doc.get("pages_text"):
+                            extraction.raw_text_by_page = az_doc["pages_text"]
+                    if az_doc.get("tables") and not extraction.tables:
+                        extraction.tables = az_doc["tables"]
+        except Exception:
+            pass
+
         total_words = len(extraction.full_text.split())
         valid_fields = [f for f in extraction.fields if f.get("label", "").strip()]
         has_noise_level = bool(extraction.page_conditions and any(c.get("noise_level", 0) > 40000 for c in extraction.page_conditions))

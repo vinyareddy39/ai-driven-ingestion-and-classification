@@ -79,7 +79,7 @@ class BGEEmbeddingProvider(HuggingFaceProviderBase):
         hashes = [hashlib.sha256(c.encode("utf-8", errors="ignore")).hexdigest() for c in cleaned]
 
         fast_vision_mode = __import__("os").getenv("FAST_EXTERNAL_VISION", "false").lower() in ("true", "1")
-        if settings.HF_EMBEDDING_ENABLED and (not fast_vision_mode or self._loaded) and self._ensure_loaded():
+        if settings.HF_EMBEDDING_ENABLED and (not fast_vision_mode or self.is_loaded()) and self._ensure_loaded():
             import torch
 
             out_vecs: List[Optional[np.ndarray]] = [None] * len(cleaned)
