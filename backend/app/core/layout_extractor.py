@@ -821,15 +821,17 @@ class LayoutAwareExtractor:
             logger.warning(f"Could not render docx preview: {pe}")
         return out
 
-    def _rows_to_extraction_output(self, rows: List[List[str]], condition_label: str) -> ExtractionOutput:
-        """Convert tabular rows (from XLSX or CSV) into structured LayoutBlocks."""
+    def _rows_to_blocks(
+        self, rows: List[List[str]], condition_label: str, page_num: int = 1
+    ) -> Tuple[List[LayoutBlock], Tuple[float, float], Dict[str, Any]]:
+        """Convert tabular rows (from XLSX or CSV) into structured LayoutBlocks for a single page/sheet."""
         page_blocks: List[LayoutBlock] = []
         pw, ph = 600.0, 800.0
         y_cursor = 40.0
         reading_idx = 1
 
         if not rows:
-            raise EmptyFileException("No readable rows found in tabular document")
+            return page_blocks, (pw, ph), {}
 
         # Find the best header row (first row with >=2 non-empty cells, or rows[0] if none)
         header_idx = 0
@@ -867,9 +869,9 @@ class LayoutAwareExtractor:
                     is_italic=False,
                     font_name="Calibri",
                     confidence=self.embedded_conf,
-                    page=1,
+                    page=page_num,
                 )
-                layout_line = LayoutLine([span], line_txt, span.bbox, span.font_size, self.embedded_conf, 1, y_cursor + 8.0)
+                layout_line = LayoutLine([span], line_txt, span.bbox, span.font_size, self.embedded_conf, page_num, y_cursor + 8.0)
                 role = "table" if r_idx == 0 else "form_row"
                 page_blocks.append(LayoutBlock(
                     lines=[layout_line],
@@ -879,16 +881,15 @@ class LayoutAwareExtractor:
                     style="bold" if r_idx == 0 else "regular",
                     reading_order=reading_idx,
                     block_role=role,
-                    page=1,
+                    page=page_num,
                     confidence=self.embedded_conf,
                 ))
                 reading_idx += 1
                 y_cursor += 20.0
 
         total_h = max(ph, y_cursor + 60.0)
-        page_dims = {1: (pw, total_h)}
         page_condition = {
-            "page": 1,
+            "page": page_num,
             "condition": condition_label,
             "orientation_degrees": 0,
             "skew_angle": 0.0,
@@ -897,13 +898,20 @@ class LayoutAwareExtractor:
             "noise_level": 0,
             "confidence_penalty": 0.0,
         }
+        return page_blocks, (pw, total_h), page_condition
+
+    def _rows_to_extraction_output(self, rows: List[List[str]], condition_label: str) -> ExtractionOutput:
+        """Convert tabular rows (from XLSX or CSV) into an ExtractionOutput."""
+        if not rows:
+            raise EmptyFileException("No readable rows found in tabular document")
+        page_blocks, (pw, total_h), page_condition = self._rows_to_blocks(rows, condition_label, page_num=1)
         regs = self.structure_analyzer.analyze_page_structures(
             page_num=1,
             blocks=page_blocks,
             pw=pw,
             ph=total_h,
         )
-        return self._build_extraction_output(page_blocks, True, 1, [page_condition], page_dims, regs)
+        return self._build_extraction_output(page_blocks, True, 1, [page_condition], {1: (pw, total_h)}, regs)
 
     def _extract_from_xlsx(self, xlsx_path: str) -> ExtractionOutput:
         try:
@@ -939,17 +947,9 @@ class LayoutAwareExtractor:
                 sheet_rows = [r for r in sheet_rows if any(r)]
                 if not sheet_rows:
                     continue
-                sheet_out = self._rows_to_extraction_output(sheet_rows, f"clean (spreadsheet: {sheet.title})")
-                for blk in sheet_out.text_blocks:
-                    blk.page = s_idx
-                    for ln in blk.lines:
-                        ln.page = s_idx
-                        for sp in ln.spans:
-                            sp.page = s_idx
-                    merged_blocks.append(blk)
-                page_dims[s_idx] = getattr(sheet_out, "page_dimensions", {}).get(1, (600.0, 800.0))
-                pc = dict(sheet_out.page_conditions[0])
-                pc["page"] = s_idx
+                sheet_blocks, dim, pc = self._rows_to_blocks(sheet_rows, f"clean (spreadsheet: {sheet.title})", page_num=s_idx)
+                merged_blocks.extend(sheet_blocks)
+                page_dims[s_idx] = dim
                 page_conditions.append(pc)
         finally:
             wb.close()
