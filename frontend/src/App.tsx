@@ -3596,7 +3596,7 @@ export default function App() {
                                   return (
                                   <div key={`${prof.profile_id}_${idx}`} style={{ fontSize: '12px', padding: '6px 8px', borderRadius: '6px', background: 'var(--panel)', border: '1px solid var(--line)' }}>
                                     <div style={{ color: 'var(--muted)', fontSize: '11px' }}>
-                                      {it.personal_category || it.category || 'Identity'} · {it.label || it.type} (p.{it.page})
+                                      {it.personal_category || it.category || 'Identity'} (p.{it.page})
                                     </div>
                                     <div style={{ fontWeight: 600 }}>
                                       {it.is_sensitive && !isProfRevealed ? it.masked_value : it.value}
@@ -3881,11 +3881,8 @@ export default function App() {
                                                             </div>
                                                           ) : (
                                                             <>
-                                                              <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '12px', flex: 1, minWidth: 0, flexWrap: 'wrap' }}>
-                                                                <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--muted)' }}>
-                                                                  {itemLabel}:
-                                                                </span>
-                                                                <span style={{ fontFamily: it.is_sensitive ? 'monospace' : 'inherit', fontSize: '13px', overflowWrap: 'anywhere', textAlign: 'right' }}>
+                                                              <div style={{ display: 'flex', alignItems: 'baseline', gap: '12px', flex: 1, minWidth: 0, flexWrap: 'wrap' }}>
+                                                                <span style={{ fontFamily: it.is_sensitive ? 'monospace' : 'inherit', fontSize: '13px', overflowWrap: 'anywhere' }}>
                                                                   {shownVal}
                                                                 </span>
                                                               </div>
