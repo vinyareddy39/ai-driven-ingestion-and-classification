@@ -31,6 +31,9 @@ GLINER_PASS1_BROAD_LABELS: Dict[str, Tuple[str, float]] = {
     "medical condition or patient record or blood group": ("Health", 0.36),
     "biometric or signature or license": ("Identity", 0.36),
     "digital username or password or ip address": ("Credentials", 0.38),
+    "personally identifiable information": ("Other personal information", 0.33),
+    "personal identifier or code": ("IDs", 0.34),
+    "personal detail or attribute": ("Other personal information", 0.33),
 }
 
 # Pass 2: Focused semantic label groups with category-tuned thresholds so each batch fits DeBERTa's token window.
@@ -177,7 +180,9 @@ _NON_PERSONAL_LINE_LABELS = {
     "invoice date", "due date", "date", "title", "heading", "section", "document type",
     "company", "vendor", "store", "branch", "purpose", "status", "amount", "total",
     "subtotal", "tax", "balance", "qty", "quantity", "price", "invoice no", "invoice number",
-    "po number", "order number",
+    "po number", "order number", "helpdesk", "switchboard", "bank support", "desk extension",
+    "extension", "ext", "emergency services", "unit", "gate", "room", "sheet", "batch",
+    "internal ticket", "form", "prepared",
 }
 _PERSONAL_DATE_LABELS = ("birth", "dob", "born")
 _PERSONAL_MONEY_LABELS = ("salary", "compensation", "ctc", "income", "wage", "pension", "stipend")

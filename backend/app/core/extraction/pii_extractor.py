@@ -40,7 +40,9 @@ _UNLABELED_VEHICLE_RE = re.compile(
 _NON_PERSONAL_FIELD_LABELS = re.compile(
     r"^(?:department|dept|joining\s+date|date\s+of\s+joining|issue\s+date|expiry\s+date|due\s+date|invoice\s+date|date|"
     r"heading|section|document\s+type|company|vendor|store|branch|purpose|status|"
-    r"amount|total|subtotal|tax|balance|qty|quantity|price|invoice\s*(?:no|number)?|po\s*number|order\s*number)$",
+    r"amount|total|subtotal|tax|balance|qty|quantity|price|invoice\s*(?:no|number)?|po\s*number|order\s*number|"
+    r"helpdesk|switchboard|bank\s+support|desk\s+extension|extension|ext|emergency\s+services|"
+    r"unit|gate|room|sheet|batch|internal\s+ticket|form|prepared)$",
     re.IGNORECASE,
 )
 _PERSONAL_FIELD_LABEL_MAP = (
